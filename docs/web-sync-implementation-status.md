@@ -4,8 +4,11 @@
 
 ## 正式站部署（2026-11-30）
 
-- 版本 `et-web-parity-20261130-1852`：Web 在 `412-de`，后端在 `34`。部署使用独立源码包，未修改现有 Git 工作树或数据库迁移。回滚镜像分别是 `everytalk-web:before-et-web-parity-20261130-1852` 和 `everytalk-server:f23c12c-responses-tool-pair-memfix`。
-- 版本 `et-web-login-20261130-01`（2026-11-30 补充）：仅更新 Web 登录页，去掉盖住表单的粒子层，修正邮箱图标和窄屏布局，Google、GitHub 改用安卓同源官方图标且只显示图标。回滚镜像 `everytalk-web:before-et-web-login-20261130-01`。正式站首页、`/chat`、`/features` 与后端健康检查均返回 200，聊天页不再挂载粒子层，新登录页代码已在正式资源中。登录页视觉已在本地同版本镜像确认；线上浏览器仍保持真实登录，未再触发登录页。
+- 当前线上版本按提交号追溯：Web `412-de` 为 `56abb50`（镜像 `everytalk-web:web-parity-56abb50`），后端 `34` 为 `9c70c75`（镜像 `everytalk-server:web-parity-9c70c75`）。两台服务器都从各自仓库拉取已推送提交后构建，工作树无本地修改。
+- 回滚镜像：Web `everytalk-web:before-56abb50`，后端 `everytalk-server:et-web-parity-20261130-1852`。
+- 本次 `9c70c75` 包含此前未上线的 `59dc85d`（代理接口限流与预览 SSH 复用等）；`f23c12c..9c70c75` 未改动 `drizzle/`，不需要迁移。
+- 首次 Web 部署使用独立源码包，未修改现有 Git 工作树或数据库迁移。
+- 登录页改动：去掉盖住表单的粒子层，修正邮箱图标和窄屏布局，Google、GitHub 改用安卓同源官方图标且只显示图标。
 - `https://www.everytalk.cc/`、`/chat`、`/features` 和新镜像的 JavaScript 资源返回 200；`https://sync.everytalk.cc/health` 返回 200，跨域预检返回 204，未登录访问受保护接口返回 401。后端已加载与 Android 本地配置一致的 Cloudflare OAuth 客户端 ID。
 - 部署前 Web 128 个测试（含 10 个 HTTP E2E）、后端 108 个相关测试和 5 个 HTTP E2E 通过；Windows 缺少 POSIX `sh` 跳过的 Git 文件差异用例添加 Git 自带 `sh` 后单独通过。两端 lint、类型检查与镜像构建通过。生产只做了未登录探测，未完成真实账号的 Android↔Web 联调和供应商验收。
 
