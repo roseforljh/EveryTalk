@@ -318,9 +318,22 @@ fun ChatInputArea(
     val currentAgentResourceState = conversationFunctionStates[currentConversationId]?.agentResourceState
     val detachedComputerName = conversationFunctionStates[currentConversationId]?.detachedComputerName
     val detachedWorkspacePath = conversationFunctionStates[currentConversationId]?.detachedWorkspacePath
+    val availableComputerIds = remember(computers) { computers.mapTo(hashSetOf()) { it.id } }
     val selectedComputerId = computerSelections[currentConversationId]
-    val selectedComputerIds = (listOfNotNull(selectedComputerId) +
-        conversationFunctionStates[currentConversationId]?.additionalComputerIds.orEmpty()).toSet()
+    val additionalComputerIds = conversationFunctionStates[currentConversationId]?.additionalComputerIds.orEmpty()
+    val selectedComputerIds = remember(selectedComputerId, additionalComputerIds, availableComputerIds) {
+        activeSelectedComputerIds(
+            selectedComputerId = selectedComputerId,
+            additionalComputerIds = additionalComputerIds,
+            availableComputerIds = availableComputerIds,
+        )
+    }
+    val isAgentMissingServer = shouldShowAgentMissingServerDot(
+        isAgentEnabled = isAgentEnabled,
+        selectedComputerId = selectedComputerId,
+        additionalComputerIds = additionalComputerIds,
+        availableComputerIds = availableComputerIds,
+    )
     var pendingDisclosureComputer by remember { mutableStateOf<Computer?>(null) }
     val disclosureStore = remember(context) { ComputerDisclosureStore(context) }
     var pendingAgentAction by remember { mutableStateOf<PendingAgentAction?>(null) }
@@ -1642,6 +1655,7 @@ fun ChatInputArea(
                                                             closeContentDescription = stringResource(R.string.chat_input_close_agent),
                                                             onClick = { viewModel.setAgentEnabled(false) },
                                                             onLongClick = { openComputerSelection(enableAgentAfterSelection = false) },
+                                                            showWarningDot = isAgentMissingServer,
                                                         )
                                                     } else if (currentAgentResourceState != null) {
                                                         ActiveFunctionTag(

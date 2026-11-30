@@ -5,7 +5,7 @@
     <string name="memory_entry_description">Manage information shared across text chats</string>
     <string name="memory_privacy">Memory stays on this device and is sent to your current model only when useful. Organizing it uses a few model calls; turning memory off stops both.</string>
     <string name="memory_use">Use memories</string>
-    <string name="memory_empty">Write what AI should remember long-term, or say \"Remember: …\" in chat.</string>
+    <string name="memory_empty">Write what AI should remember long-term, or ask AI to remember it in chat.</string>
     <string name="memory_save">Save</string>
     <string name="memory_content">My notes</string>
     <string name="memory_load_failed">Unable to load memories. Please retry.</string>

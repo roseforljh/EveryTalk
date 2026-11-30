@@ -75,8 +75,6 @@ class MemoryTool(
             val evidence = arguments.text("evidence")
             require(evidence.memoryCharacters() <= 500) { "写入依据过长" }
             require(evidence.isNotBlank() && snapshot.userText.contains(evidence)) { "写入依据必须来自本轮用户原文" }
-            // 仅明确、直接的请求自动执行。含义不明时返回可见结果，要求用户明确表达或去管理页确认。
-            require(hasExplicitIntent(snapshot.userText, action)) { "请在新消息明确说“请记住：…”或“请忘记：…”，也可在记忆管理页确认修改" }
             val context = snapshot.context.copy(origin = MemoryOrigin.CHAT_EXPLICIT)
             if (action == "forget") {
                 repository.delete(arguments.text("id"), context)
@@ -97,11 +95,6 @@ class MemoryTool(
 
     companion object {
         const val NAME = "everytalk_memory"
-        fun hasExplicitIntent(text: String, action: String): Boolean {
-            val pattern = if (action == "forget") "^(?:请|帮我|麻烦)?\\s*(?:忘记|删除(?:这条)?记忆|不要再记住|forget)"
-            else "^(?:请|帮我|麻烦)?\\s*(?:记住|记下来|保存(?:这条)?记忆|更新(?:这条)?记忆|remember)"
-            return Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(text.trim())
-        }
         fun definition(): Map<String, Any> = mapOf(
             "type" to "function", "function" to mapOf(
                 "name" to NAME,

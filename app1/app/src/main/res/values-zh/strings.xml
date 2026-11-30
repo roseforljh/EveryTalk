@@ -5,7 +5,7 @@
     <string name="memory_entry_description">管理可在文字会话之间共享的长期资料</string>
     <string name="memory_privacy">记忆只保存在本机，并在需要时发送给你当前使用的模型。整理会消耗少量模型调用；关闭记忆后不再整理，也不再发送。</string>
     <string name="memory_use">使用记忆</string>
-    <string name="memory_empty">写下想让 AI 长期记住的内容，也可以在聊天里说“请记住：…”。</string>
+    <string name="memory_empty">写下想让 AI 长期记住的内容，也可以在聊天里直接让 AI 记住。</string>
     <string name="memory_save">保存</string>
     <string name="memory_content">我的笔记</string>
     <string name="memory_load_failed">记忆加载失败，请重试。</string>

@@ -50,6 +50,7 @@ import com.android.everytalk.ui.theme.SeaBlue
 
 internal val ChatAgentColor = Color(0xFF009688)
 internal val ChatMcpColor = Color(0xFFFF6B00)
+internal val ChatWarningDotColor = Color(0xFFFF3B30)
 
 internal enum class AgentToggleAction {
     DISABLE,
@@ -112,6 +113,39 @@ internal fun resolveAgentToggleAction(
     else -> AgentToggleAction.ENABLE_SELECTED
 }
 
+/**
+ * 仅当主服务器仍存在于当前本地服务器列表中时，会话的服务器选择才有效。
+ * 发送阶段以主服务器是否存在为准，主选择缺失时一并忽略残留的附加服务器 ID。
+ */
+internal fun activeSelectedComputerIds(
+    selectedComputerId: String?,
+    additionalComputerIds: Collection<String>,
+    availableComputerIds: Set<String>,
+): Set<String> {
+    if (selectedComputerId == null || selectedComputerId !in availableComputerIds) {
+        return emptySet()
+    }
+    return buildSet {
+        add(selectedComputerId)
+        additionalComputerIds.forEach { id ->
+            if (id in availableComputerIds) add(id)
+        }
+    }
+}
+
+/** Agent 已开启但当前会话未绑定任何有效服务器时，在标签右上角显示红点提示。 */
+internal fun shouldShowAgentMissingServerDot(
+    isAgentEnabled: Boolean,
+    selectedComputerId: String?,
+    additionalComputerIds: Collection<String>,
+    availableComputerIds: Set<String>,
+): Boolean = isAgentEnabled &&
+    activeSelectedComputerIds(
+        selectedComputerId = selectedComputerId,
+        additionalComputerIds = additionalComputerIds,
+        availableComputerIds = availableComputerIds,
+    ).isEmpty()
+
 internal fun webSearchToggleLabelRes(isSupported: Boolean, isEnabled: Boolean): Int {
     return if (!isSupported) {
         R.string.chat_input_search_unavailable
@@ -134,35 +168,46 @@ internal fun ActiveFunctionTag(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     showCloseIcon: Boolean = true,
+    showWarningDot: Boolean = false,
 ) {
     val background = if (isSystemInDarkTheme()) Color(0xFF2A2A2A) else lightBackground
-    Surface(
-        shape = RoundedCornerShape(percent = 50),
-        color = background,
-    ) {
-        Row(
-            modifier = Modifier
-                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-                .padding(horizontal = 5.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    Box(modifier = Modifier.wrapContentSize()) {
+        Surface(
+            shape = RoundedCornerShape(percent = 50),
+            color = background,
         ) {
-            Icon(
-                painter = painterResource(iconRes),
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(14.dp),
-            )
-            Spacer(Modifier.width(2.dp))
-            Text(text = label, fontSize = 13.sp, color = tint, maxLines = 1)
-            if (showCloseIcon) {
-                Spacer(Modifier.width(2.dp))
+            Row(
+                modifier = Modifier
+                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                    .padding(horizontal = 5.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Icon(
-                    painter = painterResource(R.drawable.ic_close),
-                    contentDescription = closeContentDescription,
+                    painter = painterResource(iconRes),
+                    contentDescription = null,
                     tint = tint,
-                    modifier = Modifier.size(12.dp),
+                    modifier = Modifier.size(14.dp),
                 )
+                Spacer(Modifier.width(2.dp))
+                Text(text = label, fontSize = 13.sp, color = tint, maxLines = 1)
+                if (showCloseIcon) {
+                    Spacer(Modifier.width(2.dp))
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close),
+                        contentDescription = closeContentDescription,
+                        tint = tint,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
             }
+        }
+        if (showWarningDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(7.dp)
+                    .background(ChatWarningDotColor, CircleShape),
+            )
         }
     }
 }

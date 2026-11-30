@@ -8,6 +8,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -67,7 +68,13 @@ internal class AuthRepository(
                 mutableStartup.value = AuthStartupState(initialized = true, onboardingCompleted = true)
             }
             AuthMode.SIGNED_IN -> {
-                accountManager.restoreStoredSession().join()
+                // 恢复会话会先从本机加密存储读出缓存账号，再联网 getUser/刷新 token。
+                // 启动骨架只等本机缓存读出（毫秒级），联网校验放后台：网络慢或认证服务不可达时，
+                // 原来要等 OkHttp 超时（十几秒）才进主界面。校验失败会经 observeAccountState 切到 SessionExpired。
+                val restore = accountManager.restoreStoredSession()
+                val cachedUser = scope.launch { accountManager.state.first { it.user != null } }
+                restore.invokeOnCompletion { cachedUser.cancel() }
+                cachedUser.join()
                 completeSignedInStartup()
             }
             AuthMode.UNSET -> {

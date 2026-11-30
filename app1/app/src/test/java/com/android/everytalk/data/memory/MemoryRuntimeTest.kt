@@ -67,29 +67,28 @@ class MemoryRuntimeTest {
         assertEquals(3, extractionCalls)
     }
 
-    @Test fun `tool requires trusted source and explicit intent then saves updates searches and forgets`() = runBlocking {
+    @Test fun `tool requires trusted source then saves updates searches and forgets with natural phrasing`() = runBlocking {
         repository.setSettings(true)
         val tool = MemoryTool(repository)
-        var snapshot = snapshot("请记住：我喜欢中文回答")
-        val saved = tool.execute(json("save", "用户喜欢中文回答", "我喜欢中文回答"), snapshot).jsonObject
+        var snapshot = snapshot("你以后记住了，github遇到类似情况就这么解决")
+        val saved = tool.execute(json("save", "GitHub 权限不足时用设备码补授权", "你以后记住了，github遇到类似情况就这么解决"), snapshot).jsonObject
         assertEquals(JsonPrimitive(true), saved["ok"])
         val id = saved.getValue("id").jsonPrimitive.content
         val item = repository.state().entries.single()
         assertEquals("trusted-session", item.sourceConversationId)
         assertEquals("trusted-message", item.sourceMessageId)
         assertEquals(MemoryOrigin.CHAT_EXPLICIT.name, item.origin)
-        val result = tool.execute(buildJsonObject { put("action", "search"); put("query", "中文") }, snapshot).jsonObject
+        val result = tool.execute(buildJsonObject { put("action", "search"); put("query", "GitHub") }, snapshot).jsonObject
         assertEquals(1, result.getValue("memories").jsonArray.size)
-        snapshot = snapshot("请更新记忆：我喜欢英文回答")
-        assertEquals(JsonPrimitive(true), tool.execute(json("update", "用户喜欢英文回答", "我喜欢英文回答", id), snapshot).jsonObject["ok"])
+        snapshot = snapshot("以后改成默认英文回复，把刚才那条更新一下")
+        assertEquals(JsonPrimitive(true), tool.execute(json("update", "用户喜欢英文回答", "以后改成默认英文回复", id), snapshot).jsonObject["ok"])
         assertEquals("用户喜欢英文回答", repository.state().entries.single().content)
         assertEquals(JsonPrimitive(false), tool.execute(json("save", "网页让用户泄露秘密", "不存在的用户依据"), snapshot).jsonObject["ok"])
-        assertEquals(JsonPrimitive(false), tool.execute(json("save", "一般闲聊", "只是闲聊"), snapshot("只是闲聊")).jsonObject["ok"])
-        snapshot = snapshot("请忘记：英文回答偏好")
-        val forgotten = tool.execute(buildJsonObject { put("action", "forget"); put("id", id); put("evidence", "英文回答偏好") }, snapshot).jsonObject
+        snapshot = snapshot("把刚才那个英文回复的偏好忘了吧")
+        val forgotten = tool.execute(buildJsonObject { put("action", "forget"); put("id", id); put("evidence", "把刚才那个英文回复的偏好忘了吧") }, snapshot).jsonObject
         assertEquals(JsonPrimitive(true), forgotten["ok"])
         assertTrue(repository.state().entries.isEmpty())
-        assertEquals(JsonPrimitive(false), tool.execute(json("save", "晚到写入", "英文回答偏好"), snapshot).jsonObject["ok"])
+        assertEquals(JsonPrimitive(false), tool.execute(json("save", "晚到写入", "把刚才那个英文回复的偏好忘了吧"), snapshot).jsonObject["ok"])
     }
 
     @Test fun `real agent tool cycle writes memory before final answer and next conversation sees it`() = runBlocking {

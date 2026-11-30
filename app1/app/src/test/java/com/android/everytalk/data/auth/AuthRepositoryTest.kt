@@ -74,6 +74,25 @@ class AuthRepositoryTest {
     }
 
     @Test
+    fun `已登录启动只等本机缓存账号不等联网校验`() = runTest {
+        val user = AccountUser(id = "user-1", email = "user@example.com")
+        val state = MutableStateFlow(AccountUiState(configured = true, initialized = true))
+        val manager = mockk<AccountManager>(relaxed = true)
+        every { manager.state } returns state.asStateFlow()
+        // 联网校验一直没返回（弱网/认证服务不可达）。
+        every { manager.restoreStoredSession() } returns Job()
+        val repository = AuthRepository(manager, MemoryAuthModeStore(AuthMode.SIGNED_IN), backgroundScope)
+        runCurrent()
+        assertTrue(!repository.startup.value.initialized)
+
+        state.value = state.value.copy(user = user)
+        runCurrent()
+
+        assertTrue(repository.startup.value.initialized)
+        assertEquals(AuthState.SignedIn(user), repository.state.value)
+    }
+
+    @Test
     fun `LocalOnly 启动不恢复会话`() = runTest {
         val state = MutableStateFlow(AccountUiState(configured = true, initialized = true))
         val manager = mockk<AccountManager>(relaxed = true)
