@@ -37,7 +37,7 @@ async function gunzipBase64(value: string): Promise<string> {
   return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
 }
 
-const stepTypes: Record<string, ExecutionStepItem["type"]> = { Search: "search", Web: "web", Tool: "tool", Agent: "tool" };
+const stepTypes: Record<string, ExecutionStepItem["type"]> = { Search: "search", Web: "web", Tool: "tool", Agent: "agent" };
 
 /** 安卓 Message JSON → 网页流式展示结构。Agent 的工具步骤在 executionTrace 里，正文为空时按顺序拼 Content。 */
 export function fromAndroidMessage(message: JsonObject): ModelResult {
@@ -63,7 +63,7 @@ export function fromAndroidMessage(message: JsonObject): ModelResult {
 
 /** 网页流式结构 → 安卓 Message JSON（安卓按同一个数据类解码）。 */
 export function toAndroidMessage(messageUuid: string, result: ModelResult): JsonObject {
-  const types = { search: "Search", web: "Web", tool: "Tool" } as const;
+  const types = { search: "Search", web: "Web", tool: "Tool", agent: "Agent" } as const;
   return {
     messageUuid,
     message: {

@@ -1,6 +1,7 @@
 'use client'
 
 import { Image as ImageIcon, FileText, Headphones, Video, ArrowDownLeft, ArrowUpRight, RefreshCw } from 'lucide-react'
+import { AppSelect } from './AppSelect'
 import { imageProtocol } from './model'
 import { ModelIcon } from './ModelIcon'
 import {
@@ -103,26 +104,24 @@ export function ModelParametersFields({
   )
 
   const imageChoice = (key: string, label: string, options: string[]) => (
-    <label key={key} className="et-form-field">
+    <div key={key} className="et-form-field">
       <span className="et-form-label">{label}</span>
-      <select
+      <AppSelect
+        ariaLabel={label}
         value={String(parameters[imageParameterNames[key]] ?? config[key] ?? '')}
-        onChange={event => {
-          const value = event.target.value || null
+        onChange={rawValue => {
+          const value = rawValue || null
           patch({
             [key]: value,
             ...(imageParameterNames[key] ? { modelParameters: { ...parameters, [imageParameterNames[key]]: value } } : {}),
           })
         }}
-      >
-        <option value="">默认</option>
-        {options.map(value => (
-          <option value={value} key={value}>
-            {value}
-          </option>
-        ))}
-      </select>
-    </label>
+        options={[
+          { value: '', label: '默认' },
+          ...options.map(value => ({ value, label: value })),
+        ]}
+      />
+    </div>
   )
 
   return (
@@ -207,7 +206,7 @@ export function ModelParametersFields({
                       }}
                     >
                       <Icon size={14} />
-                      <span>{label}</span>
+                      {label}
                     </button>
                   )
                 })}
@@ -223,55 +222,24 @@ export function ModelParametersFields({
           <small>控制底层接口适配器、上下文窗口及思考深度</small>
         </div>
         <div className="et-parameter-grid">
-          <label className="et-form-field">
+          <div className="et-form-field">
             <span className="et-form-label">API 协议格式</span>
-            <select value={protocol} onChange={event => patchParameters({ protocolOverride: event.target.value })}>
-              <option value="OPENAI_COMPATIBLE">OpenAI · Chat Completions</option>
-              <option value="CODEX">OpenAI · Responses</option>
-              <option value="ANTHROPIC">Anthropic · Messages</option>
-              <option value="GEMINI">Google · Generate Content</option>
-            </select>
-          </label>
+            <AppSelect
+              ariaLabel="API 协议格式"
+              value={protocol}
+              onChange={rawValue => patchParameters({ protocolOverride: rawValue })}
+              options={[
+                { value: 'OPENAI_COMPATIBLE', label: 'OpenAI · Chat Completions' },
+                { value: 'CODEX', label: 'OpenAI · Responses' },
+                { value: 'ANTHROPIC', label: 'Anthropic · Messages' },
+                { value: 'GEMINI', label: 'Google · Generate Content' },
+              ]}
+            />
+          </div>
 
           {textOutput && (
             <>
-              <label className="et-form-field">
-                <span className="et-form-label">采样温度 (Temperature · 0~2)</span>
-                <input
-                  type="number"
-                  min="0"
-                  max="2"
-                  step="0.1"
-                  placeholder="0.7 (默认)"
-                  value={String(parameters.temperature ?? config.temperature ?? '')}
-                  onChange={event => {
-                    const val = event.target.value === '' ? null : Number(event.target.value)
-                    patch({
-                      temperature: val,
-                      modelParameters: { ...parameters, temperature: val },
-                    })
-                  }}
-                />
-              </label>
-              <label className="et-form-field">
-                <span className="et-form-label">核采样 (Top-P · 0~1)</span>
-                <input
-                  type="number"
-                  min="0"
-                  max="1"
-                  step="0.05"
-                  placeholder="1.0 (默认)"
-                  value={String(parameters.topP ?? config.topP ?? '')}
-                  onChange={event => {
-                    const val = event.target.value === '' ? null : Number(event.target.value)
-                    patch({
-                      topP: val,
-                      modelParameters: { ...parameters, topP: val },
-                    })
-                  }}
-                />
-              </label>
-              {field('outputLimit', '最大输出 Tokens', '4096')}
+              {field('outputLimit', '最大输出 tokens', '4096')}
               <label className="et-form-field">
                 <span className="et-form-label">上下文窗口 Tokens</span>
                 <input
@@ -282,12 +250,12 @@ export function ModelParametersFields({
                   onChange={event => patchParameters({ contextLimit: Number(event.target.value) })}
                 />
               </label>
-              <label className="et-form-field">
+              <div className="et-form-field">
                 <span className="et-form-label">思考程度 (Reasoning Effort)</span>
-                <select
+                <AppSelect
+                  ariaLabel="思考程度 (Reasoning Effort)"
                   value={effort}
-                  onChange={event => {
-                    const value = event.target.value
+                  onChange={value => {
                     const effortParameter = { name: 'reasoning_effort', value, type: 'STRING', enabled: true }
                     const replaced = customParameters
                       .map(item =>
@@ -308,8 +276,7 @@ export function ModelParametersFields({
                           }
                     )
                   }}
-                >
-                  {(protocol === 'ANTHROPIC'
+                  options={(protocol === 'ANTHROPIC'
                     ? ['none', 'low', 'medium', 'high', 'max']
                     : protocol === 'GEMINI'
                       ? ['none', 'minimal', 'low', 'medium', 'high']
@@ -319,13 +286,9 @@ export function ModelParametersFields({
                   )
                     .concat(effort)
                     .filter((value, index, values) => values.indexOf(value) === index)
-                    .map(value => (
-                      <option key={value} value={value}>
-                        {value}
-                      </option>
-                    ))}
-                </select>
-              </label>
+                    .map(value => ({ value, label: value }))}
+                />
+              </div>
               {['ANTHROPIC', 'GEMINI'].includes(protocol) && (
                 <label className="et-form-field">
                   <span className="et-form-label">思考预算 Tokens</span>
@@ -375,10 +338,10 @@ export function ModelParametersFields({
       )}
 
       {capability.input.includes('audio') && (
-        <p className="et-parameter-note">音频输入能力已记录，聊天附件仍受当前接口支持的上传格式限制。</p>
+        <p className="et-parameter-note">可通过聊天附件发送音频；可识别的格式取决于模型接口。</p>
       )}
       {capability.input.includes('video') && (
-        <p className="et-parameter-note">视频输入能力已记录，当前聊天适配器暂不直接上传视频文件流。</p>
+        <p className="et-parameter-note">可通过聊天附件发送视频；可识别的格式取决于模型接口。</p>
       )}
       {capability.output.some(item => item === 'audio' || item === 'video') && (
         <p role="status" className="et-parameter-note">

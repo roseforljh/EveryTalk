@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { ModelParametersFields } from '../src/ModelParametersFields'
 import { findCatalogModel, imageParameterKeys, modelCapabilities, normalizeModalities, withCatalogModel, type CatalogModel, withModelId } from '../src/model-capabilities'
 import { generate, imageProtocol, imageRequest, modelProtocol, modelRequest } from '../src/model'
-import type { JsonObject } from '../src/types'
+import type { JsonObject, StoredRecord } from '../src/types'
 
 const config = { address: 'https://api.example/v1', apiKey: 'test-key', model: 'model-a' }
 
@@ -32,6 +32,36 @@ describe('models.dev 能力与参数', () => {
     expect(synced.body.reasoning_effort).toBe('high')
     expect(modelProtocol({ ...config, modelParameters: { protocolOverride: 'CODEX' } })).toBe('responses')
     expect(() => modelRequest({ ...config, modelParameters: { inputModalities: ['text'] } }, [], '', [{ mime: 'image/png', dataUrl: 'data:image/png;base64,AQID' }])).toThrow('图片输入')
+  })
+
+  test('Gemini 与 OpenAI 兼容协议分别编码视频和音频', () => {
+    const history: StoredRecord[] = [{ key: 'messages:1', id: '1', entity: 'messages', deleted: false, payload: { sender: 'User', text: '检查媒体' } }]
+    const attachments = [{ mime: 'video/mp4', dataUrl: 'data:video/mp4;base64,AQID' }, { mime: 'audio/mpeg', dataUrl: 'data:audio/mpeg;base64,BAUG' }]
+    expect(modelRequest(config, history, '', attachments).body.messages).toEqual([{ role: 'user', content: [
+      { type: 'text', text: '检查媒体' }, { type: 'image_url', image_url: { url: attachments[0]!.dataUrl } }, { type: 'input_audio', input_audio: { data: 'BAUG', format: 'mp3' } },
+    ] }])
+    expect(modelRequest({ ...config, channel: 'Gemini' }, history, '', attachments).body.contents).toEqual([{ role: 'user', parts: [
+      { text: '检查媒体' }, { inline_data: { mime_type: 'video/mp4', data: 'AQID' } }, { inline_data: { mime_type: 'audio/mpeg', data: 'BAUG' } },
+    ] }])
+  })
+
+  test('四种聊天协议保留 PDF 原件，不把文件名当正文', () => {
+    const history: StoredRecord[] = [{ key: 'messages:1', id: '1', entity: 'messages', deleted: false, payload: { sender: 'User', text: '检查文档' } }]
+    const pdf = { mime: 'application/pdf', dataUrl: 'data:application/pdf;base64,AQID', name: '原件.pdf' }
+    expect(modelRequest(config, history, '', [pdf]).body.messages).toMatchObject([{ content: [{}, { type: 'file', file: { filename: pdf.name, file_data: pdf.dataUrl } }] }])
+    expect(modelRequest({ ...config, channel: 'Codex' }, history, '', [pdf]).body.input).toMatchObject([{ content: [{}, { type: 'input_file', filename: pdf.name, file_data: pdf.dataUrl }] }])
+    expect(modelRequest({ ...config, channel: 'Anthropic' }, history, '', [pdf]).body.messages).toMatchObject([{ content: [{}, { type: 'document', title: pdf.name, source: { type: 'base64', media_type: pdf.mime, data: 'AQID' } }] }])
+    expect(modelRequest({ ...config, channel: 'Gemini' }, history, '', [pdf]).body.contents).toMatchObject([{ parts: [{}, { inline_data: { mime_type: pdf.mime, data: 'AQID' } }] }])
+  })
+
+  test('OpenAI 多参考图编辑保留所有图片和代理查询参数', () => {
+    const images = ['AQID', 'BAUG'].map(data => ({ mime: 'image/png', dataUrl: `data:image/png;base64,${data}` }))
+    const request = imageRequest({ ...config, address: 'https://api.example/v1/chat/completions?tenant=demo', channel: 'OpenAI兼容' }, '编辑', images)
+    expect(request.target).toBe('https://api.example/v1/images/edits?tenant=demo')
+    expect(request.body.image).toEqual(images.map(image => image.dataUrl))
+    expect(() => imageRequest(config, '编辑', Array.from({ length: 17 }, () => images[0]!))).toThrow('最多支持 16 张')
+    expect(() => imageRequest({ ...config, address: 'https://edit.modal.run', model: 'qwen-image-edit' }, '编辑', images)).toThrow('只支持一张')
+    expect(() => imageRequest({ ...config, address: 'https://images.modal.run', model: 'z-image-turbo' }, '生成', images)).toThrow('不支持参考图片')
   })
 
   test('Responses、Anthropic、Gemini 的思考与输出参数分别编码', () => {
@@ -118,8 +148,8 @@ describe('models.dev 能力与参数', () => {
     expect(imageProtocol({ ...native, channel: 'Anthropic' })).toBe('unsupported')
     expect(() => imageRequest({ ...native, channel: 'Anthropic' }, '画图')).toThrow('未接入图片生成')
     const nativeHtml = renderToStaticMarkup(createElement(ModelParametersFields, { config: native, catalog: [], loading: false, error: '', onChange: () => {}, onRefresh: () => {} }))
-    expect(nativeHtml).toContain('<option value="2K">2K</option>')
-    expect(nativeHtml).toContain('<option value="16:9">16:9</option>')
+    expect(nativeHtml).toContain(',2K')
+    expect(nativeHtml).toContain(',16:9')
     expect(nativeHtml).not.toContain('图片质量')
     const request = imageRequest({ ...config, address: 'https://proxy.example/gateway/v1/chat/completions?tenant=demo', channel: 'OpenAI兼容', model: 'gemini-proxy-image' }, '画图')
     expect(request.target).toBe('https://proxy.example/gateway/v1/images/generations?tenant=demo')
@@ -127,7 +157,8 @@ describe('models.dev 能力与参数', () => {
 
   test('Responses 流在 completed 后正确结束，不把完整结果当中断丢弃', async () => {
     const previous = globalThis.fetch
-    globalThis.fetch = Object.assign(async () => new Response('data: {"type":"response.output_text.delta","delta":"完成"}\n\ndata: {"type":"response.completed"}\n\n', { headers: { 'Content-Type': 'text/event-stream' } }), { preconnect: previous.preconnect })
+    globalThis.fetch = Object.assign(async (url: RequestInfo | URL) => String(url).endsWith('/v1/chat/runs') ? new Response(null, { status: 404 })
+      : new Response('data: {"type":"response.output_text.delta","delta":"完成"}\n\ndata: {"type":"response.completed"}\n\n', { headers: { 'Content-Type': 'text/event-stream' } }), { preconnect: previous.preconnect })
     try {
       const result = await generate({ access_token: 'token' } as Parameters<typeof generate>[0], modelRequest({ ...config, modelParameters: { protocolOverride: 'CODEX' } }, [], ''), new AbortController().signal, () => {})
       expect(result.text).toBe('完成')

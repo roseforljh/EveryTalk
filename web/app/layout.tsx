@@ -59,8 +59,8 @@ export const viewport: Viewport = {
   ],
 }
 
-// 首次绘制前应用上次主题，避免深浅切换闪屏；禁用存储时自动使用系统偏好。
-const themeScript = `try{var t=localStorage.getItem('everytalk-theme');document.documentElement.dataset.theme=t==='dark'||t==='light'?t:matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'}catch(e){document.documentElement.dataset.theme=matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'}`
+// 首次绘制前应用上次主题与强调色，避免深浅切换闪屏；禁用存储时自动使用系统偏好。
+const themeScript = `try{var t=localStorage.getItem('everytalk-theme');var l=t==='light'||(t!=='dark'&&matchMedia('(prefers-color-scheme:light)').matches);document.documentElement.dataset.theme=l?'light':'dark';var a=localStorage.getItem('everytalk-accent');if(a)document.documentElement.dataset.accent=a}catch(e){document.documentElement.dataset.theme=matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'}`
 
 export default function RootLayout({
   children,

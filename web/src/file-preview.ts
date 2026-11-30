@@ -48,6 +48,24 @@ export function readLocalAttachment(client: LocalFiles, attachment: StoredRecord
   return request
 }
 
+function fileFromInlineDataUrl(attachment: StoredRecord): File | undefined {
+  const raw = typeof attachment.payload.dataUrl === 'string' ? attachment.payload.dataUrl.trim() : ''
+  if (!raw.startsWith('data:')) return undefined
+  const comma = raw.indexOf(',')
+  if (comma < 0) return undefined
+  const header = raw.slice(5, comma)
+  const body = raw.slice(comma + 1)
+  const mimeMatch = header.split(';')[0]?.trim()
+  const mime = String(attachment.payload.mime ?? attachment.payload.mimeType ?? (mimeMatch || 'application/octet-stream'))
+  const isBase64 = header.split(';').some(part => part.trim().toLowerCase() === 'base64')
+  const bytes = isBase64
+    ? Uint8Array.from(atob(body), ch => ch.charCodeAt(0))
+    : new TextEncoder().encode(decodeURIComponent(body))
+  return new File([bytes], safeDownloadName(attachment.payload.name), { type: mime })
+}
+
 export function receiveFileForPreview(client: SyncClient, session: AuthSession, records: StoredRecord[], attachment: StoredRecord, refresh: () => Promise<AuthSession>): Promise<File> {
+  const inlineFile = fileFromInlineDataUrl(attachment)
+  if (inlineFile) return Promise.resolve(inlineFile)
   return readLocalAttachment(client, attachment, () => downloadResource(client, session, records, attachment, refresh))
 }

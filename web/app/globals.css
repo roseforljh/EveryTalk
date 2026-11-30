@@ -96,15 +96,14 @@ a:focus-visible {
   color: var(--bg);
   background: var(--fg);
 }
-::-webkit-scrollbar {
-  width: 7px;
+* {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
-::-webkit-scrollbar-track {
-  background: var(--bg);
-}
-::-webkit-scrollbar-thumb {
-  background: var(--line);
-  border-radius: 8px;
+*::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
 }
 .site-container {
   /* 按屏幕宽度保留两侧安全间距，避免 1280px 上限在宽屏上留下过大的空白。

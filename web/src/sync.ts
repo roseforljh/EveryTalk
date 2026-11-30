@@ -50,6 +50,7 @@ class SyncHttpError extends Error {
 export interface SyncSnapshot {
   records: StoredRecord[];
   cursor: number;
+  epoch?: number;
   lastSyncAt?: number;
   rejected: number;
   retryableRejected: number;

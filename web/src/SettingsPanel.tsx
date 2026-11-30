@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   Cpu,
@@ -16,6 +17,7 @@ import {
   Layers,
   Lock,
   Mail,
+  Mic,
   Monitor,
   Moon,
   Package,
@@ -33,14 +35,46 @@ import {
   Trash2,
   Upload,
   User,
+  Volume2,
   Wrench,
   X,
 } from 'lucide-react'
 import { apiBaseUrl } from './auth'
-import { extractMcpApiKey, mergeMcpApiKeyHeaders } from './settings-contract'
+import { AppSelect } from './AppSelect'
+import { extractMcpApiKey } from './settings-contract'
+import {
+  buildCustomMcpServerValue,
+  buildKeyProviderMcpValue,
+  extractKeyProviderValue,
+  matchMcpKeyProvider,
+  MCP_KEY_PROVIDERS,
+  mcpNameFromUrl,
+  validateHttpMcpUrl,
+  type McpKeyProviderSpec,
+} from './mcp-presets'
 import { isBuiltinModel } from './builtin-models'
 import { ModelIcon } from './ModelIcon'
+import { AccountAvatar } from './AccountAvatar'
 import { ModelParametersFields } from './ModelParametersFields'
+import {
+  createDefaultVoiceConfig,
+  parseVoiceConfig,
+  synthesizeAndPlaySpeech,
+  type SpeechPlaybackHandle,
+  type VoiceChatPlatform,
+  type VoicePipelineConfig,
+  type VoiceSttPlatform,
+  type VoiceTtsPlatform,
+} from './voice'
+import {
+  ACCENT_COLORS,
+  readStoredAccentColor,
+  readStoredThemeMode,
+  setAccentColorPreference,
+  setThemeModePreference,
+  type AccentColorId,
+  type ThemeMode,
+} from './theme-config'
 import {
   findCatalogModel,
   modelCapabilities,
@@ -54,6 +88,7 @@ import type { JsonObject, StoredRecord } from './types'
 
 export type SettingsTab =
   | 'models'
+  | 'voice'
   | 'mcp'
   | 'skills'
   | 'servers'
@@ -64,8 +99,7 @@ export type SettingsTab =
   | 'search'
   | 'files'
 
-type ActiveTab = 'models' | 'mcp' | 'skills' | 'servers' | 'memory' | 'account' | 'theme' | 'data'
-type ModelFilter = 'all' | 'text' | 'image'
+type ActiveTab = 'models' | 'voice' | 'mcp' | 'skills' | 'servers' | 'memory' | 'account' | 'theme' | 'data'
 type FileDownloadsController = ReturnType<typeof useFileDownloads>
 
 function normalizeSettingsTab(tab?: SettingsTab): ActiveTab {
@@ -86,6 +120,12 @@ const SETTINGS_NAV_ITEMS: Array<{
     label: '平台与模型',
     subtitle: '管理文本对话与图像生成平台密钥、模型列表与推理参数',
     Icon: SlidersHorizontal,
+  },
+  {
+    id: 'voice',
+    label: '语音模型',
+    subtitle: '配置 STT 语音识别、LLM 语音对话与 TTS 语音合成模型',
+    Icon: Mic,
   },
   {
     id: 'mcp',
@@ -189,55 +229,7 @@ const WEB_SEARCH_PROVIDERS: Array<{
   },
 ]
 
-/**
- * 与安卓端 McpDialogs.kt 中 McpServerPreset 与内置 OAuth / 邮件连接器完全对齐的预设表。
- */
-const MCP_SERVER_PRESETS: Array<{
-  id: 'CUSTOM' | 'CONTEXT7' | 'EXA_SEARCH' | 'FIRECRAWL'
-  label: string
-  defaultName: string
-  transportType: 'SSE' | 'HTTP'
-  urlTemplate: string
-  requiresKey: boolean
-  keyPlaceholder: string
-}> = [
-  {
-    id: 'CUSTOM',
-    label: '自定义',
-    defaultName: '',
-    transportType: 'SSE',
-    urlTemplate: '',
-    requiresKey: false,
-    keyPlaceholder: 'API Key（可选）',
-  },
-  {
-    id: 'CONTEXT7',
-    label: 'Context7',
-    defaultName: 'Context7',
-    transportType: 'HTTP',
-    urlTemplate: 'https://mcp.context7.com/mcp',
-    requiresKey: false,
-    keyPlaceholder: 'Context7 API Key（可选）',
-  },
-  {
-    id: 'EXA_SEARCH',
-    label: 'Exa',
-    defaultName: 'Exa Search MCP',
-    transportType: 'HTTP',
-    urlTemplate: 'https://mcp.exa.ai/mcp?exaApiKey={API_KEY}&tools=web_search_exa,get_code_context_exa',
-    requiresKey: true,
-    keyPlaceholder: '输入 Exa API Key',
-  },
-  {
-    id: 'FIRECRAWL',
-    label: 'Firecrawl',
-    defaultName: 'Firecrawl',
-    transportType: 'HTTP',
-    urlTemplate: 'https://mcp.firecrawl.dev/{API_KEY}/v2/mcp',
-    requiresKey: true,
-    keyPlaceholder: '输入 Firecrawl API Key',
-  },
-]
+
 
 const MCP_BUILTIN_CONNECTORS: Array<{
   key: string
@@ -370,14 +362,6 @@ const REMOTE_SKILL_CATALOG: Array<{
   },
 ]
 
-function capabilitySummary(config: JsonObject): string {
-  if (config.imageConfig === true) return '图片生成'
-  const capability = modelCapabilities(config)
-  const names: Record<string, string> = { text: '文本', image: '图片', audio: '音频', video: '视频', pdf: 'PDF' }
-  const input = capability.input.filter(item => names[item]).map(item => names[item]).join('/') || '文本'
-  const output = capability.output.filter(item => names[item]).map(item => names[item]).join('/') || '文本'
-  return `输入 ${input} · 输出 ${output}${capability.reasoning === false ? ' · 无思考' : ''}`
-}
 
 function resolveMcpAccentColor(name: string): string {
   const lower = name.toLowerCase()
@@ -403,10 +387,26 @@ export function SettingsPanel(props: {
   reportError: (message: string) => void
   downloads: FileDownloadsController
   initialTab?: SettingsTab
+  accountEmail?: string
+  accountAvatarUrl?: string
+  navFilter?: SettingsTab[]
+  onBack?: () => void
 }) {
-  const { records, onClose, saveSetting, saveMemory, error, reportError, downloads, initialTab } = props
+  const {
+    records,
+    onClose,
+    saveSetting,
+    saveMemory,
+    error,
+    reportError,
+    downloads,
+    initialTab,
+    accountEmail,
+    accountAvatarUrl,
+    navFilter,
+    onBack,
+  } = props
   const [tab, setTab] = useState<ActiveTab>(() => normalizeSettingsTab(initialTab))
-  const [modelFilter, setModelFilter] = useState<ModelFilter>('all')
   const [editing, setEditing] = useState<{ record?: StoredRecord; key: string; value: JsonObject }>()
   const [addModelEditor, setAddModelEditor] = useState<{ key: string; value: JsonObject }>()
   const [platformEditor, setPlatformEditor] = useState<{
@@ -418,12 +418,8 @@ export function SettingsPanel(props: {
     items: StoredRecord[]
   }>()
   const [memoryDraft, setMemoryDraft] = useState<{ record?: StoredRecord; content: string }>()
-  const [themeMode, setThemeMode] = useState<'system' | 'light' | 'dark'>(() => {
-    if (typeof window === 'undefined') return 'system'
-    const saved = localStorage.getItem('everytalk-theme')
-    if (saved === 'light' || saved === 'dark') return saved
-    return 'system'
-  })
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode())
+  const [accentColor, setAccentColor] = useState<AccentColorId>(() => readStoredAccentColor())
 
   // 各模块展开/收起状态（全部驱动 .et-collapsible-block 平滑高度动画）
   const [expandedPlatformGroups, setExpandedPlatformGroups] = useState<Record<string, boolean>>({})
@@ -438,17 +434,21 @@ export function SettingsPanel(props: {
     'ws-core-timeline': true,
   })
 
-  // MCP 新增/编辑表单状态
+  // MCP 新增/编辑表单状态（对齐最新安卓 AddMcpServerDialog 与 McpApiKeyDialog）
   const [mcpEditor, setMcpEditor] = useState<{
     record?: StoredRecord
-    preset: 'CUSTOM' | 'CONTEXT7' | 'EXA_SEARCH' | 'FIRECRAWL'
     name: string
     url: string
-    transportType: 'SSE' | 'HTTP'
     apiKey: string
     showApiKey: boolean
     hasEncryptedHeaders: boolean
     keyTouched: boolean
+  }>()
+  const [mcpKeyDialog, setMcpKeyDialog] = useState<{
+    provider: McpKeyProviderSpec
+    record?: StoredRecord
+    apiKey: string
+    showApiKey: boolean
   }>()
 
   // 技能商店 / 新建技能 / 编辑技能规则状态
@@ -468,7 +468,6 @@ export function SettingsPanel(props: {
     username: string
     authKind: 'PASSWORD' | 'PRIVATE_KEY'
     secret: string
-    runMode: 'CONTAINER' | 'DIRECT'
     cloudflareAccountName: string
     cloudflareAccountId: string
   }>()
@@ -495,21 +494,50 @@ export function SettingsPanel(props: {
   )
   const [profileSavedNotice, setProfileSavedNotice] = useState('')
 
-  const handleThemeChange = (mode: 'system' | 'light' | 'dark') => {
+  // 语音模型 (STT / LLM / TTS) 配置草稿与试听状态
+  const voiceConfigsList = records.filter(r => r.entity === 'user_settings' && !r.deleted && r.payload.kind === 'voice_configs')
+  const selectedVoiceSetting = records.find(
+    r => r.entity === 'user_settings' && !r.deleted && r.payload.kind === 'selected_models' && r.payload.key === 'voice'
+  )
+  const activeVoiceConfigId = str(valueOf(selectedVoiceSetting).configId, str(voiceConfigsList[0]?.payload.key))
+  const buildVoiceDraftState = (record?: StoredRecord) => {
+    const parsed = record ? parseVoiceConfig(record) : createDefaultVoiceConfig(crypto.randomUUID())
+    const rawVal = valueOf(record)
+    return {
+      ...parsed,
+      record,
+      sttApiKey: typeof rawVal.sttApiKey === 'string' ? rawVal.sttApiKey : '',
+      chatApiKey: typeof rawVal.chatApiKey === 'string' ? rawVal.chatApiKey : '',
+      ttsApiKey: typeof rawVal.ttsApiKey === 'string' ? rawVal.ttsApiKey : '',
+      hasSttEnc: Boolean(isObject(rawVal.sttApiKey) || (typeof rawVal.sttApiKey === 'string' && rawVal.sttApiKey)),
+      hasChatEnc: Boolean(isObject(rawVal.chatApiKey) || (typeof rawVal.chatApiKey === 'string' && rawVal.chatApiKey)),
+      hasTtsEnc: Boolean(isObject(rawVal.ttsApiKey) || (typeof rawVal.ttsApiKey === 'string' && rawVal.ttsApiKey)),
+    }
+  }
+  const [voiceDraft, setVoiceDraft] = useState<
+    VoicePipelineConfig & { record?: StoredRecord; hasSttEnc: boolean; hasChatEnc: boolean; hasTtsEnc: boolean }
+  >(() => {
+    const activeRec = voiceConfigsList.find(item => str(item.payload.key) === activeVoiceConfigId) ?? voiceConfigsList[0]
+    return buildVoiceDraftState(activeRec)
+  })
+  const [voiceSavedNotice, setVoiceSavedNotice] = useState('')
+  const [voiceTestingTts, setVoiceTestingTts] = useState(false)
+  const [voicePreviewHandle, setVoicePreviewHandle] = useState<SpeechPlaybackHandle>()
+
+  useEffect(() => {
+    return () => {
+      voicePreviewHandle?.stop()
+    }
+  }, [voicePreviewHandle])
+
+  const handleThemeChange = (mode: ThemeMode) => {
     setThemeMode(mode)
-    const isDark =
-      mode === 'system'
-        ? typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
-        : mode === 'dark'
-    if (typeof document !== 'undefined') {
-      document.documentElement.dataset.theme = isDark ? 'dark' : 'light'
-    }
-    try {
-      localStorage.setItem('everytalk-theme', mode)
-      window.dispatchEvent(new Event('storage'))
-    } catch {
-      /* 忽略受限 */
-    }
+    setThemeModePreference(mode, accentColor)
+  }
+
+  const handleAccentChange = (nextAccent: AccentColorId) => {
+    setAccentColor(nextAccent)
+    setAccentColorPreference(nextAccent, themeMode)
   }
 
   const [confirmDelete, setConfirmDelete] = useState<{
@@ -550,17 +578,9 @@ export function SettingsPanel(props: {
 
   const settings = records.filter(r => r.entity === 'user_settings' && !r.deleted)
   const models = settings.filter(r => r.payload.kind === 'api_configs')
-  const textModelsCount = models.filter(item => valueOf(item).imageConfig !== true).length
-  const imageModelsCount = models.filter(item => valueOf(item).imageConfig === true).length
-  const filteredModels = models.filter(item => {
-    const isImg = valueOf(item).imageConfig === true
-    if (modelFilter === 'text') return !isImg
-    if (modelFilter === 'image') return isImg
-    return true
-  })
 
-  // 按平台分组模型（对齐安卓端 SettingsScreen.kt 的 apiConfigsByApiKeyAndModality）
-  const groupedModels = filteredModels.reduce<
+  // 按平台分组模型（对齐安卓端 SettingsScreen.kt 的 apiConfigsByApiKeyAndModality，不区分全部/文本/图片筛选）
+  const groupedModels = models.reduce<
     Array<{
       groupKey: string
       providerLabel: string
@@ -660,7 +680,7 @@ export function SettingsPanel(props: {
       outputLimit: 4096,
       imageSize: '1024x1024',
       aspectRatio: '1:1',
-      imageConfig: modelFilter === 'image',
+      imageConfig: false,
     }
     const match = findCatalogModel(catalog, str(base.model))
     setAddModelEditor({
@@ -682,6 +702,9 @@ export function SettingsPanel(props: {
     })
   }
 
+  const visibleNavItems = navFilter?.length
+    ? SETTINGS_NAV_ITEMS.filter(item => navFilter.includes(item.id) || item.id === tab)
+    : SETTINGS_NAV_ITEMS
   const activeNavMeta = SETTINGS_NAV_ITEMS.find(item => item.id === tab) ?? SETTINGS_NAV_ITEMS[0]
 
   return (
@@ -700,12 +723,11 @@ export function SettingsPanel(props: {
             </span>
             <div>
               <strong>设置中心</strong>
-              <small>与安卓端全量对齐</small>
             </div>
           </div>
 
           <nav className="et-settings-nav" aria-label="设置分类">
-            {SETTINGS_NAV_ITEMS.map(({ id, label, Icon }) => (
+            {visibleNavItems.map(({ id, label, Icon }) => (
               <button
                 key={id}
                 type="button"
@@ -719,18 +741,46 @@ export function SettingsPanel(props: {
           </nav>
         </aside>
 
-        {/* 右侧主内容区（始终保持清晰卡片列表，所有配置/参数页面均弹出独立对话框） */}
+        {/* 右侧主内容区（无硬分割线与顶部冗余描述，内容配合渐隐穿行） */}
         <div className="et-settings-main">
           <header className="et-settings-main-header">
             <div className="et-settings-header-title">
+              {onBack && (
+                <button type="button" className="et-circle-btn" aria-label="返回个人中心" title="返回个人中心" onClick={onBack}>
+                  <ArrowLeft size={17} />
+                </button>
+              )}
               <div>
                 <h2>{activeNavMeta.label}</h2>
-                <p>{activeNavMeta.subtitle}</p>
               </div>
             </div>
-            <button type="button" className="et-msg-circle-btn" aria-label="关闭设置" onClick={onClose}>
-              <X size={18} />
-            </button>
+            <div className="et-api-card-actions">
+              {tab === 'models' && (
+                <>
+                  <button
+                    type="button"
+                    className="et-circle-btn et-settings-float-close"
+                    onClick={() => refreshCatalog(true)}
+                    aria-label="刷新模型库"
+                    title="刷新模型库"
+                  >
+                    <RefreshCw size={15} className={catalogLoading ? 'et-spin' : ''} />
+                  </button>
+                  <button
+                    type="button"
+                    className="et-circle-btn et-settings-float-close"
+                    onClick={() => startAddModel()}
+                    aria-label="添加配置"
+                    title="添加配置"
+                  >
+                    <Plus size={17} />
+                  </button>
+                </>
+              )}
+              <button type="button" className="et-circle-btn et-settings-float-close" aria-label="关闭设置" onClick={onClose}>
+                <X size={18} />
+              </button>
+            </div>
           </header>
 
           <div className="et-settings-body">
@@ -743,53 +793,76 @@ export function SettingsPanel(props: {
             {/* ==================== 1. 平台与模型配置标签页（对齐 SettingsScreenContent.kt ApiKeyItemGroup） ==================== */}
             {tab === 'models' && (
               <div className="et-settings-section-stack">
-                <div className="et-filter-bar">
-                  <div className="et-filter-chips" role="tablist" aria-label="模型类型筛选">
-                    {(
-                      [
-                        ['all', `全部 (${models.length})`],
-                        ['text', `文本对话 (${textModelsCount})`],
-                        ['image', `图片生成 (${imageModelsCount})`],
-                      ] as [ModelFilter, string][]
-                    ).map(([id, label]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        className={`et-filter-chip ${modelFilter === id ? 'is-active' : ''}`}
-                        onClick={() => setModelFilter(id)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="et-filter-chips">
-                    <button
-                      type="button"
-                      className="et-filter-chip"
-                      onClick={() => refreshCatalog(true)}
-                      title="同步刷新 models.dev 模型目录"
-                    >
-                      <RefreshCw size={14} className={catalogLoading ? 'et-spin' : ''} />
-                      <span>刷新模型库</span>
-                    </button>
-                    <button type="button" className="et-filter-chip is-active" onClick={() => startAddModel()}>
-                      <Plus size={15} />
-                      <span>添加配置</span>
-                    </button>
-                  </div>
-                </div>
 
-                {/* 按平台分组卡片列表（对齐安卓端 ApiKeyItemGroup） */}
+                {/* 按平台分组卡片列表（对齐安卓端 ApiKeyItemGroup：点击头部直接编辑商家，底部模型列表仅图标动作） */}
                 <div className="et-model-card-list">
                   {groupedModels.map(group => {
-                    const isExpanded = expandedPlatformGroups[group.groupKey] ?? true
+                    const isExpanded = expandedPlatformGroups[group.groupKey] ?? false
                     const firstVal = valueOf(group.items[0])
                     return (
                       <div key={group.groupKey} className="et-api-card">
                         <div className="et-api-card-head">
                           <div
                             className="et-api-card-title"
-                            style={{ cursor: 'pointer' }}
+                            style={!group.isBuiltin ? { cursor: 'pointer' } : undefined}
+                            title={!group.isBuiltin ? '点击编辑商家、接口地址与 API Key' : undefined}
+                            onClick={() => {
+                              if (group.isBuiltin) return
+                              setPlatformEditor({
+                                groupKey: group.groupKey,
+                                provider: group.providerLabel,
+                                channel: str(firstVal.channel, 'OpenAI兼容'),
+                                address: group.addressLabel,
+                                apiKey: '',
+                                items: group.items,
+                              })
+                            }}
+                          >
+                            <span className="et-model-icon-badge">
+                              <ModelIcon model={str(firstVal.model)} />
+                            </span>
+                            <div className="et-api-card-title-text">
+                              <strong>{group.isBuiltin ? '默认配置' : group.providerLabel}</strong>
+                              {!group.isBuiltin && (
+                                <div className="et-muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                                  {group.addressLabel} · {secretMark(firstVal)}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <div className="et-api-card-actions">
+                            {group.isBuiltin ? (
+                              <span className="et-muted" title="官方内置默认配置" style={{ display: 'inline-flex', padding: 6 }}>
+                                <Pin size={15} />
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="et-card-icon-btn is-danger"
+                                aria-label={`删除平台 ${group.providerLabel}`}
+                                title="删除整组平台配置"
+                                onClick={() =>
+                                  setConfirmDelete({
+                                    title: `删除平台「${group.providerLabel}」？`,
+                                    subtitle: `将同步移除该平台下的 ${group.items.length} 个模型配置。`,
+                                    onConfirm: async () => {
+                                      for (const item of group.items) {
+                                        await saveSetting('api_configs', str(item.payload.key), valueOf(item), item, true)
+                                      }
+                                    },
+                                  })
+                                }
+                              >
+                                <Trash2 size={15} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="et-api-model-bar">
+                          <button
+                            type="button"
+                            className="et-api-model-toggle"
                             onClick={() =>
                               setExpandedPlatformGroups(prev => ({
                                 ...prev,
@@ -797,75 +870,43 @@ export function SettingsPanel(props: {
                               }))
                             }
                           >
-                            <span className="et-model-icon-badge">
-                              <ModelIcon model={str(firstVal.model)} />
+                            <span className="et-api-model-toggle-text">
+                              <strong>模型列表</strong>
+                              <small className="et-muted">{group.items.length} 个模型</small>
                             </span>
-                            <div className="et-api-card-title-text">
-                              <div className="et-api-card-title-row">
-                                <strong>{group.providerLabel}</strong>
-                                <span className="et-model-type-badge">{group.items.length} 个模型</span>
-                                {group.isBuiltin && <span className="et-model-type-badge is-builtin">官方内置</span>}
-                              </div>
-                              <div className="et-muted" style={{ fontSize: 12.5 }}>
-                                {group.addressLabel} · {group.isBuiltin ? '默认激活' : secretMark(firstVal)}
-                              </div>
+                            <ChevronDown
+                              size={15}
+                              className={`et-chevron-anim ${isExpanded ? 'is-expanded' : ''}`}
+                            />
+                          </button>
+                          {!group.isBuiltin && (
+                            <div className="et-api-card-actions">
+                              <button
+                                type="button"
+                                className="et-card-icon-btn"
+                                aria-label="刷新模型列表"
+                                title="刷新模型列表"
+                                onClick={() => refreshCatalog(true)}
+                              >
+                                <RefreshCw size={14} className={catalogLoading ? 'et-spin' : ''} />
+                              </button>
+                              <button
+                                type="button"
+                                className="et-card-icon-btn"
+                                aria-label="添加模型"
+                                title="向当前平台添加模型"
+                                onClick={() =>
+                                  startAddModel({
+                                    provider: group.providerLabel,
+                                    channel: str(firstVal.channel, 'OpenAI兼容'),
+                                    address: group.addressLabel,
+                                  })
+                                }
+                              >
+                                <Plus size={16} />
+                              </button>
                             </div>
-                          </div>
-                          <div className="et-api-card-actions">
-                            {!group.isBuiltin && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="et-filter-chip"
-                                  onClick={() =>
-                                    setPlatformEditor({
-                                      groupKey: group.groupKey,
-                                      provider: group.providerLabel,
-                                      channel: str(firstVal.channel, 'OpenAI兼容'),
-                                      address: group.addressLabel,
-                                      apiKey: '',
-                                      items: group.items,
-                                    })
-                                  }
-                                  title="编辑平台商家名称、接口地址与 API Key"
-                                >
-                                  <Edit3 size={13} />
-                                  <span>编辑商家</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="et-filter-chip"
-                                  onClick={() =>
-                                    startAddModel({
-                                      provider: group.providerLabel,
-                                      channel: str(firstVal.channel, 'OpenAI兼容'),
-                                      address: group.addressLabel,
-                                    })
-                                  }
-                                  title="向当前平台添加模型"
-                                >
-                                  <Plus size={13} />
-                                  <span>添加模型</span>
-                                </button>
-                              </>
-                            )}
-                            <button
-                              type="button"
-                              className="et-filter-chip"
-                              onClick={() =>
-                                setExpandedPlatformGroups(prev => ({
-                                  ...prev,
-                                  [group.groupKey]: !isExpanded,
-                                }))
-                              }
-                            >
-                              <span>{isExpanded ? '收起列表' : '模型列表'}</span>
-                              <ChevronDown
-                                size={14}
-                                className={`et-chevron-anim ${isExpanded ? 'is-expanded' : ''}`}
-                              />
-                            </button>
-                          </div>
+                          )}
                         </div>
 
                         <div className={`et-collapsible-block ${isExpanded ? 'is-open' : ''}`}>
@@ -875,65 +916,50 @@ export function SettingsPanel(props: {
                                 const val = valueOf(item)
                                 const builtin = isBuiltinModel(val, str(item.payload.key))
                                 const title = str(val.name, str(val.model, '未命名模型'))
-                                const isImageModel = val.imageConfig === true
+                                const modelCode = str(val.model)
                                 return (
                                   <div key={item.id} className="et-submodel-row">
                                     <div className="et-submodel-info">
-                                      <ModelIcon model={str(val.model)} />
+                                      <ModelIcon model={modelCode} />
                                       <div style={{ minWidth: 0 }}>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                          <strong style={{ fontSize: 14 }}>{title}</strong>
-                                          <span className={`et-model-type-badge ${isImageModel ? 'is-image' : ''}`}>
-                                            {isImageModel ? '图片生成' : '文本对话'}
-                                          </span>
-                                        </div>
-                                        <small className="et-muted" style={{ display: 'block', fontSize: 12 }}>
-                                          {str(val.model)} · {capabilitySummary(val)}
-                                        </small>
+                                        <strong style={{ display: 'block', fontSize: 14 }}>{title}</strong>
+                                        {modelCode && modelCode !== title && (
+                                          <small className="et-muted" style={{ display: 'block', fontSize: 12 }}>
+                                            {modelCode}
+                                          </small>
+                                        )}
                                       </div>
                                     </div>
-                                    <div className="et-api-card-actions">
-                                      {builtin ? (
+                                    {!builtin && (
+                                      <div className="et-api-card-actions">
                                         <button
                                           type="button"
-                                          className="et-filter-chip"
+                                          className="et-card-icon-btn"
+                                          aria-label={`配置 ${title} 参数`}
+                                          title="参数配置"
                                           onClick={() => startModel(item)}
                                         >
-                                          <Pin size={13} />
-                                          <span>查看详情</span>
+                                          <SlidersHorizontal size={14} />
                                         </button>
-                                      ) : (
-                                        <>
-                                          <button
-                                            type="button"
-                                            className="et-filter-chip"
-                                            aria-label={`配置 ${title} 参数`}
-                                            title="打开模型参数与能力配置对话框"
-                                            onClick={() => startModel(item)}
-                                          >
-                                            <SlidersHorizontal size={13} />
-                                            <span>参数配置</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            className="et-card-icon-btn is-danger"
-                                            aria-label={`删除 ${title}`}
-                                            title="删除此模型"
-                                            onClick={() =>
-                                              setConfirmDelete({
-                                                title: '确定删除此模型配置？',
-                                                subtitle: `删除后将同步移除「${title}」。`,
-                                                onConfirm: async () => {
-                                                  await saveSetting('api_configs', str(item.payload.key), val, item, true)
-                                                },
-                                              })
-                                            }
-                                          >
-                                            <Trash2 size={15} />
-                                          </button>
-                                        </>
-                                      )}
-                                    </div>
+                                        <button
+                                          type="button"
+                                          className="et-card-icon-btn is-danger"
+                                          aria-label={`删除 ${title}`}
+                                          title="删除模型"
+                                          onClick={() =>
+                                            setConfirmDelete({
+                                              title: '确定删除此模型配置？',
+                                              subtitle: `删除后将同步移除「${title}」。`,
+                                              onConfirm: async () => {
+                                                await saveSetting('api_configs', str(item.payload.key), val, item, true)
+                                              },
+                                            })
+                                          }
+                                        >
+                                          <Trash2 size={14} />
+                                        </button>
+                                      </div>
+                                    )}
                                   </div>
                                 )
                               })}
@@ -949,6 +975,401 @@ export function SettingsPanel(props: {
             )}
 
             {/* ==================== 2. MCP 与联网搜索标签页（完全对齐 McpSettingsContent & McpDialogs.kt） ==================== */}
+            {/* ==================== 1.5. 语音模型配置标签页 (STT / LLM / TTS) ==================== */}
+            {tab === 'voice' && (
+              <div className="et-settings-section-stack">
+                <div className="et-filter-bar">
+                  <div className="et-filter-chips" role="tablist" aria-label="语音配置方案">
+                    {voiceConfigsList.map(item => {
+                      const key = str(item.payload.key, item.id)
+                      const selectedInDraft = voiceDraft.id === key
+                      const isActiveScheme = activeVoiceConfigId === key
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`et-filter-chip ${selectedInDraft ? 'is-active' : ''}`}
+                          onClick={() => setVoiceDraft(buildVoiceDraftState(item))}
+                        >
+                          <span>{str(valueOf(item).name, '未命名语音方案')}</span>
+                          {isActiveScheme && <Check size={13} />}
+                        </button>
+                      )
+                    })}
+                    {!voiceConfigsList.length && (
+                      <span className="et-muted" style={{ fontSize: 13 }}>
+                        尚未保存语音方案，填写下方 STT / LLM / TTS 配置并保存即可启用
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="et-filter-chip"
+                    onClick={() => setVoiceDraft(buildVoiceDraftState(undefined))}
+                  >
+                    <Plus size={14} />
+                    <span>新建方案</span>
+                  </button>
+                </div>
+
+                <form
+                  className="et-settings-section-stack"
+                  onSubmit={e => {
+                    e.preventDefault()
+                    void run(async () => {
+                      const targetId = voiceDraft.id || crypto.randomUUID()
+                      const oldVal = valueOf(voiceDraft.record)
+                      const resolveSecretField = (draftKey: string, fieldName: 'sttApiKey' | 'chatApiKey' | 'ttsApiKey') => {
+                        const trimmed = draftKey.trim()
+                        if (trimmed) return trimmed
+                        return oldVal[fieldName] ?? ''
+                      }
+                      const payload: JsonObject = {
+                        name: voiceDraft.name.trim() || '默认语音方案',
+                        provider: '自定义',
+                        language: voiceDraft.language,
+                        sttPlatform: voiceDraft.sttPlatform,
+                        sttEndpoint: voiceDraft.sttEndpoint.trim(),
+                        sttModel: voiceDraft.sttModel.trim(),
+                        sttApiKey: resolveSecretField(voiceDraft.sttApiKey, 'sttApiKey'),
+                        chatPlatform: voiceDraft.chatPlatform,
+                        chatEndpoint: voiceDraft.chatEndpoint.trim(),
+                        chatModel: voiceDraft.chatModel.trim(),
+                        chatApiKey: resolveSecretField(voiceDraft.chatApiKey, 'chatApiKey'),
+                        ttsPlatform: voiceDraft.ttsPlatform,
+                        ttsEndpoint: voiceDraft.ttsEndpoint.trim(),
+                        ttsModel: voiceDraft.ttsModel.trim(),
+                        voiceName: voiceDraft.voiceName.trim() || 'alloy',
+                        ttsApiKey: resolveSecretField(voiceDraft.ttsApiKey, 'ttsApiKey'),
+                        createdAt: Number(oldVal.createdAt ?? Date.now()),
+                      }
+                      await saveSetting('voice_configs', targetId, payload, voiceDraft.record)
+                      await saveSetting('selected_models', 'voice', { configId: targetId }, selectedVoiceSetting)
+                      setVoiceSavedNotice('语音配置已加密保存并设为当前启用')
+                      window.setTimeout(() => setVoiceSavedNotice(''), 2500)
+                    })
+                  }}
+                >
+                  <div className="et-parameter-section">
+                    <div className="et-parameter-section-head">
+                      <h4>基础信息与语言</h4>
+                      <small>无需打开单独语音页面，在当前对话页开启「语音对话」或点击朗读即可直接使用</small>
+                    </div>
+                    <div className="et-parameter-grid">
+                      <label className="et-form-field">
+                        <span className="et-form-label">方案名称</span>
+                        <input
+                          required
+                          value={voiceDraft.name}
+                          onChange={e => setVoiceDraft(prev => ({ ...prev, name: e.target.value }))}
+                          placeholder="例如：OpenAI + Gemini 语音链路"
+                        />
+                      </label>
+                      <div className="et-form-field">
+                        <span className="et-form-label">识别 / 朗读语言</span>
+                        <AppSelect
+                          ariaLabel="识别 / 朗读语言"
+                          value={voiceDraft.language}
+                          onChange={language => setVoiceDraft(prev => ({ ...prev, language }))}
+                          options={[
+                            { value: 'zh-CN', label: '简体中文 (zh-CN)' },
+                            { value: 'en-US', label: 'English (en-US)' },
+                            { value: 'ja-JP', label: '日本語 (ja-JP)' },
+                            { value: 'ko-KR', label: '한국어 (ko-KR)' },
+                            { value: 'yue-HK', label: '粵語 (yue-HK)' },
+                          ]}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="et-parameter-section">
+                    <div className="et-parameter-section-head">
+                      <h4>1. STT 语音识别模型</h4>
+                      <small>点击输入栏麦克风录音并转写文字；选「浏览器原生」时无需密钥</small>
+                    </div>
+                    <div className="et-parameter-grid">
+                      <div className="et-form-field">
+                        <span className="et-form-label">STT 平台</span>
+                        <AppSelect
+                          ariaLabel="STT 平台"
+                          value={voiceDraft.sttPlatform}
+                          onChange={rawValue => {
+                            const nextPlatform = rawValue as VoiceSttPlatform
+                            const defaultEndpoints: Record<VoiceSttPlatform, string> = {
+                              OpenAI: 'https://api.openai.com/v1/audio/transcriptions',
+                              SiliconFlow: 'https://api.siliconflow.cn/v1/audio/transcriptions',
+                              Google: 'https://generativelanguage.googleapis.com',
+                              Browser: '',
+                            }
+                            const defaultModels: Record<VoiceSttPlatform, string> = {
+                              OpenAI: 'whisper-1',
+                              SiliconFlow: 'FunAudioLLM/SenseVoiceSmall',
+                              Google: 'gemini-2.5-flash',
+                              Browser: '',
+                            }
+                            setVoiceDraft(prev => ({
+                              ...prev,
+                              sttPlatform: nextPlatform,
+                              sttEndpoint: defaultEndpoints[nextPlatform],
+                              sttModel: defaultModels[nextPlatform],
+                            }))
+                          }}
+                          options={[
+                            { value: 'OpenAI', label: 'OpenAI / 兼容 (/audio/transcriptions)' },
+                            { value: 'SiliconFlow', label: 'SiliconFlow (SenseVoice / Whisper)' },
+                            { value: 'Google', label: 'Google Gemini (音频理解)' },
+                            { value: 'Browser', label: '浏览器原生语音识别 (免密钥)' },
+                          ]}
+                        />
+                      </div>
+                      {voiceDraft.sttPlatform !== 'Browser' && (
+                        <>
+                          <label className="et-form-field">
+                            <span className="et-form-label">STT 模型名</span>
+                            <input
+                              value={voiceDraft.sttModel}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, sttModel: e.target.value }))}
+                              placeholder="whisper-1 / FunAudioLLM/SenseVoiceSmall"
+                            />
+                          </label>
+                          <label className="et-form-field">
+                            <span className="et-form-label">STT API 地址</span>
+                            <input
+                              value={voiceDraft.sttEndpoint}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, sttEndpoint: e.target.value }))}
+                              placeholder="https://api.openai.com/v1/audio/transcriptions"
+                            />
+                          </label>
+                          <label className="et-form-field">
+                            <span className="et-form-label">STT API Key</span>
+                            <input
+                              type="password"
+                              value={voiceDraft.sttApiKey}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, sttApiKey: e.target.value }))}
+                              placeholder={voiceDraft.hasSttEnc ? '已加密保存 · 留空保持原密钥' : '输入 STT API Key'}
+                            />
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="et-parameter-section">
+                    <div className="et-parameter-section-head">
+                      <h4>2. LLM 语音对话模型</h4>
+                      <small>语音对话模式下生成回复；默认可直接复用当前对话所选模型</small>
+                    </div>
+                    <div className="et-parameter-grid">
+                      <div className="et-form-field">
+                        <span className="et-form-label">LLM 模式 / 平台</span>
+                        <AppSelect
+                          ariaLabel="LLM 模式 / 平台"
+                          value={voiceDraft.chatPlatform}
+                          onChange={rawValue =>
+                            setVoiceDraft(prev => ({ ...prev, chatPlatform: rawValue as VoiceChatPlatform }))
+                          }
+                          options={[
+                            { value: 'FollowActive', label: '复用当前对话模型 (推荐)' },
+                            { value: 'OpenAI', label: 'OpenAI 兼容专用' },
+                            { value: 'Google', label: 'Google Gemini 专用' },
+                            { value: 'Anthropic', label: 'Anthropic Claude 专用' },
+                            { value: 'SiliconFlow', label: 'SiliconFlow 专用' },
+                          ]}
+                        />
+                      </div>
+                      {voiceDraft.chatPlatform !== 'FollowActive' && (
+                        <>
+                          <label className="et-form-field">
+                            <span className="et-form-label">LLM 模型名</span>
+                            <input
+                              value={voiceDraft.chatModel}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, chatModel: e.target.value }))}
+                              placeholder="gpt-4o-mini / gemini-2.5-flash"
+                            />
+                          </label>
+                          <label className="et-form-field">
+                            <span className="et-form-label">LLM API 地址</span>
+                            <input
+                              value={voiceDraft.chatEndpoint}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, chatEndpoint: e.target.value }))}
+                              placeholder="https://api.openai.com/v1"
+                            />
+                          </label>
+                          <label className="et-form-field">
+                            <span className="et-form-label">LLM API Key</span>
+                            <input
+                              type="password"
+                              value={voiceDraft.chatApiKey}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, chatApiKey: e.target.value }))}
+                              placeholder={voiceDraft.hasChatEnc ? '已加密保存 · 留空保持原密钥' : '输入语音专用 LLM Key'}
+                            />
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="et-parameter-section">
+                    <div className="et-parameter-section-head">
+                      <h4>3. TTS 语音合成模型</h4>
+                      <small>用于消息朗读及语音对话模式下的自动回复播报</small>
+                    </div>
+                    <div className="et-parameter-grid">
+                      <div className="et-form-field">
+                        <span className="et-form-label">TTS 平台</span>
+                        <AppSelect
+                          ariaLabel="TTS 平台"
+                          value={voiceDraft.ttsPlatform}
+                          onChange={rawValue => {
+                            const nextPlatform = rawValue as VoiceTtsPlatform
+                            const defaultEndpoints: Record<VoiceTtsPlatform, string> = {
+                              OpenAI: 'https://api.openai.com/v1/audio/speech',
+                              SiliconFlow: 'https://api.siliconflow.cn/v1/audio/speech',
+                              Gemini: 'https://generativelanguage.googleapis.com',
+                              Minimax: 'https://api.minimax.chat/v1/t2a_v2',
+                              Browser: '',
+                            }
+                            const defaultModels: Record<VoiceTtsPlatform, string> = {
+                              OpenAI: 'tts-1',
+                              SiliconFlow: 'FunAudioLLM/CosyVoice2-0.5B',
+                              Gemini: 'gemini-2.5-flash-preview-tts',
+                              Minimax: 'speech-02-turbo',
+                              Browser: '',
+                            }
+                            const defaultVoices: Record<VoiceTtsPlatform, string> = {
+                              OpenAI: 'alloy',
+                              SiliconFlow: 'alex',
+                              Gemini: 'Kore',
+                              Minimax: 'male-qn-qingse',
+                              Browser: '',
+                            }
+                            setVoiceDraft(prev => ({
+                              ...prev,
+                              ttsPlatform: nextPlatform,
+                              ttsEndpoint: defaultEndpoints[nextPlatform],
+                              ttsModel: defaultModels[nextPlatform],
+                              voiceName: defaultVoices[nextPlatform],
+                            }))
+                          }}
+                          options={[
+                            { value: 'OpenAI', label: 'OpenAI / 兼容 (/audio/speech)' },
+                            { value: 'SiliconFlow', label: 'SiliconFlow (CosyVoice)' },
+                            { value: 'Gemini', label: 'Google Gemini (原生音频)' },
+                            { value: 'Minimax', label: 'Minimax TTS (t2a_v2)' },
+                            { value: 'Browser', label: '浏览器原生朗读 (免密钥)' },
+                          ]}
+                        />
+                      </div>
+                      {voiceDraft.ttsPlatform !== 'Browser' && (
+                        <>
+                          <label className="et-form-field">
+                            <span className="et-form-label">音色名称 (Voice)</span>
+                            <input
+                              value={voiceDraft.voiceName}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, voiceName: e.target.value }))}
+                              placeholder="alloy / Kore / alex / male-qn-qingse"
+                            />
+                          </label>
+                          <label className="et-form-field">
+                            <span className="et-form-label">TTS 模型名</span>
+                            <input
+                              value={voiceDraft.ttsModel}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, ttsModel: e.target.value }))}
+                              placeholder="tts-1 / gemini-2.5-flash-preview-tts"
+                            />
+                          </label>
+                          <label className="et-form-field">
+                            <span className="et-form-label">TTS API 地址</span>
+                            <input
+                              value={voiceDraft.ttsEndpoint}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, ttsEndpoint: e.target.value }))}
+                              placeholder="https://api.openai.com/v1/audio/speech"
+                            />
+                          </label>
+                          <label className="et-form-field">
+                            <span className="et-form-label">TTS API Key</span>
+                            <input
+                              type="password"
+                              value={voiceDraft.ttsApiKey}
+                              onChange={e => setVoiceDraft(prev => ({ ...prev, ttsApiKey: e.target.value }))}
+                              placeholder={voiceDraft.hasTtsEnc ? '已加密保存 · 留空保持原密钥' : '输入 TTS API Key'}
+                            />
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="et-dialog-actions" style={{ flexWrap: 'wrap', gap: 10 }}>
+                    {voiceSavedNotice && (
+                      <span style={{ fontSize: 13, color: '#10B981', marginRight: 'auto' }}>{voiceSavedNotice}</span>
+                    )}
+                    {voiceDraft.record && (
+                      <button
+                        type="button"
+                        className="et-dialog-cancel is-danger"
+                        style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                        disabled={saving}
+                        onClick={() => {
+                          const target = voiceDraft.record!
+                          setConfirmDelete({
+                            title: `删除语音方案「${voiceDraft.name}」？`,
+                            subtitle: '删除后该语音链路配置将从多端同步中移除。',
+                            onConfirm: async () => {
+                              await saveSetting('voice_configs', str(target.payload.key), valueOf(target), target, true)
+                              const remaining = voiceConfigsList.filter(item => item.id !== target.id)
+                              setVoiceDraft(buildVoiceDraftState(remaining[0]))
+                            },
+                          })
+                        }}
+                      >
+                        删除方案
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="et-dialog-cancel"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap', flexShrink: 0 }}
+                      disabled={saving}
+                      onClick={() => {
+                        if (voiceTestingTts) {
+                          voicePreviewHandle?.stop()
+                          setVoiceTestingTts(false)
+                          return
+                        }
+                        if (voiceDraft.ttsPlatform !== 'Browser' && !voiceDraft.ttsApiKey.trim() && voiceDraft.hasTtsEnc) {
+                          reportError('已加密的远程 TTS 密钥可在对话消息栏点击朗读验证，或重新输入密钥后试听')
+                          return
+                        }
+                        setVoiceTestingTts(true)
+                        void synthesizeAndPlaySpeech(
+                          window,
+                          voiceDraft,
+                          '你好，这里是 EveryTalk 语音合成试听。',
+                          () => setVoiceTestingTts(false),
+                          { fallbackToBrowser: voiceDraft.ttsPlatform === 'Browser' },
+                        ).then(
+                          handle => setVoicePreviewHandle(handle),
+                          reason => {
+                            setVoiceTestingTts(false)
+                            reportError(reason instanceof Error ? reason.message : 'TTS 试听失败')
+                          },
+                        )
+                      }}
+                    >
+                      <Volume2 size={15} />
+                      <span>{voiceTestingTts ? '停止试听' : '试听 TTS'}</span>
+                    </button>
+                    <button type="submit" className="et-dialog-confirm" style={{ whiteSpace: 'nowrap', flexShrink: 0 }} disabled={saving}>
+                      保存并启用方案
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {/* ==================== 2. MCP 与联网搜索标签页 ==================== */}
             {tab === 'mcp' && (
               <div className="et-settings-section-stack">
                 {/* 分区 1：MCP 服务器连接列表 */}
@@ -964,10 +1385,8 @@ export function SettingsPanel(props: {
                     className="et-filter-chip is-active"
                     onClick={() =>
                       setMcpEditor({
-                        preset: 'CUSTOM',
                         name: '',
                         url: '',
-                        transportType: 'HTTP',
                         apiKey: '',
                         showApiKey: false,
                         hasEncryptedHeaders: false,
@@ -1050,13 +1469,21 @@ export function SettingsPanel(props: {
                               className="et-card-icon-btn"
                               title="打开编辑 MCP 服务器对话框"
                               onClick={() => {
+                                const builtinProvider = matchMcpKeyProvider(val)
+                                if (builtinProvider) {
+                                  setMcpKeyDialog({
+                                    provider: builtinProvider,
+                                    record: item,
+                                    apiKey: extractKeyProviderValue(builtinProvider, val),
+                                    showApiKey: false,
+                                  })
+                                  return
+                                }
                                 const parsed = extractMcpApiKey(val.headers)
                                 setMcpEditor({
                                   record: item,
-                                  preset: (str(val.preset, 'CUSTOM') as 'CUSTOM' | 'CONTEXT7' | 'EXA_SEARCH' | 'FIRECRAWL'),
                                   name,
                                   url: str(val.url),
-                                  transportType: str(val.transportType, 'HTTP') === 'SSE' ? 'SSE' : 'HTTP',
                                   apiKey: parsed.apiKey,
                                   showApiKey: false,
                                   hasEncryptedHeaders: parsed.hasEncryptedHeaders,
@@ -1121,6 +1548,85 @@ export function SettingsPanel(props: {
                                 ))}
                               </div>
                             </div>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+
+                  {/* 未接入的内置 Key 服务行（对齐最新安卓 McpDialogs McpKeyProvider 列表项） */}
+                  {MCP_KEY_PROVIDERS.filter(
+                    provider => !mcpServers.some(item => matchMcpKeyProvider(valueOf(item))?.id === provider.id)
+                  ).map(provider => {
+                    const sharedSearchRecord = provider.webSearchProviderId
+                      ? searches.find(
+                          r =>
+                            str(r.payload.key).toLowerCase() === provider.webSearchProviderId ||
+                            str(valueOf(r).providerId).toLowerCase() === provider.webSearchProviderId
+                        )
+                      : undefined
+                    const sharedKey = typeof valueOf(sharedSearchRecord).apiKey === 'string' ? str(valueOf(sharedSearchRecord).apiKey) : ''
+                    const hintText = sharedKey
+                      ? '将自动复用「联网搜索」中已保存的 API Key'
+                      : provider.keyRequired
+                        ? '需要 API Key，点击配置即可接入'
+                        : 'Key 可选，开启开关即可快速接入'
+
+                    return (
+                      <div key={provider.serverId} className="et-search-provider-card">
+                        <div className="et-search-provider-top">
+                          <span
+                            className="et-provider-icon-box"
+                            style={{
+                              background: `${provider.accentColor}1F`,
+                              color: provider.accentColor,
+                            }}
+                          >
+                            <Wrench size={20} />
+                          </span>
+                          <div
+                            className="et-provider-info"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() =>
+                              setMcpKeyDialog({
+                                provider,
+                                apiKey: sharedKey,
+                                showApiKey: false,
+                              })
+                            }
+                          >
+                            <strong>
+                              <span>{provider.displayName}</span>
+                              <span className="et-model-type-badge">内置</span>
+                            </strong>
+                            <small>
+                              {provider.description} · {hintText}
+                            </small>
+                          </div>
+                          <div className="et-search-provider-controls">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={false}
+                              aria-label={`启用 ${provider.displayName}`}
+                              className="et-switch"
+                              onClick={() => {
+                                if (provider.keyRequired && !sharedKey.trim()) {
+                                  setMcpKeyDialog({
+                                    provider,
+                                    apiKey: '',
+                                    showApiKey: false,
+                                  })
+                                  return
+                                }
+                                void run(async () => {
+                                  const nextValue = buildKeyProviderMcpValue(provider, sharedKey)
+                                  await saveSetting('mcp_configs', provider.serverId, nextValue)
+                                })
+                              }}
+                            >
+                              <span className="et-switch-thumb" />
+                            </button>
                           </div>
                         </div>
                       </div>
@@ -1575,7 +2081,6 @@ export function SettingsPanel(props: {
                           username: 'ubuntu',
                           authKind: 'PRIVATE_KEY',
                           secret: '',
-                          runMode: 'CONTAINER',
                           cloudflareAccountName: '',
                           cloudflareAccountId: '',
                         })
@@ -1623,11 +2128,7 @@ export function SettingsPanel(props: {
                                   <strong>{name}</strong>
                                   <span className="et-model-type-badge is-image">已就绪</span>
                                   <span className="et-model-type-badge">
-                                    {isCloudflare
-                                      ? 'Cloudflare Sandbox'
-                                      : str(val.runMode) === 'DIRECT'
-                                        ? 'SSH · 主机直连'
-                                        : 'SSH · Docker 容器'}
+                                    {isCloudflare ? 'Cloudflare Sandbox' : 'SSH · 主机直连'}
                                   </span>
                                 </div>
                                 <div className="et-muted" style={{ fontSize: 12.5, marginTop: 2 }}>
@@ -1672,7 +2173,6 @@ export function SettingsPanel(props: {
                                     username: str(val.username, 'ubuntu'),
                                     authKind: str(val.authKind) === 'PASSWORD' ? 'PASSWORD' : 'PRIVATE_KEY',
                                     secret: '',
-                                    runMode: str(val.runMode) === 'DIRECT' ? 'DIRECT' : 'CONTAINER',
                                     cloudflareAccountName: str(val.cloudflareAccountName),
                                     cloudflareAccountId: str(val.cloudflareAccountId),
                                   })
@@ -2055,16 +2555,15 @@ export function SettingsPanel(props: {
                 <div className="et-api-card">
                   <div className="et-api-card-head">
                     <div className="et-api-card-title">
-                      <span
-                        className="et-avatar"
-                        style={{ width: 52, height: 52, fontSize: 20 }}
-                      >
-                        {(displayNameDraft.trim() || 'E').slice(0, 1).toUpperCase()}
-                      </span>
+                      <AccountAvatar
+                        avatarUrl={accountAvatarUrl}
+                        displayName={displayNameDraft || 'EveryTalk 用户'}
+                        size={52}
+                      />
                       <div>
                         <strong style={{ fontSize: 16 }}>{displayNameDraft || 'EveryTalk 用户'}</strong>
                         <div className="et-muted" style={{ fontSize: 13, marginTop: 2 }}>
-                          preview@everytalk.local · 端到端加密同步已就绪
+                          {accountEmail || '未绑定邮箱'} · 端到端加密同步已就绪
                         </div>
                       </div>
                     </div>
@@ -2116,7 +2615,7 @@ export function SettingsPanel(props: {
               </div>
             )}
 
-            {/* ==================== 7. 外观主题标签页（对齐安卓端 AppThemeController） ==================== */}
+            {/* ==================== 7. 外观主题与强调色标签页（对齐安卓端 AppThemeController & AccentPalette.kt） ==================== */}
             {tab === 'theme' && (
               <div className="et-settings-section-stack">
                 <div className="et-theme-selector-grid">
@@ -2164,6 +2663,34 @@ export function SettingsPanel(props: {
                       </button>
                     )
                   })}
+                </div>
+
+                {/* 强调色选择（对齐安卓端 AccentPalette.kt 10 种配色） */}
+                <div className="et-parameter-section">
+                  <div className="et-parameter-section-head">
+                    <h4>强调色 (Accent Color)</h4>
+                    <small>同步控制发送按钮底色与个人消息气泡色调，与安卓端 10 色盘一致</small>
+                  </div>
+                  <div className="et-accent-grid" role="radiogroup" aria-label="强调色">
+                    {ACCENT_COLORS.map(item => {
+                      const active = accentColor === item.id || (accentColor === 'default' && item.id === 'black')
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className={`et-accent-chip ${active ? 'is-active' : ''}`}
+                          onClick={() => handleAccentChange(item.id)}
+                        >
+                          <span className="et-accent-swatch" style={{ background: item.swatch }}>
+                            {active && <Check size={12} color={item.id === 'yellow' || item.id === 'lime' ? '#000' : '#fff'} strokeWidth={3} />}
+                          </span>
+                          <span>{item.label}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
                 </div>
               </div>
             )}
@@ -2251,7 +2778,7 @@ export function SettingsPanel(props: {
                   </div>
                 </div>
 
-                {/* 本地自动归档目录配置 */}
+                {/* AI 文件自动保存与本地归档目录配置 */}
                 <div className="et-api-card">
                   <div className="et-api-card-head">
                     <div className="et-api-card-title">
@@ -2259,24 +2786,40 @@ export function SettingsPanel(props: {
                         <FolderOpen size={18} />
                       </span>
                       <div>
-                        <strong>
-                          {downloads.supported
-                            ? downloads.preferences
-                              ? `本地归档目录：${downloads.preferences.directory.name || '已选择本地文件夹'}`
-                              : '未设置自动保存目录'
-                            : '当前浏览器使用常规下载'}
-                        </strong>
+                        <strong>AI 文件自动保存</strong>
                         <div className="et-muted" style={{ fontSize: 12.5, marginTop: 4, lineHeight: 1.5 }}>
                           {downloads.supported
                             ? downloads.preferences
-                              ? `${downloads.preferences.enabled ? '自动保存已开启，新收到的同步文件会自动保存到该目录' : '已暂停自动保存，点击附件时仍可手动写入此目录'}`
+                              ? `当前目录：${downloads.preferences.directory.name || '已选择本地文件夹'} · ${
+                                  downloads.preferences.enabled ? '自动保存已开启' : '已暂停自动保存'
+                                }`
                               : '授权本地文件夹后，可将 AI 生成的附件与代码自动归档到本机目录'
                             : '当前浏览器不支持目录授权接口，点击附件时直接触发浏览器下载'}
                         </div>
+                        {downloads.error && (
+                          <div className="et-error" role="alert" style={{ fontSize: 12, marginTop: 4 }}>
+                            {downloads.error}
+                          </div>
+                        )}
+                        {downloads.status && (
+                          <div className="et-muted" role="status" style={{ fontSize: 12, marginTop: 4 }}>
+                            {downloads.status}
+                          </div>
+                        )}
                       </div>
                     </div>
                     {downloads.supported && (
                       <div className="et-filter-chips">
+                        {downloads.preferences && (
+                          <button
+                            type="button"
+                            className="et-filter-chip"
+                            disabled={saving}
+                            onClick={() => void run(downloads.authorize)}
+                          >
+                            恢复授权
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="et-filter-chip"
@@ -2288,13 +2831,11 @@ export function SettingsPanel(props: {
                         {downloads.preferences && (
                           <button
                             type="button"
-                            role="switch"
-                            aria-checked={downloads.preferences.enabled}
-                            aria-label="自动保存新附件"
-                            className={`et-switch ${downloads.preferences.enabled ? 'is-checked' : ''}`}
+                            className={`et-filter-chip ${downloads.preferences.enabled ? '' : 'is-active'}`}
+                            disabled={saving}
                             onClick={() => void run(downloads.toggle)}
                           >
-                            <span className="et-switch-thumb" />
+                            {downloads.preferences.enabled ? '暂停自动保存' : '恢复自动保存'}
                           </button>
                         )}
                       </div>
@@ -2457,21 +2998,23 @@ export function SettingsPanel(props: {
                     onChange={e => setWorkspacePreviewDraft({ ...workspacePreviewDraft, port: e.target.value })}
                   />
                 </label>
-                <label className="et-form-field">
+                <div className="et-form-field">
                   <span className="et-form-label">转发协议</span>
-                  <select
+                  <AppSelect
+                    ariaLabel="转发协议"
                     value={workspacePreviewDraft.protocol}
-                    onChange={e =>
+                    onChange={rawValue =>
                       setWorkspacePreviewDraft({
                         ...workspacePreviewDraft,
-                        protocol: e.target.value as 'HTTP' | 'HTTPS',
+                        protocol: rawValue as 'HTTP' | 'HTTPS',
                       })
                     }
-                  >
-                    <option value="HTTP">HTTP</option>
-                    <option value="HTTPS">HTTPS</option>
-                  </select>
-                </label>
+                    options={[
+                      { value: 'HTTP', label: 'HTTP' },
+                      { value: 'HTTPS', label: 'HTTPS' },
+                    ]}
+                  />
+                </div>
               </div>
               <div className="et-dialog-actions">
                 <button type="button" className="et-dialog-cancel" onClick={() => setWorkspacePreviewDraft(undefined)}>
@@ -2556,12 +3099,12 @@ export function SettingsPanel(props: {
                     />
                   </label>
 
-                  <label className="et-form-field">
+                  <div className="et-form-field">
                     <span className="et-form-label">接口协议 (Channel)</span>
-                    <select
+                    <AppSelect
+                      ariaLabel="接口协议"
                       value={str(addModelEditor.value.channel, 'OpenAI兼容')}
-                      onChange={e => {
-                        const channel = e.target.value
+                      onChange={channel => {
                         const isGemini = channel === 'Gemini'
                         setAddModelEditor({
                           ...addModelEditor,
@@ -2583,20 +3126,22 @@ export function SettingsPanel(props: {
                           },
                         })
                       }}
-                    >
-                      <option value="OpenAI兼容">OpenAI 兼容 (/v1/chat/completions)</option>
-                      <option value="Responses">OpenAI Responses (/v1/responses)</option>
-                      <option value="Anthropic">Anthropic (/v1/messages)</option>
-                      <option value="Gemini">Google Gemini (generateContent)</option>
-                    </select>
-                  </label>
+                      options={[
+                        { value: 'OpenAI兼容', label: 'OpenAI 兼容 (/v1/chat/completions)' },
+                        { value: 'Responses', label: 'OpenAI Responses (/v1/responses)' },
+                        { value: 'Anthropic', label: 'Anthropic (/v1/messages)' },
+                        { value: 'Gemini', label: 'Google Gemini (generateContent)' },
+                      ]}
+                    />
+                  </div>
 
-                  <label className="et-form-field">
+                  <div className="et-form-field">
                     <span className="et-form-label">主要模态用途</span>
-                    <select
+                    <AppSelect
+                      ariaLabel="主要模态用途"
                       value={addModelEditor.value.imageConfig === true ? 'image' : 'text'}
-                      onChange={e => {
-                        const imageConfig = e.target.value === 'image'
+                      onChange={rawValue => {
+                        const imageConfig = rawValue === 'image'
                         const isGemini = str(addModelEditor.value.channel) === 'Gemini'
                         setAddModelEditor({
                           ...addModelEditor,
@@ -2617,11 +3162,12 @@ export function SettingsPanel(props: {
                           },
                         })
                       }}
-                    >
-                      <option value="text">文字对话</option>
-                      <option value="image">图片生成</option>
-                    </select>
-                  </label>
+                      options={[
+                        { value: 'text', label: '文字对话' },
+                        { value: 'image', label: '图片生成' },
+                      ]}
+                    />
+                  </div>
 
                   <label className="et-form-field">
                     <span className="et-form-label">模型 ID</span>
@@ -2744,18 +3290,20 @@ export function SettingsPanel(props: {
                     />
                   </label>
 
-                  <label className="et-form-field">
+                  <div className="et-form-field">
                     <span className="et-form-label">接口协议 (Channel)</span>
-                    <select
+                    <AppSelect
+                      ariaLabel="接口协议"
                       value={platformEditor.channel}
-                      onChange={e => setPlatformEditor({ ...platformEditor, channel: e.target.value })}
-                    >
-                      <option value="OpenAI兼容">OpenAI 兼容 (/v1/chat/completions)</option>
-                      <option value="Responses">OpenAI Responses (/v1/responses)</option>
-                      <option value="Anthropic">Anthropic (/v1/messages)</option>
-                      <option value="Gemini">Google Gemini (generateContent)</option>
-                    </select>
-                  </label>
+                      onChange={channel => setPlatformEditor({ ...platformEditor, channel })}
+                      options={[
+                        { value: 'OpenAI兼容', label: 'OpenAI 兼容 (/v1/chat/completions)' },
+                        { value: 'Responses', label: 'OpenAI Responses (/v1/responses)' },
+                        { value: 'Anthropic', label: 'Anthropic (/v1/messages)' },
+                        { value: 'Gemini', label: 'Google Gemini (generateContent)' },
+                      ]}
+                    />
+                  </div>
                 </div>
 
                 <label className="et-form-field">
@@ -2857,13 +3405,13 @@ export function SettingsPanel(props: {
                       />
                     </label>
 
-                    <label className="et-form-field">
+                    <div className="et-form-field">
                       <span className="et-form-label">平台与协议</span>
-                      <select
+                      <AppSelect
+                        ariaLabel="平台与协议"
                         disabled={isBuiltinModel(editing.value, editing.key)}
                         value={str(editing.value.channel, 'OpenAI兼容')}
-                        onChange={e => {
-                          const channel = e.target.value
+                        onChange={channel => {
                           const isGemini = channel === 'Gemini'
                           setEditing({
                             ...editing,
@@ -2883,21 +3431,23 @@ export function SettingsPanel(props: {
                             },
                           })
                         }}
-                      >
-                        <option value="OpenAI兼容">OpenAI 兼容 (/v1/chat/completions)</option>
-                        <option value="Responses">OpenAI Responses (/v1/responses)</option>
-                        <option value="Anthropic">Anthropic (/v1/messages)</option>
-                        <option value="Gemini">Google Gemini (generateContent)</option>
-                      </select>
-                    </label>
+                        options={[
+                          { value: 'OpenAI兼容', label: 'OpenAI 兼容 (/v1/chat/completions)' },
+                          { value: 'Responses', label: 'OpenAI Responses (/v1/responses)' },
+                          { value: 'Anthropic', label: 'Anthropic (/v1/messages)' },
+                          { value: 'Gemini', label: 'Google Gemini (generateContent)' },
+                        ]}
+                      />
+                    </div>
 
-                    <label className="et-form-field">
+                    <div className="et-form-field">
                       <span className="et-form-label">主要模态用途</span>
-                      <select
+                      <AppSelect
+                        ariaLabel="主要模态用途"
                         disabled={isBuiltinModel(editing.value, editing.key)}
                         value={editing.value.imageConfig === true ? 'image' : 'text'}
-                        onChange={e => {
-                          const imageConfig = e.target.value === 'image'
+                        onChange={rawValue => {
+                          const imageConfig = rawValue === 'image'
                           const isGemini = str(editing.value.channel) === 'Gemini'
                           setEditing({
                             ...editing,
@@ -2916,11 +3466,12 @@ export function SettingsPanel(props: {
                             },
                           })
                         }}
-                      >
-                        <option value="text">文字对话</option>
-                        <option value="image">图片生成</option>
-                      </select>
-                    </label>
+                        options={[
+                          { value: 'text', label: '文字对话' },
+                          { value: 'image', label: '图片生成' },
+                        ]}
+                      />
+                    </div>
 
                     <label className="et-form-field">
                       <span className="et-form-label">模型 ID</span>
@@ -3154,22 +3705,127 @@ export function SettingsPanel(props: {
         </div>
       )}
 
-      {/* ==================== 5. 新建 / 编辑 MCP 服务器连接独立对话框 (AddMcpServerDialog) ==================== */}
-      {mcpEditor && (
+      {/* ==================== 5. 新建 / 编辑第三方 MCP 服务器对话框（对齐最新安卓 AddMcpServerDialog） ==================== */}
+      {mcpEditor && (() => {
+        const isUrlValid = Boolean(validateHttpMcpUrl(mcpEditor.url))
+        const urlError = mcpEditor.url.trim().length > 0 && !isUrlValid
+        const inferredName = mcpNameFromUrl(mcpEditor.url)
+        return (
+          <div
+            className="et-modal-backdrop"
+            style={{ zIndex: 62 }}
+            onClick={e => {
+              if (e.target === e.currentTarget && !saving) setMcpEditor(undefined)
+            }}
+          >
+            <section role="dialog" aria-modal="true" aria-label="MCP 服务器连接" className="et-dialog et-dialog-lg">
+              <div className="et-dialog-header">
+                <div>
+                  <h3>{mcpEditor.record ? '编辑 MCP 服务器连接' : '新建 MCP 服务器连接'}</h3>
+                  <small>填写真实端点 URL 与可选名称、Bearer 密钥；路径以 /sse 结尾时自动按 SSE 连接</small>
+                </div>
+                <button type="button" onClick={() => setMcpEditor(undefined)}>
+                  <X size={18} />
+                </button>
+              </div>
+              <form
+                className="et-settings-form"
+                onSubmit={e => {
+                  e.preventDefault()
+                  const keyId = str(mcpEditor.record?.payload.key, `mcp-${crypto.randomUUID().slice(0, 8)}`)
+                  const nextValue = buildCustomMcpServerValue({
+                    url: mcpEditor.url,
+                    name: mcpEditor.name,
+                    apiKey: mcpEditor.apiKey,
+                    hasEncryptedHeaders: mcpEditor.hasEncryptedHeaders,
+                    keyTouched: mcpEditor.keyTouched,
+                    fallbackId: keyId,
+                    existing: valueOf(mcpEditor.record),
+                  })
+                  if (!nextValue) return
+                  void run(async () => {
+                    await saveSetting('mcp_configs', keyId, nextValue, mcpEditor.record)
+                    setMcpEditor(undefined)
+                  })
+                }}
+              >
+                <div className="et-parameter-section">
+                  <label className="et-form-field">
+                    <span className="et-form-label">MCP 服务器 URL</span>
+                    <input
+                      required
+                      type="url"
+                      value={mcpEditor.url}
+                      onChange={e => setMcpEditor({ ...mcpEditor, url: e.target.value })}
+                      placeholder="https://example.com/mcp"
+                    />
+                    {urlError && <small className="et-danger">请输入有效的 http:// 或 https:// 服务器地址</small>}
+                  </label>
+
+                  <label className="et-form-field">
+                    <span className="et-form-label">名称（可选）</span>
+                    <input
+                      value={mcpEditor.name}
+                      onChange={e => setMcpEditor({ ...mcpEditor, name: e.target.value })}
+                      placeholder={inferredName || '留空则自动从域名推导名称'}
+                    />
+                  </label>
+
+                  <label className="et-form-field">
+                    <span className="et-form-label">API Key（可选）</span>
+                    <div className="et-secret-input-wrap">
+                      <input
+                        type={mcpEditor.showApiKey ? 'text' : 'password'}
+                        value={mcpEditor.apiKey}
+                        onChange={e => setMcpEditor({ ...mcpEditor, apiKey: e.target.value, keyTouched: true })}
+                        placeholder={
+                          mcpEditor.hasEncryptedHeaders && !mcpEditor.keyTouched
+                            ? '已配置密钥，留空保持不变'
+                            : 'sk-…（留空不认证；填写后自动以 Bearer 头发送）'
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="et-secret-toggle-btn"
+                        aria-label={mcpEditor.showApiKey ? '隐藏密钥' : '显示密钥'}
+                        onClick={() => setMcpEditor({ ...mcpEditor, showApiKey: !mcpEditor.showApiKey })}
+                      >
+                        {mcpEditor.showApiKey ? <Eye size={16} /> : <EyeOff size={16} />}
+                      </button>
+                    </div>
+                  </label>
+                </div>
+
+                <div className="et-dialog-actions">
+                  <button type="button" className="et-dialog-cancel" onClick={() => setMcpEditor(undefined)}>
+                    取消
+                  </button>
+                  <button type="submit" className="et-dialog-confirm" disabled={saving || !isUrlValid}>
+                    {mcpEditor.record ? '保存' : '添加'}
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
+        )
+      })()}
+
+      {/* ==================== 5b. 内置 Key 服务配置弹窗（对齐最新安卓 McpApiKeyDialog） ==================== */}
+      {mcpKeyDialog && (
         <div
           className="et-modal-backdrop"
           style={{ zIndex: 62 }}
           onClick={e => {
-            if (e.target === e.currentTarget && !saving) setMcpEditor(undefined)
+            if (e.target === e.currentTarget && !saving) setMcpKeyDialog(undefined)
           }}
         >
-          <section role="dialog" aria-modal="true" aria-label="MCP 服务器连接" className="et-dialog et-dialog-lg">
+          <section role="dialog" aria-modal="true" aria-label={mcpKeyDialog.provider.displayName} className="et-dialog">
             <div className="et-dialog-header">
               <div>
-                <h3>{mcpEditor.record ? '编辑 MCP 服务器连接' : '新建 MCP 服务器连接'}</h3>
-                <small>支持预设一键接入 Context7、Exa、Firecrawl 或自定义 SSE / Streamable HTTP 端点与密钥认证</small>
+                <h3>{mcpKeyDialog.provider.displayName}</h3>
+                <small>{mcpKeyDialog.provider.description}</small>
               </div>
-              <button type="button" onClick={() => setMcpEditor(undefined)}>
+              <button type="button" onClick={() => setMcpKeyDialog(undefined)}>
                 <X size={18} />
               </button>
             </div>
@@ -3177,199 +3833,59 @@ export function SettingsPanel(props: {
               className="et-settings-form"
               onSubmit={e => {
                 e.preventDefault()
+                const { provider, record, apiKey } = mcpKeyDialog
+                if (provider.keyRequired && !apiKey.trim()) return
+                const keyId = str(record?.payload.key, provider.serverId)
+                const nextValue = buildKeyProviderMcpValue(provider, apiKey, record ? valueOf(record) : undefined)
                 void run(async () => {
-                  const presetMeta = MCP_SERVER_PRESETS.find(p => p.id === mcpEditor.preset) ?? MCP_SERVER_PRESETS[0]
-                  const finalUrl =
-                    mcpEditor.preset === 'CUSTOM'
-                      ? mcpEditor.url.trim()
-                      : presetMeta.urlTemplate.replace('{API_KEY}', mcpEditor.apiKey.trim())
-                  const keyId = str(mcpEditor.record?.payload.key, `mcp-${crypto.randomUUID().slice(0, 8)}`)
-                  const existingVal = valueOf(mcpEditor.record)
-                  const defaultTools =
-                    mcpEditor.preset === 'CONTEXT7'
-                      ? [
-                          { name: 'resolve-library-id', description: '将开源库名称解析为 Context7 标准文档标识符' },
-                          { name: 'get-library-docs', description: '按主题与版本获取指定开源库的最新官方文档与示例' },
-                        ]
-                      : mcpEditor.preset === 'EXA_SEARCH'
-                        ? [
-                            { name: 'web_search_exa', description: '执行深度语义网页检索并返回高相关性结构化摘要' },
-                            { name: 'get_code_context_exa', description: '检索 GitHub 与技术文档中的精准代码实现片段' },
-                          ]
-                        : mcpEditor.preset === 'FIRECRAWL'
-                          ? [
-                              { name: 'firecrawl_scrape', description: '抓取单个网页并清理为干净的 Markdown 文本' },
-                              { name: 'firecrawl_map', description: '快速扫描并发现目标网站的所有子页面链接' },
-                            ]
-                          : Array.isArray(existingVal.tools)
-                            ? existingVal.tools
-                            : [{ name: 'mcp_invoke_tool', description: '通过远程 MCP 协议端点调用自定义工具' }]
-
-                  const nextValue: JsonObject = {
-                    ...existingVal,
-                    // 同步 key 与安卓本地业务 ID 不是同一个值，编辑时不能覆盖 localId。
-                    id: str(existingVal.id, keyId),
-                    name: mcpEditor.name.trim(),
-                    url: finalUrl,
-                    transportType: mcpEditor.preset === 'CUSTOM' ? mcpEditor.transportType : presetMeta.transportType,
-                    preset: mcpEditor.preset,
-                    enabled: existingVal.enabled !== false,
-                    status: 'connected',
-                    tools: defaultTools,
-                  }
-                  if (mcpEditor.preset === 'CUSTOM') {
-                    delete nextValue.apiKey
-                    if (!mcpEditor.hasEncryptedHeaders || mcpEditor.keyTouched) {
-                      const mergedHeaders = mergeMcpApiKeyHeaders(mcpEditor.apiKey, existingVal.headers)
-                      if (mergedHeaders.length > 0 || existingVal.headers !== undefined) {
-                        nextValue.headers = mergedHeaders
-                      } else {
-                        delete nextValue.headers
-                      }
-                    }
-                  } else if (mcpEditor.apiKey.trim()) {
-                    nextValue.apiKey = mcpEditor.apiKey.trim()
-                    // 预设更新密钥时清除旧 headers，交由合同层写入最新认证头。
-                    delete nextValue.headers
-                  }
-                  await saveSetting('mcp_configs', keyId, nextValue, mcpEditor.record)
-                  setMcpEditor(undefined)
+                  await saveSetting('mcp_configs', keyId, nextValue, record)
+                  setMcpKeyDialog(undefined)
                 })
               }}
             >
               <div className="et-parameter-section">
-                <div className="et-form-field">
-                  <span className="et-form-label">服务类型预设</span>
-                  <div className="et-filter-chips">
-                    {MCP_SERVER_PRESETS.map(preset => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        className={`et-filter-chip ${mcpEditor.preset === preset.id ? 'is-active' : ''}`}
-                        onClick={() =>
-                          setMcpEditor(prev =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  preset: preset.id,
-                                  name: preset.defaultName || prev.name,
-                                  transportType: preset.transportType,
-                                  url: preset.id === 'CUSTOM' ? prev.url : preset.urlTemplate,
-                                }
-                              : prev
-                          )
-                        }
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="et-parameter-grid">
-                  <label className="et-form-field">
-                    <span className="et-form-label">服务名称</span>
+                <label className="et-form-field">
+                  <span className="et-form-label">API Key{mcpKeyDialog.provider.keyRequired ? '' : '（可选）'}</span>
+                  <div className="et-secret-input-wrap">
                     <input
-                      required
-                      value={mcpEditor.name}
-                      onChange={e => setMcpEditor({ ...mcpEditor, name: e.target.value })}
-                      placeholder="例如：Context7 官方文档检索"
+                      type={mcpKeyDialog.showApiKey ? 'text' : 'password'}
+                      required={mcpKeyDialog.provider.keyRequired}
+                      value={mcpKeyDialog.apiKey}
+                      onChange={e => setMcpKeyDialog({ ...mcpKeyDialog, apiKey: e.target.value })}
+                      placeholder={mcpKeyDialog.provider.keyRequired ? '输入 API Key' : '留空将使用匿名公开端点'}
                     />
-                  </label>
-
-                  {mcpEditor.preset === 'CUSTOM' ? (
-                    <label className="et-form-field">
-                      <span className="et-form-label">传输协议 (Transport Protocol)</span>
-                      <select
-                        value={mcpEditor.transportType}
-                        onChange={e =>
-                          setMcpEditor({
-                            ...mcpEditor,
-                            transportType: e.target.value as 'SSE' | 'HTTP',
-                          })
-                        }
-                      >
-                        <option value="HTTP">Streamable HTTP</option>
-                        <option value="SSE">SSE (Server-Sent Events)</option>
-                      </select>
-                    </label>
-                  ) : (
-                    <label className="et-form-field">
-                      <span className="et-form-label">认证 API Key</span>
-                      <div className="et-secret-input-wrap">
-                        <input
-                          type={mcpEditor.showApiKey ? 'text' : 'password'}
-                          required={
-                            MCP_SERVER_PRESETS.find(p => p.id === mcpEditor.preset)?.requiresKey &&
-                            !mcpEditor.record
-                          }
-                          value={mcpEditor.apiKey}
-                          onChange={e => setMcpEditor({ ...mcpEditor, apiKey: e.target.value, keyTouched: true })}
-                          placeholder={
-                            mcpEditor.hasEncryptedHeaders && !mcpEditor.keyTouched
-                              ? '已配置密钥，留空保持不变'
-                              : (MCP_SERVER_PRESETS.find(p => p.id === mcpEditor.preset)?.keyPlaceholder ?? 'API Key')
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="et-secret-toggle-btn"
-                          aria-label={mcpEditor.showApiKey ? '隐藏密钥' : '显示密钥'}
-                          onClick={() => setMcpEditor({ ...mcpEditor, showApiKey: !mcpEditor.showApiKey })}
-                        >
-                          {mcpEditor.showApiKey ? <Eye size={16} /> : <EyeOff size={16} />}
-                        </button>
-                      </div>
-                    </label>
-                  )}
+                    <button
+                      type="button"
+                      className="et-secret-toggle-btn"
+                      aria-label={mcpKeyDialog.showApiKey ? '隐藏密钥' : '显示密钥'}
+                      onClick={() => setMcpKeyDialog({ ...mcpKeyDialog, showApiKey: !mcpKeyDialog.showApiKey })}
+                    >
+                      {mcpKeyDialog.showApiKey ? <Eye size={16} /> : <EyeOff size={16} />}
+                    </button>
+                  </div>
+                </label>
+                <div className="et-filter-bar" style={{ justifyContent: 'flex-start' }}>
+                  <a
+                    href={mcpKeyDialog.provider.keyPageUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="et-filter-chip"
+                  >
+                    <ExternalLink size={14} />
+                    <span>获取 API Key</span>
+                  </a>
                 </div>
-
-                {mcpEditor.preset === 'CUSTOM' && (
-                  <>
-                    <label className="et-form-field">
-                      <span className="et-form-label">MCP 服务器 URL</span>
-                      <input
-                        required
-                        type="url"
-                        value={mcpEditor.url}
-                        onChange={e => setMcpEditor({ ...mcpEditor, url: e.target.value })}
-                        placeholder="https://example.com/mcp"
-                      />
-                    </label>
-
-                    <label className="et-form-field">
-                      <span className="et-form-label">API Key / 令牌（可选）</span>
-                      <div className="et-secret-input-wrap">
-                        <input
-                          type={mcpEditor.showApiKey ? 'text' : 'password'}
-                          value={mcpEditor.apiKey}
-                          onChange={e => setMcpEditor({ ...mcpEditor, apiKey: e.target.value, keyTouched: true })}
-                          placeholder={
-                            mcpEditor.hasEncryptedHeaders && !mcpEditor.keyTouched
-                              ? '已配置密钥，留空保持不变'
-                              : 'sk-…（自动作为 Authorization: Bearer 请求头发送）'
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="et-secret-toggle-btn"
-                          aria-label={mcpEditor.showApiKey ? '隐藏密钥' : '显示密钥'}
-                          onClick={() => setMcpEditor({ ...mcpEditor, showApiKey: !mcpEditor.showApiKey })}
-                        >
-                          {mcpEditor.showApiKey ? <Eye size={16} /> : <EyeOff size={16} />}
-                        </button>
-                      </div>
-                    </label>
-                  </>
-                )}
               </div>
-
               <div className="et-dialog-actions">
-                <button type="button" className="et-dialog-cancel" onClick={() => setMcpEditor(undefined)}>
+                <button type="button" className="et-dialog-cancel" onClick={() => setMcpKeyDialog(undefined)}>
                   取消
                 </button>
-                <button type="submit" className="et-dialog-confirm" disabled={saving}>
-                  {mcpEditor.record ? '保存修改' : '添加连接'}
+                <button
+                  type="submit"
+                  className="et-dialog-confirm"
+                  disabled={saving || (mcpKeyDialog.provider.keyRequired && !mcpKeyDialog.apiKey.trim())}
+                >
+                  连接
                 </button>
               </div>
             </form>
@@ -3694,7 +4210,7 @@ export function SettingsPanel(props: {
             <div className="et-dialog-header">
               <div>
                 <h3>{serverEditor.record ? '编辑远程服务器连接' : '添加远程服务器 (ComputerAddCard)'}</h3>
-                <small>支持 SSH 远程 VPS（Docker 容器隔离 / 主机直连）与 Cloudflare 云端沙盒</small>
+                <small>支持 SSH 远程 VPS（主机直连）与 Cloudflare 云端沙盒</small>
               </div>
               <button type="button" onClick={() => setServerEditor(undefined)}>
                 <X size={18} />
@@ -3723,7 +4239,8 @@ export function SettingsPanel(props: {
                     port: Number(serverEditor.port) || 22,
                     username: serverEditor.provider === 'CLOUDFLARE' ? 'cloudflare-oauth' : serverEditor.username.trim(),
                     authKind: serverEditor.provider === 'CLOUDFLARE' ? 'OAUTH' : serverEditor.authKind,
-                    runMode: serverEditor.runMode,
+                    // 安卓端已统一为主机直连模式
+                    runMode: 'DIRECT',
                     status: 'READY',
                     permissionMode: str(existingVal.permissionMode, 'ASK'),
                     privateNetworkAllowed: existingVal.privateNetworkAllowed === true,
@@ -3788,21 +4305,6 @@ export function SettingsPanel(props: {
                         />
                       </label>
                       <label className="et-form-field">
-                        <span className="et-form-label">运行隔离模式 (Run Mode)</span>
-                        <select
-                          value={serverEditor.runMode}
-                          onChange={e =>
-                            setServerEditor({
-                              ...serverEditor,
-                              runMode: e.target.value as 'CONTAINER' | 'DIRECT',
-                            })
-                          }
-                        >
-                          <option value="CONTAINER">Docker 容器隔离模式 (推荐)</option>
-                          <option value="DIRECT">主机直连模式 (Direct Host)</option>
-                        </select>
-                      </label>
-                      <label className="et-form-field">
                         <span className="et-form-label">主机地址 (Host / IP)</span>
                         <input
                           required
@@ -3831,21 +4333,23 @@ export function SettingsPanel(props: {
                           placeholder="ubuntu 或 root"
                         />
                       </label>
-                      <label className="et-form-field">
-                        <span className="et-form-label">认证方式</span>
-                        <select
-                          value={serverEditor.authKind}
-                          onChange={e =>
-                            setServerEditor({
-                              ...serverEditor,
-                              authKind: e.target.value as 'PASSWORD' | 'PRIVATE_KEY',
-                            })
-                          }
-                        >
-                          <option value="PRIVATE_KEY">SSH 私钥认证 (Ed25519 / RSA)</option>
-                          <option value="PASSWORD">SSH 密码认证</option>
-                        </select>
-                      </label>
+                    </div>
+                    <div className="et-form-field">
+                      <span className="et-form-label">认证方式</span>
+                      <AppSelect
+                        ariaLabel="认证方式"
+                        value={serverEditor.authKind}
+                        onChange={rawValue =>
+                          setServerEditor({
+                            ...serverEditor,
+                            authKind: rawValue as 'PASSWORD' | 'PRIVATE_KEY',
+                          })
+                        }
+                        options={[
+                          { value: 'PRIVATE_KEY', label: 'SSH 私钥认证 (Ed25519 / RSA)' },
+                          { value: 'PASSWORD', label: 'SSH 密码认证' },
+                        ]}
+                      />
                     </div>
                     <label className="et-form-field">
                       <span className="et-form-label">

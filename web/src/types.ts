@@ -61,6 +61,7 @@ export interface AuthUser {
   id: string;
   email?: string;
   user_metadata?: JsonObject;
+  identities?: Array<{ provider?: string; identity_data?: JsonObject }>;
 }
 
 export interface AuthSession {

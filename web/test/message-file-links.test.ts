@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { MessageFileLink, MessageFileText, messageFileParts } from '../src/MessageFileLink'
+import { isUserVisibleAttachment, MessageFileLink, MessageFileText, messageFileParts } from '../src/MessageFileLink'
 import type { StoredRecord } from '../src/types'
 
 const file = (id: string, name: string): StoredRecord => ({ id, key: `attachments:${id}`, entity: 'attachments', deleted: false,
@@ -41,5 +41,54 @@ describe('正文文件链接', () => {
     const preview = renderToStaticMarkup(createElement(MessageFileLink, { attachment: files[0], onOpen: async () => {}, onSave: async () => {} }))
     expect(preview).toContain('点击预览文件')
     expect(html).not.toContain('paperclip')
+  })
+
+  test('附件胶囊通过自定义属性传递强调色并格式化文件大小，且过滤同步内部附件', () => {
+    const mediaFile: StoredRecord = {
+      id: 'media-1',
+      key: 'attachments:media-1',
+      entity: 'attachments',
+      deleted: false,
+      payload: { name: 'invoice.pdf', mime: 'application/pdf', role: 'media', originalSize: 15360 },
+    }
+    const archiveFile: StoredRecord = {
+      id: 'arc-1',
+      key: 'attachments:arc-1',
+      entity: 'attachments',
+      deleted: false,
+      payload: { name: 'history.et', mime: 'application/octet-stream', role: 'message_archive' },
+    }
+    const toolFile: StoredRecord = {
+      id: 'tool-1',
+      key: 'attachments:tool-1',
+      entity: 'attachments',
+      deleted: false,
+      payload: { name: 'tool-result.et', mime: 'application/octet-stream', role: 'tool_result', originalSize: 15360 },
+    }
+    const legacyToolFile: StoredRecord = {
+      id: 'tool-legacy',
+      key: 'attachments:tool-legacy',
+      entity: 'attachments',
+      deleted: false,
+      payload: { name: 'tool-result.et', mime: 'application/octet-stream' },
+    }
+    const legacyArchiveFile: StoredRecord = {
+      id: 'arc-legacy',
+      key: 'attachments:arc-legacy',
+      entity: 'attachments',
+      deleted: false,
+      payload: { name: 'history.et', resourceDigest: 'abc' },
+    }
+    expect(isUserVisibleAttachment(mediaFile)).toBe(true)
+    expect(isUserVisibleAttachment(archiveFile)).toBe(false)
+    expect(isUserVisibleAttachment(toolFile)).toBe(false)
+    expect(isUserVisibleAttachment(legacyToolFile)).toBe(false)
+    expect(isUserVisibleAttachment(legacyArchiveFile)).toBe(false)
+    expect(messageFileParts('查看 tool-result.et', [toolFile, legacyToolFile]).some(part => part.attachment)).toBe(false)
+
+    const html = renderToStaticMarkup(createElement(MessageFileLink, { attachment: mediaFile, onSave: async () => {} }))
+    expect(html).toContain('--et-file-accent:')
+    expect(html).toContain('et-file-label')
+    expect(html).toContain('15 KB')
   })
 })

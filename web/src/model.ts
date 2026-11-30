@@ -3,19 +3,23 @@ import { authenticatedFetch, apiBaseUrl } from './auth'
 import type { AuthSession, JsonObject, StoredRecord } from './types'
 import { modelCapabilities, parameterProtocol } from './model-capabilities'
 import { ModelToolTurn, withModelTools, type ModelToolCall, type ModelTools } from './model-tools'
+import { openModelTurn } from './model-relay'
 
 /**
  * 单次工具或检索执行步骤项，与安卓端 ThinkingUI / ThinkingExecutionTimeline 的步骤结构对齐。
  */
 export interface ExecutionStepItem {
   id: string
-  type: 'search' | 'web' | 'tool'
+  type: 'search' | 'web' | 'tool' | 'agent'
   title: string
   labels: string[]
   completed: boolean
   isError?: boolean
   detail?: string
   resultPreview?: string
+  toolName?: string
+  durationMs?: number
+  reasoningBefore?: string
 }
 
 export interface ModelResult {
@@ -30,10 +34,10 @@ export interface ImageResult { text: string; images: string[] }
 export type ImageProtocol = 'openai' | 'gemini' | 'qwen' | 'modal' | 'unsupported'
 
 /**
- * 浏览器已经读取的图片输入。
+ * 浏览器已经读取的模型附件，包括图片、媒体和原文件。
  * dataUrl 只用于本次模型请求，不写入同步记录；原始文件仍通过附件同步链路保存。
  */
-export interface ModelAttachment { mime: string; dataUrl: string }
+export interface ModelAttachment { mime: string; dataUrl: string; name?: string }
 
 export function modelProtocol(config: JsonObject): ModelProtocol {
   const protocol = parameterProtocol(config)
@@ -103,15 +107,19 @@ export function modelRequest(config: JsonObject, messages: StoredRecord[], syste
   const address = String(config.address ?? '').trim() || (protocol === 'gemini' ? 'https://generativelanguage.googleapis.com' : protocol === 'anthropic' ? '' : 'https://api.openai.com')
   if (!address || !model || typeof config.apiKey !== 'string' || !config.apiKey.trim()) throw new Error('请先配置模型地址、模型名和 API Key')
   const history = messages.filter(m => !m.deleted && !m.payload.isError).map(m => ({ role: m.payload.sender === 'User' ? 'user' : 'assistant', content: String(m.payload.text ?? '') }))
-  const images = attachments.filter(item => /^image\/[a-z0-9.+-]+$/i.test(item.mime) && /^data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+$/i.test(item.dataUrl))
-  // 明确配置过输入能力时必须校验，不能悄悄丢弃不被模型支持的附件。
-  if (images.length && !capability.input.includes('image') && (parameters.inputModalities || parameters.resolvedCapability)) throw new Error('当前模型未启用图片输入能力')
+  const audioFormatAliases: Record<string, string> = { 'audio/x-wav': 'wav', 'audio/mpeg': 'mp3', 'audio/3gpp': '3gp', 'audio/x-m4a': 'm4a' }
+  const mediaLabels: Record<string, string> = { image: '图片', audio: '音频', video: '视频' }
+  const files = attachments.map(attachment => {
+    const match = /^data:(([a-z0-9.+-]+)\/[a-z0-9.+-]+);base64,([a-z0-9+/]+={0,2})$/i.exec(attachment.dataUrl)
+    if (!match || match[1]?.toLowerCase() !== attachment.mime.toLowerCase()) throw new Error('模型附件格式无效')
+    const kind = match[2]!.toLowerCase(), mime = attachment.mime.toLowerCase()
+    if (Object.hasOwn(mediaLabels, kind) && (parameters.inputModalities || parameters.resolvedCapability) && !capability.input.includes(kind)) throw new Error(`当前模型未启用${mediaLabels[kind]}输入能力`)
+    return { mime, kind, dataUrl: attachment.dataUrl, data: match[3]!, name: attachment.name?.trim() || 'attachment' }
+  })
   const lastUser = history.findLastIndex(item => item.role === 'user')
-  const openAiHistory = history.map((item, index) => index === lastUser && images.length > 0
-    ? { ...item, content: [{ type: 'text', text: item.content }, ...images.map(image => ({ type: 'image_url', image_url: { url: image.dataUrl } }))] }
-    : item)
-  const anthropicHistory = history.map((item, index) => index === lastUser && images.length > 0
-    ? { ...item, content: [{ type: 'text', text: item.content }, ...images.map(image => { const [, value] = image.dataUrl.split(',', 2); return { type: 'image', source: { type: 'base64', media_type: image.mime, data: value } } })] }
+  if (files.length && lastUser < 0) throw new Error('附件必须随用户消息发送')
+  const historyWithFiles = (parts: JsonObject[]) => history.map((item, index) => index === lastUser && parts.length
+    ? { ...item, content: [{ type: 'text', text: item.content }, ...parts] }
     : item)
   const target = resolveModelEndpoint(protocol, address, model)
   let body: JsonObject
@@ -120,18 +128,31 @@ export function modelRequest(config: JsonObject, messages: StoredRecord[], syste
   // 采样参数统一使用服务端默认值，旧配置中的温度和 Top P 不再进入任何协议请求。
   const thinking = capability.reasoning === false ? undefined : thinkingConfig(protocol, parameters, model)
   if (protocol === 'responses') {
-    body = { model, stream: true, input: history.map((item, index) => ({ role: item.role, content: [{ type: item.role === 'assistant' ? 'output_text' : 'input_text', text: item.content }, ...(index === lastUser ? images.map(image => ({ type: 'input_image', image_url: image.dataUrl })) : [])] })), ...(system ? { instructions: system } : {}), max_output_tokens: outputLimit,
+    body = { model, stream: true, input: history.map((item, index) => ({ role: item.role, content: [{ type: item.role === 'assistant' ? 'output_text' : 'input_text', text: item.content }, ...(index === lastUser ? files.map(file => file.kind === 'image'
+      ? { type: 'input_image', image_url: file.dataUrl, detail: 'auto' } : { type: 'input_file', filename: file.name, file_data: file.dataUrl }) : [])] })), ...(system ? { instructions: system } : {}), max_output_tokens: outputLimit,
       ...(thinking ? { reasoning: { effort: thinking.effort, summary: 'auto' } } : {}) }
   } else if (protocol === 'anthropic') {
     // 安卓 AnthropicDirectClient：程度模式用 adaptive，预算模式仅在 1024 ≤ 预算 < 上限时启用。
     const budget = thinking?.mode === 'BUDGET' && thinking.budget >= 1024 && thinking.budget < outputLimit ? thinking.budget : undefined
-    body = { model, stream: true, messages: anthropicHistory, max_tokens: outputLimit, ...(system ? { system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }] } : {}),
+    // Android 识别这四种图片；其余原文件用 document，由上游决定是否接受。
+    const messages = historyWithFiles(files.map(file => {
+      const mime = file.mime === 'image/jpg' ? 'image/jpeg' : file.mime
+      const source = { type: 'base64', media_type: mime, data: file.data }
+      return /^image\/(jpeg|png|gif|webp)$/.test(mime) ? { type: 'image', source } : { type: 'document', source, title: file.name }
+    }))
+    body = { model, stream: true, messages, max_tokens: outputLimit, ...(system ? { system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }] } : {}),
       ...(thinking?.mode === 'EFFORT' ? { thinking: { type: 'adaptive' }, output_config: { effort: thinking.effort } } : budget ? { thinking: { type: 'enabled', budget_tokens: budget } } : {}) }
   } else if (protocol === 'gemini') {
-    body = { contents: history.map((m, index) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }, ...(index === lastUser ? images.map(image => { const [, data] = image.dataUrl.split(',', 2); return { inline_data: { mime_type: image.mime, data } } }) : [])] })),
+    body = { contents: history.map((m, index) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }, ...(index === lastUser ? files.map(file => ({ inline_data: { mime_type: file.mime, data: file.data } })) : [])] })),
       ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}), generationConfig: { maxOutputTokens: outputLimit, ...(thinking?.gemini ? { thinkingConfig: thinking.gemini } : {}) }, safetySettings: geminiSafetySettings }
   } else {
-    body = { model, stream: true, stream_options: { include_usage: true }, messages: [...(system ? [{ role: 'system', content: system }] : []), ...openAiHistory],
+    // OpenAI 兼容按安卓合同：视频和图片走 image_url，音频走 input_audio，其他原文件走 file。
+    const messages = historyWithFiles(files.map(file => {
+      if (file.kind === 'audio') return { type: 'input_audio', input_audio: { data: file.data, format: audioFormatAliases[file.mime] ?? file.mime.split('/')[1] } }
+      if (file.kind === 'image' || file.kind === 'video') return { type: 'image_url', image_url: { url: file.dataUrl } }
+      return { type: 'file', file: { filename: file.name, file_data: file.dataUrl } }
+    }))
+    body = { model, stream: true, stream_options: { include_usage: true }, messages: [...(system ? [{ role: 'system', content: system }] : []), ...messages],
       [openAiMaxTokensField(String(config.provider ?? ''), target)]: outputLimit, ...openAiCustomParameters(parameters) }
   }
   return { target, protocol, apiKey: config.apiKey, body }
@@ -146,12 +167,12 @@ export function nativeWebSearch(config: JsonObject): 'gemini' | 'qwen' | undefin
   return undefined
 }
 
-/** 开启联网且模型支持原生搜索时，按安卓 GeminiDirectClient / OpenAIDirectClient 写入请求体。 */
+/** 提供模型原生搜索能力，不强制查询；Qwen 的自动判断由供应商执行。 */
 export function withNativeWebSearch(request: ReturnType<typeof modelRequest>, config: JsonObject): ReturnType<typeof modelRequest> {
   const native = nativeWebSearch(config)
   if (native === 'gemini') return { ...request, body: { ...request.body, tools: [{ google_search: {} }] } }
   if (native === 'qwen') {
-    const search = { enable_search: true, search_options: { forced_search: true, search_strategy: 'max' } }
+    const search = { enable_search: true, search_options: { forced_search: false, search_strategy: 'max' } }
     return { ...request, body: { ...request.body, ...search, extra_body: search } }
   }
   return request
@@ -254,6 +275,7 @@ export function imageRequest(config: JsonObject, prompt: string, attachments: Mo
   // Modal/Qwen 地址可以逗号分隔多个，服务端按顺序重试。
   const exactAddress = address.split(',').map(item => item.trim().replace(/#$/, '').replace(/\/+$/, '')).filter(Boolean).join(',')
   if (protocol === 'modal') {
+    if (attachments.length) throw new Error('此 Modal 模型不支持参考图片')
     const body: JsonObject = { prompt, numInferenceSteps: Number.isSafeInteger(inferenceSteps) ? inferenceSteps : 4 }
     if (typeof config.imageSize === 'string' && config.imageSize.trim()) body.imageSize = config.imageSize.trim()
     if (typeof config.aspectRatio === 'string' && config.aspectRatio.trim()) body.aspectRatio = config.aspectRatio.trim()
@@ -261,7 +283,7 @@ export function imageRequest(config: JsonObject, prompt: string, attachments: Mo
   }
   if (protocol === 'qwen') {
     const image = attachments[0]
-    if (!image) throw new Error('Qwen 图像编辑需要至少一张参考图片')
+    if (!image || attachments.length !== 1) throw new Error('此 Qwen 图像编辑接口需要且只支持一张参考图片')
     const [, data] = image.dataUrl.split(',', 2)
     return { protocol, apiKey, target: exactAddress, body: {
       image_base64: data, prompt, steps: Number.isSafeInteger(inferenceSteps) ? inferenceSteps : 30,
@@ -288,10 +310,10 @@ export function imageRequest(config: JsonObject, prompt: string, attachments: Mo
       size: seedreamSize(size && size !== '1024x1024' ? size : '2K', typeof config.aspectRatio === 'string' ? config.aspectRatio : ''),
       ...(attachments.length ? { image: attachments.map(image => image.dataUrl) } : {}) } }
   }
-  if (attachments.length > 1) throw new Error('OpenAI 图像编辑目前只支持一张参考图片')
-  const edit = attachments.length === 1
+  if (attachments.length > 16) throw new Error('OpenAI 图像编辑最多支持 16 张参考图片')
+  const edit = attachments.length > 0
   const target = resolveModelEndpoint('openai', address, model).replace(/\/chat\/completions(?=\?|$)/, edit ? '/images/edits' : '/images/generations')
-  const body: JsonObject = { model, prompt, ...(edit ? { image: attachments[0]?.dataUrl } : {}) }
+  const body: JsonObject = { model, prompt, ...(edit ? { image: attachments.length === 1 ? attachments[0]!.dataUrl : attachments.map(image => image.dataUrl) } : {}) }
   if (size) body[siliconFlow ? 'image_size' : 'size'] = size
   if (typeof config.batchSize === 'number') body[siliconFlow ? 'batch_size' : 'n'] = config.batchSize
   if (siliconFlow && typeof inferenceSteps === 'number') body.num_inference_steps = inferenceSteps
@@ -473,8 +495,7 @@ export async function generate(session: AuthSession, request: ReturnType<typeof 
 
 /** SSE 支持跨网络块、CRLF 和最后一帧；草稿仅在内存中，成功定稿后才能入同步队列。 */
 async function generateTurn(session: AuthSession, request: ReturnType<typeof modelRequest>, signal: AbortSignal, onDelta: (result: ModelResult) => void, refreshSession: (() => Promise<AuthSession>) | undefined, toolTurn: ModelToolTurn): Promise<ModelResult> {
-  const response = await authenticatedFetch(session, `${apiBaseUrl}/v1/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), signal, cache: 'no-store' }, refreshSession)
-  if (!response.ok) throw new Error(`模型请求失败（HTTP ${response.status}），请检查密钥、余额和模型名称`)
+  const { contentType, bytes } = await openModelTurn(session, JSON.stringify(request), signal, refreshSession)
   const result: ModelResult = { text: '', reasoning: '' }
   let ended = false
   function accept(value: unknown): void {
@@ -517,13 +538,7 @@ async function generateTurn(session: AuthSession, request: ReturnType<typeof mod
     if (isObject(value.usage)) result.usage = value.usage
     onDelta({ ...result })
   }
-  if (!response.headers.get('content-type')?.includes('text/event-stream')) {
-    accept(await response.json())
-    if (!result.text.trim() && !toolTurn.calls().length) throw new Error('模型没有返回正文')
-    return result
-  }
-  const reader = response.body?.getReader()
-  if (!reader) throw new Error('模型响应为空')
+  const streaming = contentType.includes('text/event-stream')
   const decoder = new TextDecoder()
   let buffer = '', received = 0
   const frame = (raw: string) => {
@@ -534,18 +549,22 @@ async function generateTurn(session: AuthSession, request: ReturnType<typeof mod
     if (isObject(parsed) && (parsed.type === 'response.completed' || parsed.type === 'message_stop' || (Array.isArray(parsed.candidates) && parsed.candidates.some(c => isObject(c) && c.finishReason)))) ended = true
     accept(parsed)
   }
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) { buffer += decoder.decode(); if (buffer.trim()) frame(buffer); break }
-      received += value.length
-      if (received > 8 * 1024 * 1024) throw new Error('模型回复过大，已停止接收')
-      buffer += decoder.decode(value, { stream: true }).replace(/\r/g, '')
+  for await (const value of bytes) {
+    received += value.byteLength
+    if (received > 8 * 1024 * 1024) throw new Error('模型回复过大，已停止接收')
+    const chunk = decoder.decode(value, { stream: true })
+    buffer += streaming ? chunk.replace(/\r/g, '') : chunk
+    if (streaming) {
       let end: number
       while ((end = buffer.indexOf('\n\n')) >= 0) { frame(buffer.slice(0, end)); buffer = buffer.slice(end + 2) }
     }
-  } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
-  if (!ended) throw new Error('模型连接提前中断，未将不完整回复上传')
+  }
+  buffer += decoder.decode()
+  if (streaming) {
+    if (buffer.trim()) frame(buffer)
+    if (!ended) throw new Error('模型连接提前中断，未将不完整回复上传')
+  } else accept(JSON.parse(buffer))
+  signal.throwIfAborted()
   if (!result.text.trim() && !toolTurn.calls().length) throw new Error('模型没有返回正文')
   return result
 }

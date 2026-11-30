@@ -15,7 +15,7 @@ afterEach(() => { globalThis.fetch = originalFetch })
 describe('工具多轮正文累计', () => {
   test('前几轮的正文和思考不会被下一轮清掉', async () => {
     let round = 0
-    globalThis.fetch = (async () => round++ === 0
+    globalThis.fetch = (async (url: RequestInfo | URL) => String(url).endsWith('/v1/chat/runs') ? new Response(null, { status: 404 }) : round++ === 0
       ? stream([
         { choices: [{ delta: { content: '先说明。' }, finish_reason: null }] },
         { choices: [{ delta: { reasoning_content: '我想' }, finish_reason: null }] },

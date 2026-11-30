@@ -10,8 +10,16 @@ const records = (): StoredRecord[] => [switchRecord(), record('sessions', 'curre
 const args = (extra: JsonObject = {}): JsonObject => ({ action: 'search_conversations', ...extra })
 const session: AuthSession = { access_token: 'test-token', refresh_token: 'test-refresh', expires_at: 0, user: { id: 'account' } }
 const config = { address: 'https://model.example/v1', model: 'test-model', apiKey: 'test-key' }
-let fetchMock: ReturnType<typeof spyOn<typeof globalThis, 'fetch'>> | undefined
-afterEach(() => { fetchMock?.mockRestore(); fetchMock = undefined })
+const originalFetch = globalThis.fetch
+const modelTransport = { fetch: originalFetch }
+let fetchMock: ReturnType<typeof spyOn<typeof modelTransport, 'fetch'>> | undefined
+/** 记忆测试只验证多轮工具语义；模拟旧中继，由独立 HTTP E2E 验证新任务协议。 */
+function mockModelFetch() {
+  globalThis.fetch = Object.assign((input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/v1/chat/runs')
+    ? Promise.resolve(new Response(null, { status: 404 })) : modelTransport.fetch(input, init), { preconnect: originalFetch.preconnect })
+  return spyOn(modelTransport, 'fetch')
+}
+afterEach(() => { fetchMock?.mockRestore(); fetchMock = undefined; globalThis.fetch = originalFetch })
 
 /** 刻意切开 SSE 帧和 UTF-8 中文字节，覆盖真实网络分块，而不是一次返回完整字符串。 */
 function stream(frames: unknown[], done = false): Response {
@@ -171,7 +179,7 @@ describe('模型自主检索循环', () => {
     const values = records(), before = structuredClone(values)
     const memory = conversationMemory(values, 'current', async () => values)!
     const requests: JsonObject[] = []
-    fetchMock = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    fetchMock = mockModelFetch().mockImplementation(Object.assign(async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       const request = JSON.parse(String(init?.body)) as { body: JsonObject }
       requests.push(request.body)
       return requests.length === 1 ? stream(toolFrames(item.protocol), item.protocol === 'openai') : stream(answerFrames(item.protocol), item.protocol === 'openai')
@@ -199,7 +207,7 @@ describe('模型自主检索循环', () => {
       : item.protocol === 'responses' ? { output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '分批执行' }] }], status: 'completed' }
         : item.protocol === 'anthropic' ? { content: [{ type: 'text', text: '分批执行' }], stop_reason: 'end_turn' }
           : { candidates: [{ content: { parts: [{ text: '分批执行' }] }, finishReason: 'STOP' }] }
-    fetchMock = spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(final))
+    fetchMock = mockModelFetch().mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(final))
     expect((await generate(session, modelRequest(item.config, [], memory.prompt), new AbortController().signal, () => {}, undefined, memory.tools)).text).toBe('分批执行')
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
@@ -207,7 +215,7 @@ describe('模型自主检索循环', () => {
   test('记忆关闭时只发送普通聊天，未暴露历史搜索能力', async () => {
     const values = records(); values[0] = switchRecord(false)
     const memory = conversationMemory(values, 'current', async () => values)
-    fetchMock = spyOn(globalThis, 'fetch').mockResolvedValue(stream(answerFrames('openai'), true))
+    fetchMock = mockModelFetch().mockResolvedValue(stream(answerFrames('openai'), true))
     await generate(session, modelRequest(config, [], memory?.prompt ?? ''), new AbortController().signal, () => {}, undefined, memory?.tools)
     const request = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))
     expect(request.body.tools).toBeUndefined()
@@ -217,7 +225,7 @@ describe('模型自主检索循环', () => {
 
   test('多个交错的工具调用按各自 ID 返回结果，错误参数只返回本机校验错误', async () => {
     const values = records(), memory = conversationMemory(values, 'current', async () => values)!
-    fetchMock = spyOn(globalThis, 'fetch').mockResolvedValueOnce(stream([
+    fetchMock = mockModelFetch().mockResolvedValueOnce(stream([
       { choices: [{ delta: { tool_calls: [
         { index: 1, id: 'bad-call', type: 'function', function: { name: 'everytalk_memory', arguments: '{"action":"search_' } },
         { index: 0, id: 'valid-call', type: 'function', function: { name: 'everytalk_memory', arguments: searchArguments.slice(0, 18) } },
@@ -238,7 +246,7 @@ describe('模型自主检索循环', () => {
   test('网络等待期间关闭记忆会停止工具与下一次发送', async () => {
     const values = records(), memory = conversationMemory(values, 'current', async () => values)!
     const execute = spyOn(memory.tools, 'execute')
-    fetchMock = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(async () => {
+    fetchMock = mockModelFetch().mockImplementation(Object.assign(async () => {
       values[0] = switchRecord(false, 2)
       return stream(toolFrames('openai'), true)
     }, { preconnect: fetch.preconnect }))
@@ -250,7 +258,7 @@ describe('模型自主检索循环', () => {
   test('工具参数完整但 SSE 提前断流时不执行搜索', async () => {
     const values = records(), memory = conversationMemory(values, 'current', async () => values)!
     const execute = spyOn(memory.tools, 'execute')
-    fetchMock = spyOn(globalThis, 'fetch').mockResolvedValue(stream([{ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call', function: { name: 'everytalk_memory', arguments: searchArguments } }] } }] }]))
+    fetchMock = mockModelFetch().mockResolvedValue(stream([{ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call', function: { name: 'everytalk_memory', arguments: searchArguments } }] } }] }]))
     await expect(generate(session, modelRequest(config, [], memory.prompt), new AbortController().signal, () => {}, undefined, memory.tools)).rejects.toThrow('提前中断')
     expect(execute).not.toHaveBeenCalled()
   })
@@ -259,18 +267,18 @@ describe('模型自主检索循环', () => {
     for (const finish of ['length', 'content_filter']) {
       const values = records(), memory = conversationMemory(values, 'current', async () => values)!
       const execute = spyOn(memory.tools, 'execute')
-      fetchMock = spyOn(globalThis, 'fetch').mockResolvedValue(stream([{ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call', function: { name: 'everytalk_memory', arguments: searchArguments } }] }, finish_reason: finish }] }], true))
+      fetchMock = mockModelFetch().mockResolvedValue(stream([{ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call', function: { name: 'everytalk_memory', arguments: searchArguments } }] }, finish_reason: finish }] }], true))
       await expect(generate(session, modelRequest(config, [], ''), new AbortController().signal, () => {}, undefined, memory.tools)).rejects.toThrow('未完整结束')
       expect(execute).not.toHaveBeenCalled(); fetchMock.mockRestore()
     }
     const values = records(), memory = conversationMemory(values, 'current', async () => values)!
-    fetchMock = spyOn(globalThis, 'fetch').mockResolvedValue(stream([{ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call', function: { name: 'everytalk_memory', arguments: '{' } }] }, finish_reason: 'tool_calls' }] }], true))
+    fetchMock = mockModelFetch().mockResolvedValue(stream([{ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call', function: { name: 'everytalk_memory', arguments: '{' } }] }, finish_reason: 'tool_calls' }] }], true))
     await expect(generate(session, modelRequest(config, [], ''), new AbortController().signal, () => {}, undefined, memory.tools)).rejects.toThrow('不是完整 JSON')
   })
 
   test('搜索循环有轮数上限，取消后也不会再请求模型', async () => {
     const values = records(), memory = conversationMemory(values, 'current', async () => values)!
-    fetchMock = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(async () => stream(toolFrames('openai'), true), { preconnect: fetch.preconnect }))
+    fetchMock = mockModelFetch().mockImplementation(Object.assign(async () => stream(toolFrames('openai'), true), { preconnect: fetch.preconnect }))
     await expect(generate(session, modelRequest(config, [], ''), new AbortController().signal, () => {}, undefined, memory.tools)).rejects.toThrow('轮数过多')
     expect(fetchMock).toHaveBeenCalledTimes(8)
     const controller = new AbortController(); controller.abort()

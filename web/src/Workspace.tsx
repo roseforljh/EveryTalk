@@ -10,28 +10,23 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Code2,
   Copy,
-  Database,
   Edit3,
-  Eye,
+  ExternalLink,
   FileDown,
   Flag,
   Folder,
   FolderMinus,
-  FolderOpen,
   Globe,
   Image as ImageIcon,
-  LogOut,
-  Maximize2,
   Menu,
   Mic,
   MoreHorizontal,
   MoreVertical,
   PanelLeft,
   PanelLeftClose,
-  Paperclip,
   Pin,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -40,21 +35,36 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
-  Info,
-  Palette,
-  Server,
   Share2,
   Volume2,
+  VolumeX,
   Wrench,
-  Blocks,
-  Camera,
-  Terminal,
   X,
 } from 'lucide-react'
-import { ThemeToggle } from '@/components/ui/ThemeProvider'
 import { builtinModels, isBuiltinModel, withBuiltinModels } from './builtin-models'
 import { SettingsPanel, type SettingsTab } from './SettingsPanel'
+import {
+  applyThemeAndAccent,
+  readStoredAccentColor,
+  readStoredThemeMode,
+  resolveIsLightTheme,
+} from './theme-config'
+import { cleanConversationTitle, filterNonEmptySessions, resolveTopBarModelDisplayInfo } from './conversation-title'
+import {
+  buildCodePreviewSrcDoc,
+  isPreviewableCode,
+  openCodePreviewInNewTab,
+  type FullscreenCodeRequest,
+} from './CodeBlockCard'
+import { tokenizeCodeLine } from './syntax-highlight'
+import { MarkdownContent } from './MarkdownContent'
+import { ChatComposer, type AgentServerOption, type InstalledSkillOption } from './ChatComposer'
+import { CommandPalette } from './CommandPalette'
+import { ConversationSearchPane } from './ConversationSearchPane'
+import { AppInfoDialog } from './AppInfoDialog'
+import { AccountAvatar, resolveUserAvatarUrl } from './AccountAvatar'
 import {
   canonicalSettingKey,
   contractKindOf,
@@ -272,233 +282,6 @@ function ParticlesBackground({ forceWhite = false }: { forceWhite?: boolean }) {
 }
 
 /**
- * 1:1 还原安卓端 ChatInputArea.kt 中 liquidNeckWaist 与 liquidComposerPath 的水滴拉丝融合/分离动力学几何算法。
- */
-function liquidNeckWaist(centerDistance: number, radius: number): number {
-  if (centerDistance <= 0) return 0
-  const t = Math.min(1, Math.max(0, (centerDistance - radius) / (radius * 1.5)))
-  return t >= 1 ? 0 : radius * Math.sqrt(1 - t)
-}
-
-function traceRoundedRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number
-) {
-  const radius = Math.max(0, Math.min(r, w / 2, h / 2))
-  ctx.beginPath()
-  ctx.roundRect(x, y, Math.max(0, w), Math.max(0, h), radius)
-}
-
-/**
- * 底部输入区液态融合/分离容器（对齐安卓端 ChatInputArea.kt 弹簧参数 StiffnessMediumLow 与三次贝塞尔水滴桥接）。
- * - 合并态 (p = 0)：左侧 + 按钮与右侧输入胶囊完全融合成单一胶囊，无中间接缝，文本左内边距自动让位 48px；
- * - 分离态 (p = 0 -> 1)：+ 按钮水滴拉伸（48 - 4p + 18*sin(πp)），中间三次贝塞尔颈部桥接带随中心距拉长变细直至断开。
- */
-function LiquidComposerRow({
-  separated,
-  plusSlot,
-  pillSlot,
-}: {
-  separated: boolean
-  plusSlot: (plusWidth: number) => React.ReactNode
-  pillSlot: (style: { marginLeft: number; paddingLeft: number }) => React.ReactNode
-}) {
-  const rowRef = useRef<HTMLDivElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const progressRef = useRef(separated ? 1 : 0)
-  const velocityRef = useRef(0)
-  const targetRef = useRef(separated ? 1 : 0)
-  const [layoutMetrics, setLayoutMetrics] = useState(() => {
-    const p = separated ? 1 : 0
-    const plusRawWidth = 48 - 4 * p + 18 * Math.sin(Math.PI * p)
-    const inputLeft = 28 * p * (1 + p)
-    const textStartPadding = Math.min(48, Math.max(18, plusRawWidth - inputLeft + 2))
-    return { plusWidth: plusRawWidth, inputLeft, textStartPadding }
-  })
-
-  const drawLiquidCanvas = useCallback((p: number) => {
-    const row = rowRef.current
-    const canvas = canvasRef.current
-    if (!row || !canvas) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-
-    const W = row.clientWidth
-    const H = row.clientHeight
-    if (W <= 0 || H <= 0) return
-
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
-    const pad = 16
-    const cw = Math.round((W + pad * 2) * dpr)
-    const ch = Math.round((H + pad * 2) * dpr)
-    if (canvas.width !== cw || canvas.height !== ch) {
-      canvas.width = cw
-      canvas.height = ch
-    }
-
-    ctx.setTransform(dpr, 0, 0, dpr, pad * dpr, pad * dpr)
-    ctx.clearRect(-pad, -pad, W + pad * 2, H + pad * 2)
-
-    const isLight =
-      typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light'
-    const bgColor = isLight ? '#FFFFFF' : '#1F1F1F'
-    const borderColor = isLight ? 'rgba(15, 23, 42, 0.13)' : 'rgba(255, 255, 255, 0.11)'
-    const shadowColor = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(0, 0, 0, 0.42)'
-
-    const plusH = Math.min(H, 48 - 4 * p)
-    const plusR = plusH / 2
-    const cy = H / 2
-    const plusRawWidth = 48 - 4 * p + 18 * Math.sin(Math.PI * p)
-    const inputLeft = 28 * p * (1 + p)
-    const inputW = Math.max(plusR * 2, W - inputLeft)
-    const inputR = Math.min(24, H / 2)
-
-    const x1 = plusRawWidth - plusR
-    const x2 = inputLeft + plusR
-    const waist = liquidNeckWaist(x2 - x1, plusR)
-
-    const traceNeck = () => {
-      if (waist <= 0.1) return false
-      const sinA = Math.min(0.999, Math.max(0, (1 + waist / plusR) / 2))
-      const cosA = Math.sqrt(Math.max(0, 1 - sinA * sinA))
-      const p1x = x1 + plusR * cosA
-      const p2x = x2 - plusR * cosA
-      if (p2x <= p1x) return false
-      const mid = (x1 + x2) / 2
-      const h = (mid - p1x) * 0.55
-      const topY = cy - plusR * sinA
-      const botY = cy + plusR * sinA
-
-      ctx.beginPath()
-      ctx.moveTo(p1x, topY)
-      ctx.bezierCurveTo(p1x + h, topY, mid - h, cy - waist, mid, cy - waist)
-      ctx.bezierCurveTo(mid + h, cy - waist, p2x - h, topY, p2x, topY)
-      ctx.lineTo(p2x, botY)
-      ctx.bezierCurveTo(p2x - h, botY, mid + h, cy + waist, mid, cy + waist)
-      ctx.bezierCurveTo(mid - h, cy + waist, p1x + h, botY, p1x, botY)
-      ctx.closePath()
-      return true
-    }
-
-    // 1. 绘制柔和环境阴影
-    ctx.save()
-    ctx.shadowColor = shadowColor
-    ctx.shadowBlur = 14
-    ctx.shadowOffsetY = 4
-    ctx.fillStyle = bgColor
-    traceRoundedRect(ctx, 0, cy - plusR, plusRawWidth, plusH, plusR)
-    ctx.fill()
-    traceRoundedRect(ctx, inputLeft, 0, inputW, H, inputR)
-    ctx.fill()
-    if (traceNeck()) ctx.fill()
-    ctx.restore()
-
-    // 2. 先以 2px 线宽描边三个几何体，再用不透明背景色填充内部，使重合边完全消除、仅保留外轮廓 1px 连续描边
-    ctx.strokeStyle = borderColor
-    ctx.lineWidth = 2
-    traceRoundedRect(ctx, 0, cy - plusR, plusRawWidth, plusH, plusR)
-    ctx.stroke()
-    traceRoundedRect(ctx, inputLeft, 0, inputW, H, inputR)
-    ctx.stroke()
-    if (traceNeck()) ctx.stroke()
-
-    ctx.fillStyle = bgColor
-    traceRoundedRect(ctx, 0, cy - plusR, plusRawWidth, plusH, plusR)
-    ctx.fill()
-    traceRoundedRect(ctx, inputLeft, 0, inputW, H, inputR)
-    ctx.fill()
-    if (traceNeck()) ctx.fill()
-  }, [])
-
-  useEffect(() => {
-    targetRef.current = separated ? 1 : 0
-    let rafId = 0
-    let lastTime = performance.now()
-
-    const step = (now: number) => {
-      const dt = Math.min(0.032, Math.max(0.001, (now - lastTime) / 1000))
-      lastTime = now
-
-      const target = targetRef.current
-      let p = progressRef.current
-      let v = velocityRef.current
-
-      // 对齐安卓端 spring(dampingRatio = NoBouncy, stiffness = StiffnessMediumLow = 400f)
-      const stiffness = 360
-      const damping = 36
-      const force = -stiffness * (p - target) - damping * v
-      v += force * dt
-      p += v * dt
-
-      const done = Math.abs(target - p) < 0.002 && Math.abs(v) < 0.01
-      if (done) {
-        p = target
-        v = 0
-      }
-
-      progressRef.current = p
-      velocityRef.current = v
-
-      const clampedP = Math.min(1, Math.max(0, p))
-      const plusRawWidth = 48 - 4 * clampedP + 18 * Math.sin(Math.PI * clampedP)
-      const inputLeft = 28 * clampedP * (1 + clampedP)
-      const textStartPadding = Math.min(48, Math.max(18, plusRawWidth - inputLeft + 2))
-
-      setLayoutMetrics({
-        plusWidth: plusRawWidth,
-        inputLeft,
-        textStartPadding,
-      })
-      drawLiquidCanvas(clampedP)
-
-      if (!done) {
-        rafId = window.requestAnimationFrame(step)
-      }
-    }
-
-    rafId = window.requestAnimationFrame(step)
-    return () => window.cancelAnimationFrame(rafId)
-  }, [separated, drawLiquidCanvas])
-
-  useEffect(() => {
-    const row = rowRef.current
-    if (!row) return
-    const rerender = () => drawLiquidCanvas(Math.min(1, Math.max(0, progressRef.current)))
-    rerender()
-    window.addEventListener('resize', rerender)
-    window.addEventListener('storage', rerender)
-    if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(rerender)
-      ro.observe(row)
-      return () => {
-        ro.disconnect()
-        window.removeEventListener('resize', rerender)
-        window.removeEventListener('storage', rerender)
-      }
-    }
-    return () => {
-      window.removeEventListener('resize', rerender)
-      window.removeEventListener('storage', rerender)
-    }
-  }, [drawLiquidCanvas])
-
-  return (
-    <div ref={rowRef} className={`et-chat-input-row ${separated ? 'is-separated' : 'is-connected'}`}>
-      <canvas ref={canvasRef} className="et-liquid-composer-canvas" aria-hidden="true" />
-      {plusSlot(layoutMetrics.plusWidth)}
-      {pillSlot({
-        marginLeft: layoutMetrics.inputLeft,
-        paddingLeft: layoutMetrics.textStartPadding,
-      })}
-    </div>
-  )
-}
-
-/**
  * 严格对齐安卓端 EveryTalkLoadingIndicator 的 Material 风格圆环进度指示器。
  */
 function AndroidLoadingRing({ size = 18, strokeWidth = 2.2 }: { size?: number; strokeWidth?: number }) {
@@ -593,12 +376,12 @@ function UserBubbleClamp({
 
 import { ModelIcon } from './ModelIcon'
 import { authClient, authenticatedFetch, apiBaseUrl } from './auth'
-import { useWorkspaceSync } from './use-workspace-sync'
+import { LOCAL_PREVIEW_SESSION, useWorkspaceSync } from './use-workspace-sync'
 import { useFileDownloads } from './use-file-downloads'
-import { MessageFileLink, MessageFileText, messageFileParts } from './MessageFileLink'
+import { isUserVisibleAttachment, MessageFileLink, MessageFileText, messageFileParts } from './MessageFileLink'
 import { MessageFilePreview } from './MessageFilePreview'
 import { receiveFileForPreview } from './file-preview'
-import { attachmentDownloadKey } from './file-downloads'
+import { attachmentDownloadKey, safeDownloadName } from './file-downloads'
 import {
   generate,
   generateImage,
@@ -610,12 +393,32 @@ import {
   type ModelAttachment,
   type ModelResult,
 } from './model'
-import { readHistory, uploadResource } from './resources'
-import { archiveDisplay, bodySegments, displaySegments, type ArchiveDisplay } from './message-segments'
+import { downloadPart, downloadResource, readHistory, uploadResource } from './resources'
+import { archiveDisplay, bodySegments, type ArchiveDisplay } from './message-segments'
+import {
+  buildAiMessageExecution,
+  buildExecutionProcessSections,
+  buildOrderedExecutionItems,
+  displayToolLabel,
+  formatExecutionDuration,
+  formatExecutionStepsSummary,
+  resolveExecutionHeaderTitle,
+  type ExecutionTimelineEntry,
+  type ExecutionTraceEvent,
+} from './execution-process'
 import { isObject } from './sync-core'
 import { syncKey, type AuthSession, type JsonObject, type StoredRecord, type SyncEntity } from './types'
 import type { SyncClient } from './sync'
-import { getSpeechRecognition, normalizeVoiceLanguage, speakText, type BrowserSpeechRecognition } from './voice'
+import {
+  getSpeechRecognition,
+  normalizeVoiceLanguage,
+  parseVoiceConfig,
+  synthesizeAndPlaySpeech,
+  transcribeAudioWithConfig,
+  type BrowserSpeechRecognition,
+  type SpeechPlaybackHandle,
+  type VoicePipelineConfig,
+} from './voice'
 import { normalizeSearchProvider, readSearchResults, type SearchResult } from './search'
 import { conversationMemory } from './conversation-memory'
 import { builtinTools } from './builtin-tools'
@@ -623,6 +426,11 @@ import { combineTools } from './model-tools'
 import { blockedInputMessage, stableSystemPrompt } from './system-prompt'
 import { reportCategories } from './report'
 import { connectLive, livePublisher, requestLiveStop, type LiveRemote } from './live'
+import { commandCloudAgent, createCloudAgent, watchCloudAgents, type CloudAgentAction, type CloudAgentRun } from './cloud-agent'
+import { cloudAgentInput, cloudChatMode, skillAgentTools, sshAgentTools } from './cloud-agent-input'
+import { cloudflareAgentTools, cloudflareWorkspace } from './cloud-agent-cloudflare'
+import { freezeAgentSkills } from './cloud-agent-skills'
+import { enabledCloudMcpServers, freezeCloudMcp } from './cloud-agent-mcp'
 
 const str = (value: unknown, fallback = ''): string => (typeof value === 'string' ? value : fallback)
 const valueOf = (record?: StoredRecord): JsonObject => (record && isObject(record.payload.value) ? record.payload.value : {})
@@ -640,7 +448,9 @@ const encodeGroupKey = (groupName: string): string =>
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
 
-const MAX_MODEL_IMAGE_BYTES = 3 * 1024 * 1024
+const MAX_IMAGE_REFERENCE_BYTES = 3 * 1024 * 1024
+// 16 MiB 编为 Base64 后仍给聊天代理的 24 MiB JSON 留出历史消息空间。
+const MAX_CHAT_ATTACHMENT_BYTES = 16 * 1024 * 1024
 const MAX_GENERATED_IMAGE_BYTES = 32 * 1024 * 1024
 
 /**
@@ -656,23 +466,6 @@ const IMAGE_RATIO_OPTIONS: Array<{ ratio: string; label: string; size2k: string;
   { ratio: '2:3', label: '摄影竖版 2:3', size2k: '832×1248', widthPx: 14, heightPx: 21 },
   { ratio: '21:9', label: '电影宽幅 21:9', size2k: '1536×672', widthPx: 24, heightPx: 11 },
 ]
-
-/**
- * 解析顶部胶囊栏显示的模型家族名称与主题色，与安卓端 AppTopBar.kt 的 resolveTopBarModelDisplayInfo 保持一致。
- */
-function resolveTopBarModelDisplayInfo(modelName: string, fallbackLabel: string): { label: string; color?: string; isGemini?: boolean } {
-  const lower = modelName.toLowerCase()
-  if (lower.includes('gemini')) return { label: 'Gemini', isGemini: true }
-  if (lower.includes('gemma')) return { label: 'Gemma', color: '#2196F3' }
-  if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3') || lower.includes('o4') || lower.includes('openai')) return { label: 'GPT' }
-  if (lower.includes('claude') || lower.includes('anthropic')) return { label: 'Claude', color: '#D97757' }
-  if (lower.includes('deepseek')) return { label: 'DeepSeek', color: '#4D6BFE' }
-  if (lower.includes('qwen') || lower.includes('qwq') || lower.includes('通义')) return { label: 'Qwen', color: '#615CED' }
-  if (lower.includes('doubao') || lower.includes('seedream')) return { label: 'Doubao', color: '#1E37FC' }
-  if (lower.includes('kimi') || lower.includes('moonshot')) return { label: 'Kimi', color: '#1783FF' }
-  if (lower.includes('glm') || lower.includes('zhipu')) return { label: 'GLM', color: '#3859FF' }
-  return { label: fallbackLabel || '选择模型' }
-}
 
 /**
  * 清理思考内容的 Markdown 符号，用于与安卓端 ThinkingUI.kt 一致的 3 行纯文本思考预览卡。
@@ -703,24 +496,6 @@ function extractHost(url: string): string {
 function siteFaviconUrl(url: string): string {
   const host = extractHost(url)
   return `https://www.google.com/s2/favicons?sz=64&domain_url=${encodeURIComponent(host)}`
-}
-
-/**
- * 从已持久化的消息记录中恢复工具执行步骤列表。
- */
-function readExecutionSteps(raw: unknown): ExecutionStepItem[] {
-  if (!Array.isArray(raw)) return []
-  return raw
-    .filter(isObject)
-    .map(item => ({
-      id: str(item.id, crypto.randomUUID()),
-      type: (item.type === 'search' || item.type === 'web' ? item.type : 'tool') as 'search' | 'web' | 'tool',
-      title: str(item.title, '调用工具'),
-      labels: Array.isArray(item.labels) ? item.labels.filter((l): l is string => typeof l === 'string') : [],
-      completed: item.completed !== false,
-      isError: item.isError === true,
-      resultPreview: typeof item.resultPreview === 'string' ? item.resultPreview : undefined,
-    }))
 }
 
 /**
@@ -761,122 +536,93 @@ function ContextUsageRing({ fraction, hasData }: { fraction: number; hasData: bo
 }
 
 /**
- * 将消息文本拆分为普通文本段落与围栏代码块（对齐安卓端 CodeBlockCard 渲染）。
+ * 主界面执行区内的单个折叠工具组（1:1 对齐安卓端 ThinkingUI.kt 的 ExecutionToolGroup）。
+ * 默认收起，仅展示操作次数汇总；展开后预览最近 3 条步骤，点击任一步骤打开完整执行时间线。
  */
-type ParsedMessageSegment =
-  | { kind: 'text'; content: string }
-  | { kind: 'code'; language: string; code: string }
-
-function parseMessageSegments(text: string): ParsedMessageSegment[] {
-  const regex = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g
-  const segments: ParsedMessageSegment[] = []
-  let lastIndex = 0
-  for (const match of text.matchAll(regex)) {
-    const start = match.index ?? 0
-    if (start > lastIndex) {
-      segments.push({ kind: 'text', content: text.slice(lastIndex, start) })
-    }
-    segments.push({
-      kind: 'code',
-      language: (match[1] || 'code').trim().toLowerCase(),
-      code: (match[2] || '').replace(/\n$/, ''),
-    })
-    lastIndex = start + match[0].length
-  }
-  if (lastIndex < text.length || segments.length === 0) {
-    segments.push({ kind: 'text', content: text.slice(lastIndex) })
-  }
-  return segments
-}
-
-/**
- * 代码块卡片组件（对齐安卓端 CodeBlockCard.kt：24px 圆角、吸顶语言栏、HTML/SVG 预览切换、全屏查看与一键复制）。
- */
-function CodeBlockCard({
-  language,
-  code,
-  onOpenFullscreen,
+function ExecutionToolGroupRow({
+  entries,
+  active,
+  activeStatusText,
+  onOpenTimeline,
 }: {
-  language: string
-  code: string
-  onOpenFullscreen: (item: { language: string; code: string; preview: boolean }) => void
+  entries: ExecutionTimelineEntry[]
+  active: boolean
+  activeStatusText?: string
+  onOpenTimeline: () => void
 }) {
-  const canPreview = language === 'html' || language === 'svg' || language === 'xml'
-  const [previewMode, setPreviewMode] = useState(false)
-  const [copiedCode, setCopiedCode] = useState(false)
-
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(code)
-    setCopiedCode(true)
-    window.setTimeout(() => setCopiedCode(false), 1500)
-  }
+  const [expanded, setExpanded] = useState(false)
+  const summary = useMemo(
+    () =>
+      active && activeStatusText
+        ? activeStatusText
+        : formatExecutionStepsSummary(entries.map(entry => ({ type: entry.step.type, count: entry.invocationCount }))),
+    [active, activeStatusText, entries],
+  )
+  const previewEntries = entries.slice(-3)
 
   return (
-    <div className="et-code-card">
-      <div className="et-code-header">
-        <span className="et-code-lang">{language || 'CODE'}</span>
-        <div className="et-code-actions">
-          {canPreview && (
-            <button
-              type="button"
-              className={`et-code-capsule ${previewMode ? 'is-active' : ''}`}
-              onClick={() => setPreviewMode(prev => !prev)}
-            >
-              {previewMode ? <Code2 size={12} /> : <Eye size={12} />}
-              <span>{previewMode ? '代码' : '预览'}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="et-code-capsule"
-            title="全屏查看代码"
-            onClick={() => onOpenFullscreen({ language: language || 'code', code, preview: previewMode })}
-          >
-            <Maximize2 size={12} />
-            <span>全屏</span>
-          </button>
-          <button type="button" className="et-code-capsule" title="复制代码" onClick={() => void handleCopy()}>
-            {copiedCode ? <Check size={12} /> : <Copy size={12} />}
-            <span>{copiedCode ? '已复制' : '复制'}</span>
-          </button>
+    <div className="et-exec-tool-group">
+      <button type="button" className="et-exec-group-btn" onClick={() => setExpanded(prev => !prev)}>
+        <span className={active ? 'et-shimmer-text' : ''}>{summary}</span>
+        <ChevronDown size={14} className={`et-exec-chevron ${expanded ? 'is-expanded' : ''}`} />
+      </button>
+      <div className={`et-exec-collapsible ${expanded ? 'is-open' : ''}`}>
+        <div className="et-exec-collapsible-inner">
+          <div className="et-exec-tool-list">
+            {previewEntries.map(entry => {
+              const firstLabel = entry.step.labels[0] ? displayToolLabel(entry.step.labels[0]) : ''
+              const line = [
+                entry.step.title,
+                firstLabel && firstLabel !== entry.step.title ? firstLabel : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')
+              const fullLine = entry.invocationCount > 1 ? `${line} × ${entry.invocationCount}` : line
+              const isStepActive = active && !entry.step.completed
+              return (
+                <button
+                  key={entry.step.id}
+                  type="button"
+                  className="et-exec-inline-step"
+                  title="点击查看完整执行时间线"
+                  onClick={onOpenTimeline}
+                >
+                  <span className={isStepActive ? 'et-shimmer-text' : ''}>{fullLine}</span>
+                </button>
+              )
+            })}
+          </div>
         </div>
       </div>
-      {previewMode && canPreview ? (
-        <iframe
-          title={`${language} 预览`}
-          className="et-code-preview-frame"
-          sandbox=""
-          srcDoc={language === 'svg' ? `<!doctype html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh">${code}</body></html>` : code}
-        />
-      ) : (
-        <pre className="et-code-pre">
-          <code>{code}</code>
-        </pre>
-      )}
     </div>
   )
 }
 
 /**
- * AI 思考与工具执行链内联组件（对齐安卓端 ThinkingUI.kt：支持扫光文字、耗时统计、3 行思考预览、工具聚合组及自动折叠）。
+ * AI 思考与工具执行链内联组件（1:1 对齐安卓端 ThinkingUI.kt 的 ReasoningToggleAndContent / ExecutionProcessContent）。
+ * 整条回复的所有思考段、中间旁白与工具组统一收拢在一个顶部折叠标题下，流式未出正文前自动展开，正文开始后自动收起。
  */
 function ThinkingExecutionBlock({
   reasoning,
   steps,
+  trace,
   searchResults,
   isStreaming,
   hasMainText,
   activeStatus,
-  durationSeconds,
+  durationMs,
+  isError,
   onOpenTimeline,
 }: {
   reasoning: string
   steps: ExecutionStepItem[]
+  trace?: ExecutionTraceEvent[]
   searchResults: SearchResult[]
   isStreaming: boolean
   hasMainText: boolean
   activeStatus?: string
-  durationSeconds?: number
+  durationMs?: number
+  isError?: boolean
   onOpenTimeline: () => void
 }) {
   const shouldAutoExpand = isStreaming && !hasMainText
@@ -885,30 +631,33 @@ function ThinkingExecutionBlock({
     if (isStreaming && hasMainText) setManualExpanded(false)
   }, [isStreaming, hasMainText])
 
-  const expanded = manualExpanded ?? shouldAutoExpand
-  const plainPreview = useMemo(() => {
-    if (!reasoning.trim()) return ''
-    const lines = stripMarkdownToPlainPreview(reasoning).split('\n').filter(Boolean)
-    return lines.slice(-3).join('\n')
-  }, [reasoning])
+  const sections = useMemo(
+    () => buildExecutionProcessSections(reasoning, steps, trace ?? []),
+    [reasoning, steps, trace],
+  )
+  const hasToolGroups = sections.some(section => section.kind === 'toolGroup')
+  const latestToolGroupIndex = sections.reduce((last, section, index) => (section.kind === 'toolGroup' ? index : last), -1)
+  const lastSection = sections[sections.length - 1]
+  const activeNarrativeIndex =
+    isStreaming && !hasMainText && lastSection?.kind === 'narrative' && !lastSection.isCommentary
+      ? sections.length - 1
+      : -1
+  const expandable = sections.length > 0 || Boolean(isError) || searchResults.length > 0
+  const expanded = expandable && (manualExpanded ?? shouldAutoExpand)
 
-  const headerLabel = useMemo(() => {
-    if (isStreaming && !hasMainText) {
-      const base = activeStatus || (reasoning.trim() ? '思考中' : '等待首个响应')
-      return typeof durationSeconds === 'number' ? `${base} · ${durationSeconds}s` : base
-    }
-    if (typeof durationSeconds === 'number' && durationSeconds > 0) {
-      return `已思考 ${durationSeconds} 秒`
-    }
-    if (reasoning.trim()) return '思考过程'
-    if (steps.length > 0) return `执行了 ${steps.length} 步工具调用`
-    if (searchResults.length > 0) return `检索了 ${searchResults.length} 个网页来源`
-    return '思考完成'
-  }, [isStreaming, hasMainText, activeStatus, reasoning, durationSeconds, steps.length, searchResults.length])
-
-  const searchSteps = steps.filter(s => s.type === 'search')
-  const webSteps = steps.filter(s => s.type === 'web')
-  const toolSteps = steps.filter(s => s.type === 'tool')
+  const headerLabel = useMemo(
+    () =>
+      resolveExecutionHeaderTitle({
+        isStreaming: isStreaming && !hasMainText,
+        hasToolGroups,
+        activeStatus,
+        durationMs,
+        isError,
+        steps,
+        hasReasoning: Boolean(reasoning.trim()),
+      }),
+    [isStreaming, hasMainText, hasToolGroups, activeStatus, durationMs, isError, steps, reasoning],
+  )
 
   return (
     <div className="et-exec-chain">
@@ -916,57 +665,311 @@ function ThinkingExecutionBlock({
         <button
           type="button"
           className="et-exec-header"
-          onClick={() => setManualExpanded(prev => !(prev ?? shouldAutoExpand))}
+          onClick={() => {
+            if (!expandable) return
+            if (!shouldAutoExpand) setManualExpanded(prev => !(prev ?? false))
+          }}
         >
           <span className={isStreaming && !hasMainText ? 'et-shimmer-text' : ''}>{headerLabel}</span>
-          <ChevronDown size={14} className={`et-exec-chevron ${expanded ? 'is-expanded' : ''}`} />
+          {expandable && <ChevronDown size={15} className={`et-exec-chevron ${expanded ? 'is-expanded' : ''}`} />}
         </button>
       </div>
 
-      <div className={`et-exec-collapsible ${expanded ? 'is-open' : ''}`}>
-        <div className="et-exec-collapsible-inner">
-          <div className="et-exec-body">
-            {plainPreview && (
-              <div
-                className={`et-reasoning-preview-card ${isStreaming && !hasMainText ? 'et-shimmer-text' : ''}`}
-                title="点击查看完整思考与执行时间线"
-                onClick={onOpenTimeline}
-              >
-                {plainPreview}
+      {expandable && (
+        <div className={`et-exec-collapsible ${expanded ? 'is-open' : ''}`}>
+          <div className="et-exec-collapsible-inner">
+            <div className="et-exec-body">
+              {sections.map((section, sectionIndex) => {
+                if (section.kind === 'narrative') {
+                  if (section.isCommentary) {
+                    return (
+                      <div
+                        key={`commentary-${sectionIndex}`}
+                        className="et-exec-commentary"
+                        title="点击查看完整思考与执行时间线"
+                        onClick={onOpenTimeline}
+                      >
+                        {section.text}
+                      </div>
+                    )
+                  }
+                  const lines = stripMarkdownToPlainPreview(section.text).split('\n').filter(Boolean)
+                  const preview = lines.slice(-3).join('\n')
+                  if (!preview) return null
+                  return (
+                    <div
+                      key={`narrative-${sectionIndex}`}
+                      className={`et-reasoning-preview-card ${sectionIndex === activeNarrativeIndex ? 'et-shimmer-text' : ''}`}
+                      title="点击查看完整思考与执行时间线"
+                      onClick={onOpenTimeline}
+                    >
+                      {preview}
+                    </div>
+                  )
+                }
+
+                return (
+                  <ExecutionToolGroupRow
+                    key={`tools-${section.entries[0]?.step.id ?? sectionIndex}`}
+                    entries={section.entries}
+                    active={isStreaming && !hasMainText && sectionIndex === latestToolGroupIndex}
+                    activeStatusText={sectionIndex === latestToolGroupIndex ? activeStatus : undefined}
+                    onOpenTimeline={onOpenTimeline}
+                  />
+                )
+              })}
+
+              {sections.length === 0 && searchResults.length > 0 && (
+                <button type="button" className="et-exec-group-btn" onClick={onOpenTimeline}>
+                  <span>{`查阅了 ${searchResults.length} 个网页来源`}</span>
+                  <ChevronRight size={13} />
+                </button>
+              )}
+
+              {isError && (
+                <div className="et-exec-error-row" onClick={onOpenTimeline}>
+                  {activeStatus || '执行失败'}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * 思考与工具执行完整时间线弹窗（1:1 对齐安卓端 ThinkingExecutionTimeline.kt）。
+ * 按真实先后顺序展示穿插的思考卡片、旁白、搜索/网页/工具/服务器节点与可展开的参数结果详情。
+ */
+function ExecutionTimelineModal({
+  reasoning,
+  steps,
+  trace,
+  searchResults,
+  durationMs,
+  isStreaming,
+  isError,
+  activeStatus,
+  onClose,
+}: {
+  reasoning: string
+  steps: ExecutionStepItem[]
+  trace?: ExecutionTraceEvent[]
+  searchResults: SearchResult[]
+  durationMs?: number
+  isStreaming?: boolean
+  isError?: boolean
+  activeStatus?: string
+  onClose: () => void
+}) {
+  const orderedItems = useMemo(
+    () => buildOrderedExecutionItems(reasoning, steps, trace ?? []),
+    [reasoning, steps, trace],
+  )
+  const [collapsedReasoning, setCollapsedReasoning] = useState<Record<number, boolean>>({})
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({})
+  const durationText = formatExecutionDuration(durationMs)
+  const sourceItemIndex = orderedItems.reduce(
+    (last, item, index) => (item.kind === 'step' && item.entry.step.type === 'search' ? index : last),
+    -1,
+  )
+  const showStandaloneSources = searchResults.length > 0 && sourceItemIndex < 0
+
+  return (
+    <div className="et-modal-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
+      <section role="dialog" aria-modal="true" aria-label="思考与执行过程" className="et-timeline-dialog">
+        <div className="et-dialog-header">
+          <div>
+            <h3>思考与执行时间线</h3>
+            <p>
+              {durationText
+                ? `总耗时 ${durationText}`
+                : isStreaming
+                  ? '正在实时执行中'
+                  : '完整推理与工具调用记录'}
+            </p>
+          </div>
+          <button type="button" className="et-msg-circle-btn" aria-label="关闭时间线" onClick={onClose}>
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="et-timeline-scroll">
+          <div className="et-timeline">
+            {orderedItems.map((item, itemIndex) => {
+              const isFirst = itemIndex === 0
+              if (item.kind === 'reasoning' || item.kind === 'commentary') {
+                const isExpanded = collapsedReasoning[itemIndex] !== true
+                return (
+                  <div key={`nar-${itemIndex}`} className="et-timeline-node">
+                    <div className="et-timeline-track">
+                      <span className={`et-timeline-line is-top ${isFirst ? 'is-hidden' : ''}`} />
+                      <span className={`et-timeline-marker ${item.kind === 'reasoning' ? 'is-thinking' : 'is-commentary'}`}>
+                        <Sparkles size={12} />
+                      </span>
+                      <span className="et-timeline-line is-bottom" />
+                    </div>
+                    <div className="et-timeline-content">
+                      <button
+                        type="button"
+                        className="et-timeline-node-toggle"
+                        onClick={() => setCollapsedReasoning(prev => ({ ...prev, [itemIndex]: isExpanded }))}
+                      >
+                        <span className="et-timeline-title">思考过程</span>
+                        <ChevronDown size={14} className={`et-exec-chevron ${isExpanded ? 'is-expanded' : ''}`} />
+                      </button>
+                      {isExpanded && (
+                        <div className="et-timeline-reasoning-card">
+                          <div className="et-timeline-reasoning">{item.text}</div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )
+              }
+
+              const { step, invocationCount } = item.entry
+              const hasDetail = Boolean(step.detail || step.resultPreview)
+              const isStepExpanded = expandedSteps[step.id] ?? Boolean(step.isError && hasDetail)
+              const toggleStep = () => setExpandedSteps(prev => ({ ...prev, [step.id]: !isStepExpanded }))
+              const markerClass = step.isError
+                ? 'is-error'
+                : step.type === 'search'
+                  ? 'is-search'
+                  : step.type === 'web'
+                    ? 'is-web'
+                    : step.type === 'agent'
+                      ? 'is-agent'
+                      : 'is-tool'
+              const StepIcon =
+                step.type === 'search'
+                  ? Search
+                  : step.type === 'web'
+                    ? Globe
+                    : step.type === 'agent'
+                      ? Terminal
+                      : Wrench
+
+              return (
+                <div key={`${step.id}-${itemIndex}`} className="et-timeline-node">
+                  <div className="et-timeline-track">
+                    <span className={`et-timeline-line is-top ${isFirst ? 'is-hidden' : ''}`} />
+                    <span className={`et-timeline-marker ${markerClass}`}>
+                      <StepIcon size={12} />
+                    </span>
+                    <span className="et-timeline-line is-bottom" />
+                  </div>
+                  <div className="et-timeline-content">
+                    {hasDetail ? (
+                      <button type="button" className="et-timeline-node-toggle" onClick={toggleStep}>
+                        <span className="et-timeline-title">{step.title}</span>
+                        <ChevronDown size={14} className={`et-exec-chevron ${isStepExpanded ? 'is-expanded' : ''}`} />
+                      </button>
+                    ) : (
+                      <div className="et-timeline-title">{step.title}</div>
+                    )}
+
+                    {step.labels.length > 0 && (
+                      <div className="et-capsule-wrap">
+                        {step.type === 'web'
+                          ? step.labels.map(url => (
+                              <a
+                                key={url}
+                                href={url.startsWith('http') ? url : `https://${url}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="et-website-capsule"
+                              >
+                                <img src={siteFaviconUrl(url)} alt="" loading="lazy" />
+                                <span>{extractHost(url)}</span>
+                              </a>
+                            ))
+                          : step.labels.map(label => (
+                              <button
+                                key={label}
+                                type="button"
+                                className="et-capsule-label"
+                                onClick={() => hasDetail && toggleStep()}
+                              >
+                                <StepIcon size={12} aria-hidden="true" />
+                                <span>{displayToolLabel(label)}</span>
+                                {invocationCount > 1 && <em className="et-capsule-count">× {invocationCount}</em>}
+                              </button>
+                            ))}
+                      </div>
+                    )}
+
+                    {isStepExpanded && hasDetail && (
+                      <div className={`et-timeline-detail-card ${step.isError ? 'is-error' : ''}`}>
+                        <div className="et-timeline-detail-meta">
+                          <span>{step.isError ? '执行失败' : step.completed ? '已完成' : '执行中'}</span>
+                          {step.durationMs && formatExecutionDuration(step.durationMs) && (
+                            <span>{formatExecutionDuration(step.durationMs)}</span>
+                          )}
+                        </div>
+                        {step.detail && <pre className="et-timeline-detail-code">{step.detail}</pre>}
+                        {step.resultPreview && <pre className="et-timeline-detail-preview">{step.resultPreview}</pre>}
+                      </div>
+                    )}
+
+                    {itemIndex === sourceItemIndex && searchResults.length > 0 && (
+                      <div className="et-capsule-wrap">
+                        {searchResults.map(item => (
+                          <a key={item.url} href={item.url} target="_blank" rel="noreferrer" className="et-website-capsule">
+                            <img src={siteFaviconUrl(item.url)} alt="" loading="lazy" />
+                            <span>{extractHost(item.url)}</span>
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+
+            {showStandaloneSources && (
+              <div className="et-timeline-node">
+                <div className="et-timeline-track">
+                  <span className={`et-timeline-line is-top ${orderedItems.length === 0 ? 'is-hidden' : ''}`} />
+                  <span className="et-timeline-marker is-web">
+                    <Globe size={12} />
+                  </span>
+                  <span className="et-timeline-line is-bottom" />
+                </div>
+                <div className="et-timeline-content">
+                  <div className="et-timeline-title">查阅网站 ({searchResults.length})</div>
+                  <div className="et-capsule-wrap">
+                    {searchResults.map(item => (
+                      <a key={item.url} href={item.url} target="_blank" rel="noreferrer" className="et-website-capsule">
+                        <img src={siteFaviconUrl(item.url)} alt="" loading="lazy" />
+                        <span>{extractHost(item.url)}</span>
+                      </a>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
 
-            {steps.length > 0 && (
-              <div className="et-exec-tool-group">
-                {(searchSteps.length > 0 || webSteps.length > 0 || toolSteps.length > 0) && (
-                  <button type="button" className="et-exec-group-btn" onClick={onOpenTimeline}>
-                    <span>
-                      {[
-                        searchSteps.length ? `执行了 ${searchSteps.length} 次搜索` : '',
-                        webSteps.length ? `读取了 ${webSteps.length} 个网页` : '',
-                        toolSteps.length ? `调用了 ${toolSteps.length} 次工具` : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </span>
-                    <ChevronRight size={13} />
-                  </button>
-                )}
-                {steps.map(step => (
-                  <div key={step.id} className="et-exec-inline-step">
-                    <span
-                      className={`et-exec-step-dot ${
-                        !step.completed ? 'is-active' : step.isError ? 'is-error' : 'is-done'
-                      }`}
-                    />
-                    <span className={!step.completed ? 'et-shimmer-text' : ''}>{step.title}</span>
-                  </div>
-                ))}
+            <div className="et-timeline-node">
+              <div className="et-timeline-track">
+                <span className={`et-timeline-line is-top ${orderedItems.length === 0 && !showStandaloneSources ? 'is-hidden' : ''}`} />
+                <span className={`et-timeline-marker ${isError ? 'is-error' : isStreaming ? 'is-thinking' : 'is-done'}`}>
+                  {isError ? <X size={13} /> : isStreaming ? <Sparkles size={12} /> : <CheckCircle2 size={13} />}
+                </span>
+                <span className="et-timeline-line is-bottom is-hidden" />
               </div>
-            )}
+              <div className="et-timeline-content">
+                <div className="et-timeline-title">
+                  {isError ? '执行失败' : isStreaming ? activeStatus || '正在执行中…' : '完成'}
+                </div>
+                {isError && activeStatus && <div className="et-timeline-error-box">{activeStatus}</div>}
+              </div>
+            </div>
           </div>
         </div>
-      </div>
+      </section>
     </div>
   )
 }
@@ -1013,9 +1016,11 @@ function SyncedImage({
 }) {
   const [source, setSource] = useState('')
   const [loadedFile, setLoadedFile] = useState<File>()
+  const [failed, setFailed] = useState(false)
   useEffect(() => {
     let cancelled = false
     let objectUrl = ''
+    setFailed(false)
     void receiveFileForPreview(client, session, records, attachment, refreshSession)
       .then(file => {
         if (cancelled) return
@@ -1023,7 +1028,9 @@ function SyncedImage({
         setSource(objectUrl)
         setLoadedFile(file)
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (!cancelled) setFailed(true)
+      })
     return () => {
       cancelled = true
       if (objectUrl) URL.revokeObjectURL(objectUrl)
@@ -1039,24 +1046,30 @@ function SyncedImage({
       }}
     />
   ) : (
-    <span className="et-image-loading">加载图片…</span>
+    <span className="et-image-loading">{failed ? '图片暂不可用' : '加载图片…'}</span>
   )
 }
 
 /**
- * 只把小图片转成模型需要的 data URL。
- * 原文件已经由附件上传保存，非图片和超出本次模型预算的文件继续保留为可下载附件。
+ * 超出请求预算显式报错，避免模型没收到文件却仍生成回答。
  */
-async function modelAttachments(files: File[]): Promise<ModelAttachment[]> {
-  let total = 0
+function checkModelAttachmentBudget(bytes: number, imageOnly: boolean): void {
+  if (bytes > (imageOnly ? MAX_IMAGE_REFERENCE_BYTES : MAX_CHAT_ATTACHMENT_BYTES)) {
+    throw new Error(imageOnly ? '参考图片合计不能超过 3 MiB' : '聊天附件合计不能超过 16 MiB')
+  }
+}
+
+/** 原文件继续用于同步，Base64 只进入模型请求。 */
+async function modelAttachments(files: File[], imageOnly = false): Promise<ModelAttachment[]> {
+  if (imageOnly && files.some(file => !/^image\//i.test(file.type))) throw new Error('图像生成仅支持图片作为参考文件')
+  checkModelAttachmentBudget(files.reduce((total, file) => total + file.size, 0), imageOnly)
   const result: ModelAttachment[] = []
   for (const file of files) {
-    if (!file.type.startsWith('image/') || file.size < 1 || total + file.size > MAX_MODEL_IMAGE_BYTES) continue
     const bytes = new Uint8Array(await file.arrayBuffer())
     let binary = ''
     for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000))
-    result.push({ mime: file.type, dataUrl: `data:${file.type};base64,${btoa(binary)}` })
-    total += file.size
+    const mime = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(file.type) ? file.type : 'application/octet-stream'
+    result.push({ mime, name: safeDownloadName(file.name), dataUrl: `data:${mime};base64,${btoa(binary)}` })
   }
   return result
 }
@@ -1071,6 +1084,10 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   })
   const { snapshot, ready, runtime, sessionRef, changed, refresh, setError } = sync
   const [selected, setSelected] = useState<string>()
+  // 未发送内容前保持纯内存草稿态，不创建任何持久化会话条目。
+  const [draftMode, setDraftMode] = useState(false)
+  const [draftGroup, setDraftGroup] = useState<string>()
+  const [draftOptions, setDraftOptions] = useState<JsonObject>({})
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState<File[]>([])
   const [query, setQuery] = useState('')
@@ -1080,7 +1097,28 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const [sidebarWidth, setSidebarWidth] = useState(300)
   const [sidebarResizing, setSidebarResizing] = useState(false)
   const [settings, setSettings] = useState<SettingsTab>()
-    const [inputFocused, setInputFocused] = useState(false)
+  const [settingsFromAppInfo, setSettingsFromAppInfo] = useState(false)
+  const [appInfoOpen, setAppInfoOpen] = useState(false)
+  const [commandOpen, setCommandOpen] = useState(false)
+  const [highlightedMessageId, setHighlightedMessageId] = useState('')
+  const [isLightTheme, setIsLightTheme] = useState(false)
+
+  useEffect(() => {
+    const syncTheme = () => {
+      const mode = readStoredThemeMode()
+      const accent = readStoredAccentColor()
+      applyThemeAndAccent(mode, accent)
+      setIsLightTheme(resolveIsLightTheme(mode))
+    }
+    syncTheme()
+    window.addEventListener('storage', syncTheme)
+    const media = window.matchMedia?.('(prefers-color-scheme: light)')
+    media?.addEventListener?.('change', syncTheme)
+    return () => {
+      window.removeEventListener('storage', syncTheme)
+      media?.removeEventListener?.('change', syncTheme)
+    }
+  }, [])
 
   // 读取并持久化 QoneAgent 风格的可拖拽侧边栏宽度与折叠状态
   useEffect(() => {
@@ -1164,8 +1202,16 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false)
   const [topMoreOpen, setTopMoreOpen] = useState(false)
   const [fnPanelOpen, setFnPanelOpen] = useState(false)
-  const [sessionMenuId, setSessionMenuId] = useState<string>()
-  const [groupMenuName, setGroupMenuName] = useState<string>()
+  const [computerPickerOpen, setComputerPickerOpen] = useState(false)
+  const [enableAgentAfterSelect, setEnableAgentAfterSelect] = useState(false)
+  const [sessionMenu, setSessionMenu] = useState<{
+    item: StoredRecord
+    anchor: { top: number; bottom: number; left: number; right: number }
+  }>()
+  const [groupMenu, setGroupMenu] = useState<{
+    groupName: string
+    anchor: { top: number; bottom: number; left: number; right: number }
+  }>()
   const [aiMenuMessageId, setAiMenuMessageId] = useState<string>()
   const [aiMenuPickerMode, setAiMenuPickerMode] = useState(false)
   const [contextPopupMessageId, setContextPopupMessageId] = useState<string>()
@@ -1208,9 +1254,11 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const [systemPromptDraft, setSystemPromptDraft] = useState('')
   const [ratioDialogOpen, setRatioDialogOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
-  const [voiceOverlayOpen, setVoiceOverlayOpen] = useState(false)
+  const [voiceChatEnabled, setVoiceChatEnabled] = useState(false)
+  const [voiceTranscribing, setVoiceTranscribing] = useState(false)
   const [sourcesDialog, setSourcesDialog] = useState<SearchResult[]>()
-  const [fullscreenCode, setFullscreenCode] = useState<{ language: string; code: string; preview: boolean }>()
+  const [fullscreenCode, setFullscreenCode] = useState<FullscreenCodeRequest>()
+  const [fullscreenCopied, setFullscreenCopied] = useState(false)
   const [confirmRegenerate, setConfirmRegenerate] = useState<{
     message: StoredRecord
     modelKey: string
@@ -1222,28 +1270,42 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     file: File
   }>()
   const [timelineModal, setTimelineModal] = useState<{
+    key: string
     reasoning: string
     steps: ExecutionStepItem[]
+    trace?: ExecutionTraceEvent[]
     searchResults: SearchResult[]
-    durationSeconds?: number
+    durationMs?: number
     isStreaming?: boolean
+    isError?: boolean
+    activeStatus?: string
   }>()
 
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
   const [streaming, setStreaming] = useState<ModelResult & { sessionId: string; startedAt: number }>()
   // 同账号其他设备正在生成的回复，key 是会话 ID。
-  const [remoteRuns, setRemoteRuns] = useState<Record<string, LiveRemote>>({})
+  const [deviceRuns, setRemoteRuns] = useState<Record<string, LiveRemote>>({})
+  const [cloudRuns, setCloudRuns] = useState<Record<string, CloudAgentRun>>({})
+  const [agentDialog, setAgentDialog] = useState<string>()
+  const [agentCommandPending, setAgentCommandPending] = useState(false)
+  const agentCommandLock = useRef(false)
+  const cloudWatcher = useRef<ReturnType<typeof watchCloudAgents> | undefined>(undefined)
+  const remoteRuns = useMemo(() => ({ ...deviceRuns, ...cloudRuns,
+    ...Object.fromEntries(Object.entries(deviceRuns).filter(([id, task]) => task.running && !cloudRuns[id]?.running)),
+  }), [cloudRuns, deviceRuns])
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [listening, setListening] = useState(false)
   const [speakingMessage, setSpeakingMessage] = useState('')
   const [showScrollBottom, setShowScrollBottom] = useState(false)
   const controller = useRef<AbortController | undefined>(undefined)
   const recognition = useRef<BrowserSpeechRecognition | undefined>(undefined)
+  const mediaRecorderRef = useRef<MediaRecorder | undefined>(undefined)
+  const mediaStreamRef = useRef<MediaStream | undefined>(undefined)
+  const speechPlaybackRef = useRef<SpeechPlaybackHandle | undefined>(undefined)
   const voiceBase = useRef('')
-  const [history, setHistory] = useState<{ id: string; value: JsonObject }>()
-  // 大消息的完整正文来自加密归档，只用于当前页面显示，绝不写回同步队列。
-  const [archiveViews, setArchiveViews] = useState<Record<string, ArchiveDisplay>>({})
+  // 大消息的完整正文和执行轨迹来自加密归档，只用于当前页面显示，绝不写回同步队列。
+  const [archiveViews, setArchiveViews] = useState<Record<string, ArchiveDisplay & { rawMessage?: JsonObject }>>({})
   const archiveAttempts = useRef(new Map<string, number>())
   const archiveLoading = useRef(false)
   const [previewFile, setPreviewFile] = useState<File>()
@@ -1271,7 +1333,6 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const fileInput = useRef<HTMLInputElement>(null)
   const imageInput = useRef<HTMLInputElement>(null)
   const cameraInput = useRef<HTMLInputElement>(null)
-  const searchInputRef = useRef<HTMLInputElement>(null)
   const liveRecords = useRef(snapshot.records)
   liveRecords.current = snapshot.records
 
@@ -1288,15 +1349,32 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     () => [...new Set([...memberships.map(r => str(valueOf(r).groupName)).filter(Boolean), ...customGroups])],
     [memberships, customGroups]
   )
-  const sessions = useMemo(
+  const allSessions = useMemo(
     () =>
       records
         .filter(r => r.entity === 'sessions' && !r.deleted)
         .sort((a, b) => Number(b.payload.lastModifiedTimestamp ?? 0) - Number(a.payload.lastModifiedTimestamp ?? 0)),
     [records]
   )
+  const sessionIdsWithContent = useMemo(
+    () => new Set(records.filter(r => r.entity === 'messages' && !r.deleted).map(r => str(r.payload.sessionId)).filter(Boolean)),
+    [records]
+  )
+  const activeStreamingIds = useMemo(() => {
+    const ids = new Set<string>()
+    if (streaming?.sessionId) ids.add(streaming.sessionId)
+    for (const [id, runState] of Object.entries(remoteRuns)) {
+      if (runState?.running) ids.add(id)
+    }
+    return ids
+  }, [streaming?.sessionId, remoteRuns])
+  // 侧边栏与当前选择仅展示含实际内容（或正在输出）的会话，过滤无内容空会话。
+  const sessions = useMemo(
+    () => filterNonEmptySessions(allSessions, sessionIdsWithContent, activeStreamingIds),
+    [allSessions, sessionIdsWithContent, activeStreamingIds]
+  )
   const sortedSessions = [...sessions].sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)))
-  const activeId = selected && sessions.some(s => s.id === selected) ? selected : sessions[0]?.id
+  const activeId = draftMode ? undefined : selected && sessions.some(s => s.id === selected) ? selected : sessions[0]?.id
   const active = sessions.find(s => s.id === activeId)
   const messages = useMemo(
     () =>
@@ -1306,9 +1384,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     [records, activeId]
   )
   const conversation = setting('conversation_settings', activeId ?? '')
-  const conversationOptions = valueOf(conversation)
-  const webSearchEnabled = conversationOptions.webSearchEnabled === true
-  const mcpEnabled = conversationOptions.mcpEnabled === true
+  const conversationOptions = activeId ? valueOf(conversation) : draftOptions
   const agentEnabled = conversationOptions.agentEnabled === true
   const currentSystemPrompt = str(conversationOptions.systemPrompt)
   const promptEnabled = conversationOptions.promptEnabled === true && Boolean(currentSystemPrompt.trim())
@@ -1319,25 +1395,93 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const searchSetting = setting('selected_models', 'web_search')
   const searchConfigs = settingsRows.filter(record => record.payload.kind === 'web_search_configs')
   const selectedSearchId = str(valueOf(searchSetting).providerId)
-  const selectedSearch = searchConfigs.find(record => str(record.payload.key) === selectedSearchId) ?? searchConfigs[0]
-  // 旧图片会话仅在尚未保存逐会话模型时沿用原图片默认选择。
-  const imageSession = active?.payload.isImageGeneration === true
-  const preferredModel = str(valueOf(conversation).modelId, str(valueOf(setting('selected_models', imageSession ? 'image' : 'text')).configId))
+  const selectedSearch = searchConfigs.find(record => str(record.payload.key) === selectedSearchId)
+  // 旧图片会话仅在尚未保存逐会话模型时沿用原图片默认选择；草稿态读取草稿已选模型。
+  const imageSession = active ? active.payload.isImageGeneration === true : false
+  const preferredModel = str(conversationOptions.modelId, str(valueOf(setting('selected_models', imageSession ? 'image' : 'text')).configId))
   // 没有选择时按会话类型取第一个同类模型，避免新账号只有内置生图模型时文字会话默认进入生图。
   const selectedModel = models.find(m => m.payload.key === preferredModel) ?? models.find(m => (valueOf(m).imageConfig === true) === imageSession) ?? models[0]
   const imageMode = valueOf(selectedModel).imageConfig === true
   const modelLabel = str(valueOf(selectedModel).name, str(valueOf(selectedModel).model, '选择模型'))
-  const topBarModel = resolveTopBarModelDisplayInfo(str(valueOf(selectedModel).model, modelLabel), modelLabel)
+  const topBarModel = resolveTopBarModelDisplayInfo(str(valueOf(selectedModel).model, modelLabel), modelLabel, isLightTheme)
 
-  const voiceSetting = settingsRows.find(record => record.payload.kind === 'voice_configs')
-  const voiceLanguage = normalizeVoiceLanguage(valueOf(voiceSetting).language)
+  const installedSkills = useMemo<InstalledSkillOption[]>(() => {
+    const out: InstalledSkillOption[] = []
+    for (const pkg of settingsPanelRecords.filter(r => r.payload.kind === 'skill_packages' && valueOf(r).enabled !== false)) {
+      const val = valueOf(pkg)
+      const children = Array.isArray(val.children) ? val.children.filter(isObject) : []
+      if (children.length > 0) {
+        for (const child of children) {
+          const id = str(child.skillId, str(child.name))
+          const label = str(child.name, id)
+          if (label) out.push({ skillId: id || label, name: label, description: str(child.description) })
+        }
+      } else {
+        const name = str(val.name, str(pkg.payload.key)).split('/').pop() || str(pkg.payload.key)
+        out.push({ skillId: str(pkg.payload.key), name, description: str(val.description) })
+      }
+    }
+    return out
+  }, [settingsPanelRecords])
+
+  const availableComputers = useMemo<AgentServerOption[]>(() => {
+    return settingsPanelRecords
+      .filter(r => r.payload.kind === 'computer_servers')
+      .map(r => {
+        const val = valueOf(r)
+        return {
+          id: str(r.payload.key, r.id),
+          name: str(val.name, str(val.displayName, str(val.host, '未命名服务器'))),
+          host: str(val.host),
+          provider: str(val.provider, 'SSH'),
+          status: str(val.status, 'READY'),
+        }
+      })
+  }, [settingsPanelRecords])
+
+  const selectedComputerId = str(conversationOptions.computerId)
+  const additionalComputerIds = useMemo(
+    () =>
+      Array.isArray(conversationOptions.additionalComputerIds)
+        ? conversationOptions.additionalComputerIds.filter((id): id is string => typeof id === 'string')
+        : [],
+    [conversationOptions.additionalComputerIds]
+  )
+  const selectedComputerIds = useMemo(() => {
+    const validIds = new Set(availableComputers.map(s => s.id))
+    const merged = [selectedComputerId, ...additionalComputerIds].filter(id => Boolean(id) && validIds.has(id))
+    return [...new Set(merged)]
+  }, [availableComputers, selectedComputerId, additionalComputerIds])
+
+  const agentMissingServer = agentEnabled && selectedComputerIds.length === 0
+
+  const voiceConfigs = settingsRows.filter(record => record.payload.kind === 'voice_configs')
+  const selectedVoiceKey = str(valueOf(setting('selected_models', 'voice')).configId)
+  const voiceSetting = voiceConfigs.find(record => str(record.payload.key) === selectedVoiceKey) ?? voiceConfigs[0]
+  const activeVoiceConfig = parseVoiceConfig(voiceSetting)
+  const voiceLanguage = normalizeVoiceLanguage(activeVoiceConfig.language)
   const accountProfile = valueOf(setting('account_profile', 'default'))
   const name = str(
     accountProfile.displayName,
-    str(session.user.user_metadata?.everytalk_name, str(session.user.user_metadata?.full_name, session.user.email?.split('@')[0] ?? 'EveryTalk 用户'))
+    str(
+      session.user.user_metadata?.everytalk_name,
+      str(
+        session.user.user_metadata?.full_name,
+        str(
+          session.user.user_metadata?.name,
+          str(session.user.user_metadata?.user_name, session.user.email?.split('@')[0] ?? 'EveryTalk 用户')
+        )
+      )
+    )
   )
+  const avatarUrl = resolveUserAvatarUrl(session.user, accountProfile.avatarUrl)
 
-  const remoteRun = activeId ? remoteRuns[activeId] : undefined
+  const activeCloudRun = activeId ? cloudRuns[activeId] : undefined
+  const agentWaitingKey = activeCloudRun?.running && activeCloudRun.toolCallId
+    ? `${activeCloudRun.id}:${activeCloudRun.generation}:${activeCloudRun.toolCallId}:${activeCloudRun.waitingKind}` : undefined
+  const agentInterventionOpen = agentDialog !== undefined && agentDialog === agentWaitingKey
+  // Agent 的等待点来自自己的 SSE；普通聊天广播不能覆盖其审批和停止控件。
+  const remoteRun = activeCloudRun?.running ? activeCloudRun : (activeId ? remoteRuns[activeId] : undefined) ?? activeCloudRun
   const remoteShown = remoteRun && !messages.some(message => message.id === remoteRun.messageUuid) ? remoteRun : undefined
   const remoteRunning = Boolean(remoteShown?.running) && !(streaming && streaming.sessionId === activeId)
   const liveView = streaming && streaming.sessionId === activeId
@@ -1365,6 +1509,11 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     () => () => {
       controller.current?.abort()
       recognition.current?.stop()
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop()
+      }
+      mediaStreamRef.current?.getTracks().forEach(track => track.stop())
+      speechPlaybackRef.current?.stop()
       window.speechSynthesis?.cancel()
     },
     []
@@ -1376,24 +1525,125 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     messagesEnd.current?.scrollIntoView({ block: 'end', behavior: 'instant' })
   }, [messages.length, streaming?.text, activeId])
 
-  // 输入框自适应高度（单行 36px，胶囊总高 48px 与左侧 + 按钮完全对齐；多行最大 150px）
-  useLayoutEffect(() => {
-    const editor = input.current
-    if (!editor) return
-    editor.style.height = '36px'
-    editor.style.height = `${Math.min(Math.max(editor.scrollHeight, 36), 150)}px`
-    if (editor.selectionStart === draft.length && editor.selectionEnd === draft.length) {
-      editor.scrollTop = editor.scrollHeight
+  useEffect(() => {
+    if (!highlightedMessageId || searchOpen) return
+    const timer = window.setTimeout(() => {
+      const targetEl = conversationScrollRef.current?.querySelector<HTMLElement>(`[data-message-id="${highlightedMessageId}"]`)
+      targetEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }, 60)
+    const clearTimer = window.setTimeout(() => setHighlightedMessageId(''), 2200)
+    return () => {
+      window.clearTimeout(timer)
+      window.clearTimeout(clearTimer)
     }
-  }, [draft])
+  }, [highlightedMessageId, activeId, searchOpen])
+
+  const closeAllMenus = useCallback(() => {
+    setModelDropdownOpen(false)
+    setTopMoreOpen(false)
+    setFnPanelOpen(false)
+    setComputerPickerOpen(false)
+    setEnableAgentAfterSelect(false)
+    setSessionMenu(undefined)
+    setGroupMenu(undefined)
+    setAiMenuMessageId(undefined)
+    setAiMenuPickerMode(false)
+    setContextPopupMessageId(undefined)
+  }, [])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setCommandOpen(prev => !prev)
+        return
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b') {
+        event.preventDefault()
+        toggleDesktopDrawer()
+        return
+      }
+      if (event.key === 'Escape') {
+        if (commandOpen) {
+          setCommandOpen(false)
+        } else if (fullscreenCode) {
+          setFullscreenCode(undefined)
+        } else if (imageLightbox) {
+          setImageLightbox(undefined)
+        } else if (previewFile) {
+          setPreviewFile(undefined)
+        } else if (timelineModal) {
+          setTimelineModal(undefined)
+        } else if (sourcesDialog) {
+          setSourcesDialog(undefined)
+        } else if (confirmRegenerate) {
+          setConfirmRegenerate(undefined)
+        } else if (report) {
+          if (!report.sending) setReport(undefined)
+        } else if (systemPromptOpen) {
+          setSystemPromptOpen(false)
+        } else if (ratioDialogOpen) {
+          setRatioDialogOpen(false)
+        } else if (createGroupOpen) {
+          setCreateGroupOpen(false)
+        } else if (renameGroupDialog) {
+          setRenameGroupDialog(undefined)
+        } else if (deleteGroupDialog) {
+          setDeleteGroupDialog(undefined)
+        } else if (moveGroupDialog) {
+          setMoveGroupDialog(undefined)
+        } else if (renameDialog) {
+          setRenameDialog(undefined)
+        } else if (deleteDialog) {
+          setDeleteDialog(undefined)
+        } else if (clearAllOpen) {
+          setClearAllOpen(false)
+        } else if (settings) {
+          setSettings(undefined)
+        } else if (aboutOpen) {
+          setAboutOpen(false)
+        } else if (appInfoOpen) {
+          setAppInfoOpen(false)
+        } else {
+          closeAllMenus()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    commandOpen,
+    fullscreenCode,
+    imageLightbox,
+    previewFile,
+    timelineModal,
+    sourcesDialog,
+    confirmRegenerate,
+    report,
+    systemPromptOpen,
+    ratioDialogOpen,
+    createGroupOpen,
+    renameGroupDialog,
+    deleteGroupDialog,
+    moveGroupDialog,
+    renameDialog,
+    deleteDialog,
+    clearAllOpen,
+    settings,
+    aboutOpen,
+    appInfoOpen,
+    toggleDesktopDrawer,
+    closeAllMenus,
+  ])
 
   useEffect(() => {
     setTopMoreOpen(false)
     setModelDropdownOpen(false)
     setFnPanelOpen(false)
-    setSessionMenuId(undefined)
-    setGroupMenuName(undefined)
-    setHistory(undefined)
+    setComputerPickerOpen(false)
+    setEnableAgentAfterSelect(false)
+    setSessionMenu(undefined)
+    setGroupMenu(undefined)
     setShowScrollBottom(false)
   }, [activeId])
 
@@ -1409,16 +1659,39 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     setShowScrollBottom(false)
   }
 
-  const closeAllMenus = () => {
-    setModelDropdownOpen(false)
-    setTopMoreOpen(false)
-    setFnPanelOpen(false)
-    setSessionMenuId(undefined)
-    setGroupMenuName(undefined)
-    setAiMenuMessageId(undefined)
-    setAiMenuPickerMode(false)
-    setContextPopupMessageId(undefined)
-  }
+  // 点击任意非悬浮卡片与非触发按钮的空白区域时，统一关闭所有悬浮菜单（涵盖侧边栏与主画布）。
+  useEffect(() => {
+    const hasOpenMenu =
+      modelDropdownOpen ||
+      topMoreOpen ||
+      fnPanelOpen ||
+      computerPickerOpen ||
+      Boolean(sessionMenu) ||
+      Boolean(groupMenu) ||
+      Boolean(aiMenuMessageId) ||
+      Boolean(contextPopupMessageId)
+    if (!hasOpenMenu) return
+
+    const handleGlobalPointerDown = (event: PointerEvent) => {
+      const target = event.target as Element | null
+      if (!target) return
+      if (target.closest('.et-floating-card, [data-menu-trigger="true"]')) return
+      closeAllMenus()
+    }
+
+    document.addEventListener('pointerdown', handleGlobalPointerDown, true)
+    return () => document.removeEventListener('pointerdown', handleGlobalPointerDown, true)
+  }, [
+    modelDropdownOpen,
+    topMoreOpen,
+    fnPanelOpen,
+    computerPickerOpen,
+    sessionMenu,
+    groupMenu,
+    aiMenuMessageId,
+    contextPopupMessageId,
+    closeAllMenus,
+  ])
 
   const run = async (work: () => Promise<void>): Promise<void> => {
     try {
@@ -1439,6 +1712,47 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     return renewed
   }, [sessionRef])
   const downloads = useFileDownloads(ready ? imageClient : undefined, records, session, refreshSession)
+  const showCloudRun = useCallback((incoming: CloudAgentRun) => {
+    setCloudRuns(current => {
+      const previous = current[incoming.sessionId]
+      if (previous && (previous.id === incoming.id ? previous.cursor >= incoming.cursor : previous.startedAt > incoming.startedAt)) return current
+      return { ...current, [incoming.sessionId]: incoming }
+    })
+    if (!incoming.running) void refresh()
+  }, [refresh])
+  /** 所有网页任务控制共用单次提交锁；只接受当前工作区返回的结果。 */
+  async function controlCloudRun(task: CloudAgentRun, action: CloudAgentAction): Promise<boolean> {
+    if (agentCommandLock.current) return false
+    const current = currentRuntime()
+    agentCommandLock.current = true
+    setAgentCommandPending(true)
+    setError('')
+    try {
+      const latest = await commandCloudAgent({ session: () => sessionRef.current, refresh: refreshSession }, session.user.id, task, action)
+      if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return false
+      showCloudRun(latest)
+      return true
+    } catch (error) {
+      if (current.alive) setError(error instanceof Error ? error.message : '云端任务操作失败')
+      return false
+    } finally {
+      agentCommandLock.current = false
+      if (current.alive) setAgentCommandPending(false)
+    }
+  }
+  useEffect(() => {
+    if (!ready || session.user.id === 'local-preview-user') return
+    const close = watchCloudAgents({ session: () => sessionRef.current, refresh: refreshSession }, session.user.id, showCloudRun, gone => {
+      setCloudRuns(current => {
+        if (current[gone.sessionId]?.id !== gone.id) return current
+        const next = { ...current }
+        delete next[gone.sessionId]
+        return next
+      })
+    })
+    cloudWatcher.current = close
+    return () => { close(); cloudWatcher.current = undefined; setCloudRuns({}) }
+  }, [ready, session.user.id, sessionRef, refreshSession, showCloudRun])
 
   // 其他设备的运行快照、结束和云端变更：变更立即同步，结束后保留最后画面直到定稿消息到达。
   useEffect(() => {
@@ -1494,7 +1808,13 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           try {
             const value = await readHistory(current.client, current.crypto, sessionRef.current, records, item.attachment, refreshSession)
             const view = archiveDisplay(value)
-            if (view && current.alive && runtime.current === current) setArchiveViews(prev => ({ ...prev, [String(item.attachment.payload.messageId)]: view }))
+            const rawMessage = isObject(value.message) ? value.message : undefined
+            if (view && current.alive && runtime.current === current) {
+              setArchiveViews(prev => ({
+                ...prev,
+                [String(item.attachment.payload.messageId)]: { ...view, rawMessage },
+              }))
+            }
           } catch {
             // 网络或解密失败：继续显示原来的“完整历史”附件链接。
           }
@@ -1503,22 +1823,97 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         archiveLoading.current = false
       }
     })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, records, ready, refreshSession, archiveViews])
 
-  const startSpeechSession = (openOverlay: boolean): void => {
-    const current = getSpeechRecognition(window)
-    if (!current) {
-      setError('当前浏览器不支持语音输入，请使用最新版 Chrome 或 Edge')
+  /** 解密当前启用的 voice_configs 密钥，用于对话内 STT / LLM / TTS 调用。 */
+  const decodeVoicePipelineConfig = async (): Promise<VoicePipelineConfig> => {
+    if (!voiceSetting) return activeVoiceConfig
+    const rawVal = valueOf(voiceSetting)
+    const hasEncrypted = isObject(rawVal.sttApiKey) || isObject(rawVal.chatApiKey) || isObject(rawVal.ttsApiKey)
+    if (!hasEncrypted) return activeVoiceConfig
+    const current = currentRuntime()
+    const snapshotState = await current.client.snapshot()
+    await current.crypto.unlock(current.client, sessionRef.current, snapshotState.secretsEpoch ?? 0, refreshSession)
+    const decoded = await current.crypto.decodeSettings(rawVal, 'voice_configs', str(voiceSetting.payload.key))
+    if (!isObject(decoded)) return activeVoiceConfig
+    return parseVoiceConfig({ ...voiceSetting, payload: { ...voiceSetting.payload, value: decoded } })
+  }
+
+  const startSpeechSession = async (autoSendAfterTranscribe = voiceChatEnabled): Promise<void> => {
+    speechPlaybackRef.current?.stop()
+    speechPlaybackRef.current = undefined
+    setSpeakingMessage('')
+    setError('')
+    let cfg: VoicePipelineConfig
+    try {
+      cfg = await decodeVoicePipelineConfig()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '读取语音配置失败')
       return
     }
-    if (openOverlay) setVoiceOverlayOpen(true)
     voiceBase.current = draft.trim() ? `${draft.trim()} ` : ''
-    current.lang = voiceLanguage
+
+    // 若已配置自定义 STT 模型且浏览器支持录音，则优先走 MediaRecorder + 配置化 STT 接口
+    if (cfg.sttPlatform !== 'Browser' && cfg.sttApiKey.trim()) {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        setError('当前浏览器不支持录音采集，请改用支持 MediaRecorder 的现代浏览器或切换为浏览器原生 STT')
+        return
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        mediaStreamRef.current = stream
+        const recorder = new MediaRecorder(stream)
+        const chunks: BlobPart[] = []
+        recorder.ondataavailable = event => {
+          if (event.data.size > 0) chunks.push(event.data)
+        }
+        recorder.onstop = () => {
+          stream.getTracks().forEach(track => track.stop())
+          mediaStreamRef.current = undefined
+          mediaRecorderRef.current = undefined
+          setListening(false)
+          if (!chunks.length) return
+          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' })
+          setVoiceTranscribing(true)
+          void transcribeAudioWithConfig(cfg, blob)
+            .then(async transcript => {
+              const merged = `${voiceBase.current}${transcript}`.trim()
+              setDraft(merged)
+              if (autoSendAfterTranscribe && merged) {
+                await send(merged)
+              }
+            })
+            .catch(reason => {
+              setError(reason instanceof Error ? reason.message : '语音识别失败')
+            })
+            .finally(() => setVoiceTranscribing(false))
+        }
+        mediaRecorderRef.current = recorder
+        recorder.start()
+        setListening(true)
+        return
+      } catch {
+        setListening(false)
+        setError('无法启动麦克风录音，请检查浏览器麦克风权限')
+        return
+      }
+    }
+
+    // 未配置远程 STT 密钥时，回退浏览器原生语音识别（对话栏内直接完成，不弹独立全屏页）
+    const current = getSpeechRecognition(window)
+    if (!current) {
+      setError('当前浏览器不支持原生语音识别，请在「设置 · 语音模型」配置 OpenAI / SiliconFlow / Google STT 密钥')
+      return
+    }
+    current.lang = normalizeVoiceLanguage(cfg.language)
     current.continuous = false
     current.interimResults = true
+    let latestTranscript = ''
     current.onresult = event => {
       let transcript = ''
       for (let index = 0; index < event.results.length; index++) transcript += event.results[index]?.[0]?.transcript ?? ''
+      latestTranscript = transcript
       setDraft(`${voiceBase.current}${transcript}`)
     }
     current.onerror = event => {
@@ -1529,9 +1924,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     current.onend = () => {
       setListening(false)
       recognition.current = undefined
+      const merged = `${voiceBase.current}${latestTranscript}`.trim()
+      if (autoSendAfterTranscribe && merged) {
+        void send(merged)
+      }
     }
     recognition.current = current
-    setError('')
     setListening(true)
     try {
       current.start()
@@ -1542,26 +1940,42 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     }
   }
 
-  const toggleVoiceInput = (): void => {
+  const toggleVoiceInput = async (forceVoiceChat = false): Promise<void> => {
     if (listening) {
-      recognition.current?.stop()
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop()
+      } else {
+        recognition.current?.stop()
+      }
       return
     }
-    startSpeechSession(false)
+    await startSpeechSession(forceVoiceChat || voiceChatEnabled)
   }
 
-  const readAloud = (messageId: string, text: string): void => {
-    if (!window.speechSynthesis) {
-      setError('当前浏览器不支持语音朗读')
-      return
-    }
+  const readAloud = async (messageId: string, text: string): Promise<void> => {
     if (speakingMessage === messageId) {
-      window.speechSynthesis.cancel()
+      speechPlaybackRef.current?.stop()
+      speechPlaybackRef.current = undefined
       setSpeakingMessage('')
       return
     }
-    window.speechSynthesis.cancel()
-    if (speakText(window, text, voiceLanguage, () => setSpeakingMessage(current => (current === messageId ? '' : current)))) setSpeakingMessage(messageId)
+    speechPlaybackRef.current?.stop()
+    speechPlaybackRef.current = undefined
+    setSpeakingMessage(messageId)
+    try {
+      const cfg = await decodeVoicePipelineConfig()
+      const handle = await synthesizeAndPlaySpeech(
+        window,
+        cfg,
+        text,
+        () => setSpeakingMessage(current => (current === messageId ? '' : current)),
+        { fallbackToBrowser: true },
+      )
+      speechPlaybackRef.current = handle
+    } catch (reason) {
+      setSpeakingMessage('')
+      setError(reason instanceof Error ? reason.message : '当前浏览器不支持语音朗读')
+    }
   }
 
   const saveSetting = async (kind: string, key: string, value: JsonObject, old?: StoredRecord, deleted = false): Promise<void> => {
@@ -1620,92 +2034,107 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     await changed()
   }
 
-  const newSession = async (targetGroup?: string): Promise<StoredRecord> => {
-    const id = crypto.randomUUID(),
-      now = Date.now()
-    // 会话归属跟随新建时选中的模型类型，与安卓文字/生图列表一致。
-    const record = recordOf('sessions', id, {
-      clientModifiedAt: now,
-      title: '新对话',
-      creationTimestamp: now,
-      lastModifiedTimestamp: now,
-      isImageGeneration: imageMode,
-    })
-    await currentRuntime().client.saveRecords([record])
-    if (selectedModel) await saveSetting('conversation_settings', id, { modelId: str(selectedModel.payload.key) })
-    if (targetGroup?.trim()) {
-      const encoded = encodeGroupKey(targetGroup)
-      await saveSetting('group_members', `${encoded}.${id}`, { groupName: targetGroup.trim(), conversationId: id })
-    }
-    await changed()
-    setSelected(id)
+  /**
+   * 切换到空白新对话草稿态：不向本地存储和云端同步创建空会话，直到真正发送有效内容为止。
+   */
+  const startDraftSession = (targetGroup?: string): void => {
+    setSearchOpen(false)
+    setQuery('')
+    setDraftMode(true)
+    setDraftGroup(targetGroup?.trim() || undefined)
+    setDraftOptions({})
+    setSelected(undefined)
     setMobile(false)
     setDraft('')
     setFiles([])
-    return record
+    closeAllMenus()
+  }
+
+  /**
+   * 更新当前会话选项；处于未发送的草稿态时仅保存在内存中，避免过早写入会话记录。
+   */
+  const updateConversationOptions = async (updater: (opts: JsonObject) => JsonObject): Promise<void> => {
+    if (!activeId) {
+      setDraftOptions(prev => updater(prev))
+      return
+    }
+    const chatConv = setting('conversation_settings', activeId)
+    await saveSetting('conversation_settings', activeId, updater(valueOf(chatConv)), chatConv)
   }
 
   const chooseModel = async (configId: string): Promise<void> => {
     if (activeId) await saveSetting('conversation_settings', activeId, { ...valueOf(conversation), modelId: configId }, conversation)
     else {
-      // 没有会话时更新对应类型的全局默认（安卓 selected_models/text 或 image）。
+      // 没有会话时更新对应类型的全局默认，并记录到当前草稿模型中。
       const scope = valueOf(models.find(m => m.payload.key === configId)).imageConfig === true ? 'image' : 'text'
       await saveSetting('selected_models', scope, { ...valueOf(setting('selected_models', scope)), configId }, setting('selected_models', scope))
+      setDraftOptions(prev => ({ ...prev, modelId: configId }))
     }
   }
 
-  const toggleWebSearch = async (): Promise<void> => {
-    const chat = active ?? (await newSession())
-    const chatConv = setting('conversation_settings', chat.id)
-    const opts = valueOf(chatConv)
-    await saveSetting('conversation_settings', chat.id, { ...opts, webSearchEnabled: !(opts.webSearchEnabled === true) }, chatConv)
-  }
-
-  const toggleMcp = async (): Promise<void> => {
-    const chat = active ?? (await newSession())
-    const chatConv = setting('conversation_settings', chat.id)
-    const opts = valueOf(chatConv)
-    await saveSetting('conversation_settings', chat.id, { ...opts, mcpEnabled: !(opts.mcpEnabled === true) }, chatConv)
-  }
-
+  /** 对齐安卓 resolveAgentToggleAction：若未选服务器则弹出就地选择卡片，否则直接切换。 */
   const toggleAgent = async (): Promise<void> => {
-    const chat = active ?? (await newSession())
-    const chatConv = setting('conversation_settings', chat.id)
-    const opts = valueOf(chatConv)
-    await saveSetting('conversation_settings', chat.id, { ...opts, agentEnabled: !(opts.agentEnabled === true) }, chatConv)
+    setFnPanelOpen(false)
+    if (agentEnabled) {
+      setComputerPickerOpen(false)
+      setEnableAgentAfterSelect(false)
+      await updateConversationOptions(opts => ({ ...opts, agentEnabled: false }))
+      return
+    }
+    if (selectedComputerIds.length === 0) {
+      setEnableAgentAfterSelect(true)
+      setComputerPickerOpen(true)
+      return
+    }
+    await updateConversationOptions(opts => ({ ...opts, agentEnabled: true }))
   }
 
-  const saveConversationSystemPrompt = async (promptText: string, enabled: boolean): Promise<void> => {
-    const chat = active ?? (await newSession())
-    const chatConv = setting('conversation_settings', chat.id)
-    const opts = valueOf(chatConv)
-    await saveSetting(
-      'conversation_settings',
-      chat.id,
-      {
+  /** 对齐安卓 ComputerSelectionCard：支持首次直选启用，以及开启后切换/多选服务器。 */
+  const selectComputerForChat = async (serverId: string): Promise<void> => {
+    const target = availableComputers.find(s => s.id === serverId)
+    if (!target) return
+    if (target.status !== 'READY') {
+      setError(`服务器「${target.name}」当前不可用 (${target.status})`)
+      return
+    }
+    if (enableAgentAfterSelect) {
+      setEnableAgentAfterSelect(false)
+      setComputerPickerOpen(false)
+      await updateConversationOptions(opts => ({
         ...opts,
-        systemPrompt: promptText,
-        promptEnabled: enabled && Boolean(promptText.trim()),
-      },
-      chatConv
-    )
+        computerId: serverId,
+        additionalComputerIds: [],
+        agentEnabled: true,
+      }))
+      return
+    }
+    const isAlreadySelected = selectedComputerIds.includes(serverId)
+    const nextIds =
+      isAlreadySelected && selectedComputerIds.length === 1
+        ? selectedComputerIds
+        : isAlreadySelected
+          ? selectedComputerIds.filter(id => id !== serverId)
+          : [...selectedComputerIds, serverId]
+    await updateConversationOptions(opts => ({
+      ...opts,
+      computerId: nextIds[0] ?? '',
+      additionalComputerIds: nextIds.slice(1),
+    }))
   }
 
-  const saveConversationImageRatio = async (ratio: string, quality: '2K' | '4K'): Promise<void> => {
-    const chat = active ?? (await newSession())
-    const chatConv = setting('conversation_settings', chat.id)
-    const opts = valueOf(chatConv)
-    await saveSetting(
-      'conversation_settings',
-      chat.id,
-      {
-        ...opts,
-        imageAspectRatio: ratio,
-        imageQualitySize: quality,
-      },
-      chatConv
-    )
-  }
+  const saveConversationSystemPrompt = (promptText: string, enabled: boolean): Promise<void> =>
+    updateConversationOptions(opts => ({
+      ...opts,
+      systemPrompt: promptText,
+      promptEnabled: enabled && Boolean(promptText.trim()),
+    }))
+
+  const saveConversationImageRatio = (ratio: string, quality: '2K' | '4K'): Promise<void> =>
+    updateConversationOptions(opts => ({
+      ...opts,
+      imageAspectRatio: ratio,
+      imageQualitySize: quality,
+    }))
 
   const moveSessionToGroup = async (targetSession: StoredRecord, targetGroup: string | null): Promise<void> => {
     const currentMemberships = memberships.filter(r => str(valueOf(r).conversationId) === targetSession.id)
@@ -1743,30 +2172,57 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
 
   const clearAllSessions = async (): Promise<void> => {
     const current = currentRuntime()
-    for (const item of sessions) {
+    for (const item of allSessions) {
       await current.client.saveLocal('sessions', item.id, { ...item.payload, clientModifiedAt: updated(item) }, true)
     }
     await changed()
+    setDraftMode(true)
+    setDraftGroup(undefined)
+    setDraftOptions({})
     setSelected(undefined)
   }
 
-  const reply = async (chat: StoredRecord, context: StoredRecord[], filesForModel: File[] = []): Promise<void> => {
+  const reply = async (chat: StoredRecord, context: StoredRecord[], filesForModel?: File[], newChatOptions?: JsonObject): Promise<void> => {
     const current = currentRuntime()
     const chosen = selectedModel
     if (!chosen) {
+      setSettingsFromAppInfo(false)
       setSettings('models')
       throw new Error('消息已保存。请添加或同步模型后，点击「继续生成」')
     }
     if (!navigator.onLine) throw new Error('消息已离线保存，联网后可继续生成回复')
     const state = await current.client.snapshot()
     if (!isBuiltinModel(valueOf(chosen), str(chosen.payload.key))) await current.crypto.unlock(current.client, sessionRef.current, state.secretsEpoch ?? 0, refreshSession)
-    const config = isBuiltinModel(valueOf(chosen), str(chosen.payload.key))
+    let config = isBuiltinModel(valueOf(chosen), str(chosen.payload.key))
       ? builtinModels.find(model => model.model === valueOf(chosen).model)
       : await current.crypto.decodeSettings(valueOf(chosen), 'api_configs', str(chosen.payload.key))
+    let usingDedicatedVoiceLlm = false
+    if (voiceChatEnabled && voiceSetting) {
+      const voiceCfg = await decodeVoicePipelineConfig().catch(() => undefined)
+      if (voiceCfg && voiceCfg.chatPlatform !== 'FollowActive' && voiceCfg.chatModel.trim() && voiceCfg.chatApiKey.trim()) {
+        const channel =
+          voiceCfg.chatPlatform === 'Google'
+            ? 'Gemini'
+            : voiceCfg.chatPlatform === 'Anthropic'
+              ? 'Anthropic'
+              : 'OpenAI兼容'
+        config = {
+          provider: voiceCfg.chatPlatform,
+          channel,
+          address: voiceCfg.chatEndpoint,
+          model: voiceCfg.chatModel,
+          apiKey: voiceCfg.chatApiKey,
+        }
+        usingDedicatedVoiceLlm = true
+      }
+    }
     if (!isObject(config)) throw new Error('模型配置无效')
     const chatSetting = liveRecords.current.find(r => r.entity === 'user_settings' && !r.deleted && r.payload.kind === 'conversation_settings' && r.payload.key === chat.id)
-    const options = valueOf(chatSetting)
-    const lastUserText = str([...context].reverse().find(message => message.payload.sender === 'User')?.payload.text)
+    const options = newChatOptions ?? valueOf(chatSetting)
+    const lastUser = context.findLast(message => !message.deleted && !message.payload.isError && message.payload.sender === 'User')
+    const lastUserText = str(lastUser?.payload.text)
+    const imageOnly = valueOf(chosen).imageConfig === true
+    const preview = session.user.id === 'local-preview-user'
     // 安卓固定前缀 + 会话自定义指令，记忆资料追加在后。
     let system = stableSystemPrompt(lastUserText, options.promptEnabled === true ? str(options.systemPrompt) : '')
     const memory = conversationMemory(
@@ -1784,18 +2240,35 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     const startedAt = Date.now()
     // 回复 ID 先定下来：实时快照和定稿消息用同一个 ID，其他设备才能无缝换成正式消息。
     const replyId = crypto.randomUUID()
-    const live = session.user.id === 'local-preview-user' ? undefined
-      : livePublisher({ session: () => sessionRef.current, refresh: refreshSession }, chat.id, replyId, () => abort.abort())
+    let live: ReturnType<typeof livePublisher> | undefined
     setStreaming({ text: '', reasoning: '', sessionId: chat.id, startedAt })
-    live?.update({ text: '', reasoning: '', activeStatus: '正在连接模型' })
     try {
-      // 本地免登录预览模式下，若选用内置演示模型，则执行实时流式思考、工具调用与回复演示，无需云端令牌即可完整体验动态效果。
-      if (session.user.id === 'local-preview-user' && isBuiltinModel(valueOf(chosen), str(chosen.payload.key))) {
+      const auth = { session: () => sessionRef.current, refresh: refreshSession }
+      let mcp: Awaited<ReturnType<typeof freezeCloudMcp>> = { tools: [], guide: '' }
+      const secretsEpoch = state.secretsEpoch
+      if (!preview && !imageOnly && state.pausedEpoch === undefined && state.epoch !== undefined && secretsEpoch !== undefined && enabledCloudMcpServers(state.records).length) {
+        let unlock: Promise<void> | undefined
+        mcp = await freezeCloudMcp(auth, session.user.id, state.records, abort.signal, async (value, key) => {
+          await (unlock ??= current.crypto.unlock(current.client, sessionRef.current, secretsEpoch, refreshSession))
+          return current.crypto.decodeSettings(value, 'mcp_servers', key)
+        })
+      }
+      abort.signal.throwIfAborted()
+      if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return
+      const cloudMode = cloudChatMode(imageOnly, options, state.records, lastUserText, mcp.tools.length > 0)
+      const useCloudAgent = cloudMode !== 'model'
+      if (useCloudAgent && preview) throw new Error('请登录账号并完成同步后使用云端工具')
+      if (!useCloudAgent && !preview) {
+        live = livePublisher(auth, chat.id, replyId, () => abort.abort())
+        live.update({ text: '', reasoning: '', activeStatus: '正在连接模型' })
+      }
+      // 本地免登录预览模式下，若选用内置演示模型且未使用自定义语音 LLM，则执行本地流式演示。
+      if (session.user.id === 'local-preview-user' && isBuiltinModel(valueOf(chosen), str(chosen.payload.key)) && !usingDedicatedVoiceLlm) {
         const sleep = (ms: number) => new Promise<void>(resolve => window.setTimeout(resolve, ms))
         const demoStep: ExecutionStepItem = {
           id: crypto.randomUUID(),
-          type: options.webSearchEnabled === true ? 'search' : 'tool',
-          title: options.webSearchEnabled === true ? `搜索网页：${lastUserText.slice(0, 28) || '实时检索'}` : '调用工具：everytalk_memory · 检索上下文',
+          type: 'tool',
+          title: '调用工具：everytalk_memory · 检索上下文',
           labels: [lastUserText.slice(0, 24) || '当前输入', str(config.model)],
           completed: false,
         }
@@ -1861,10 +2334,30 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           recordOf('sessions', chat.id, { ...(storedChat ?? chat).payload, clientModifiedAt: now, lastModifiedTimestamp: now }),
         ])
         await changed()
+        if (voiceChatEnabled && accText.trim()) void readAloud(id, accText)
         return
       }
-      if (valueOf(chosen).imageConfig === true) {
-        const prompt = str([...context].reverse().find(message => message.payload.sender === 'User')?.payload.text).trim()
+      const originalFiles = filesForModel ?? []
+      if (filesForModel === undefined && lastUser && session.user.id !== 'local-preview-user') {
+        // 重答读取同步原件，不读取可能被用户改过的本机下载文件。每个分块资源只装入一次。
+        const resources = new Map<string, StoredRecord>()
+        for (const row of state.records) {
+          const { payload } = row
+          if (row.deleted || row.entity !== 'attachments' || payload.sessionId !== chat.id || payload.messageId !== lastUser.id || !isUserVisibleAttachment(row)) continue
+          const key = payload.chunkCount ? JSON.stringify([payload.resourceVersion, payload.mediaId, payload.role, payload.resultPath]) : row.id
+          if (!resources.has(key)) resources.set(key, row)
+        }
+        checkModelAttachmentBudget([...resources.values()].reduce((total, file) => total + Number(file.payload.originalSize ?? file.payload.size), 0), imageOnly)
+        for (const file of resources.values()) {
+          abort.signal.throwIfAborted()
+          const bytes = await downloadResource(current.client, sessionRef.current, state.records, file, refreshSession)
+          originalFiles.push(new File([bytes], safeDownloadName(file.payload.name), { type: str(file.payload.mime, 'application/octet-stream') }))
+        }
+      }
+      abort.signal.throwIfAborted()
+      const attachments = await modelAttachments(originalFiles, imageOnly)
+      if (imageOnly) {
+        const prompt = lastUserText.trim()
         if (!prompt) throw new Error('图片提示词不能为空')
         const effectiveRatio = str(options.imageAspectRatio)
         const effectiveQuality = str(options.imageQualitySize) === '4K' ? '4K' : '2K'
@@ -1881,7 +2374,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
             : {}),
           ...(effectiveQuality ? { imageSize: effectiveQuality, geminiImageSize: effectiveQuality } : {}),
         }
-        const result = await generateImage(sessionRef.current, imageRequest(imageConfigOverride, prompt, await modelAttachments(filesForModel)), abort.signal, refreshSession)
+        const result = await generateImage(sessionRef.current, imageRequest(imageConfigOverride, prompt, attachments), abort.signal, refreshSession)
         if (!current.alive || abort.signal.aborted) return
         const fresh = await current.client.snapshot(),
           storedChat = fresh.records.find(r => r.entity === 'sessions' && r.id === chat.id)
@@ -1913,24 +2406,59 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       }
       let webSearchResults: SearchResult[] = []
       let search: Parameters<typeof builtinTools>[0]['search']
-      // 安卓 WebSearchSupport：支持原生搜索的模型直接开启原生搜索，其余模型改由 web_search 工具按需检索。
-      const nativeSearch = options.webSearchEnabled === true && nativeWebSearch(config) !== undefined
-      if (options.webSearchEnabled === true && !nativeSearch) {
-        if (!selectedSearch) throw new Error('请先在设置的“联网搜索”中配置服务商')
-        const searchConfig = await current.crypto.decodeSettings(valueOf(selectedSearch), 'web_search_configs', str(selectedSearch.payload.key))
-        if (!isObject(searchConfig) || typeof searchConfig.apiKey !== 'string') throw new Error('联网搜索配置无效，请重新保存 API Key')
-        const provider = normalizeSearchProvider(searchConfig.providerId ?? selectedSearch.payload.key)
-        if (!provider) throw new Error('联网搜索服务商不受支持')
-        search = {
-          provider,
-          apiKey: searchConfig.apiKey,
-          onResults: results => {
-            webSearchResults = [...webSearchResults, ...results.filter(item => !webSearchResults.some(old => old.url === item.url))]
-          },
-        }
+      // 原生搜索优先；否则只声明选中且密钥有效的搜索工具，是否调用由模型决定。
+      const nativeSearch = nativeWebSearch(config) !== undefined
+      if (!nativeSearch && selectedSearch) {
+        const searchConfig = await current.crypto.decodeSettings(valueOf(selectedSearch), 'web_search_configs', str(selectedSearch.payload.key)).catch(() => undefined)
+        const apiKey = isObject(searchConfig) && typeof searchConfig.apiKey === 'string' ? searchConfig.apiKey.trim() : ''
+        const provider = isObject(searchConfig) ? normalizeSearchProvider(searchConfig.providerId ?? selectedSearch.payload.key) : undefined
+        if (apiKey && provider) search = { provider, apiKey, onResults: results => {
+          webSearchResults = [...webSearchResults, ...results.filter(item => !webSearchResults.some(old => old.url === item.url))]
+        } }
       }
       const tools = combineTools(builtinTools({ session: () => sessionRef.current, refreshSession, signal: abort.signal, search }), memory?.tools)
-      const request = modelRequest(config, context, system, await modelAttachments(filesForModel))
+      if (useCloudAgent) {
+        if (!lastUser) throw new Error('云端任务需要一条用户消息')
+        if (state.pausedEpoch !== undefined || state.epoch === undefined || state.secretsEpoch === undefined) throw new Error('请先完成账号同步再启动云端任务')
+        await current.crypto.unlock(current.client, sessionRef.current, state.secretsEpoch, refreshSession)
+        // 普通聊天允许 MCP／Skill，但即使会话保留上次的电脑设置，也不带入 SSH 权限。
+        const ids = cloudMode === 'computer'
+          ? [...new Set([options.computerId, ...(Array.isArray(options.additionalComputerIds) ? options.additionalComputerIds : [])].filter((id): id is string => typeof id === 'string' && id !== ''))] : []
+        const computers = await Promise.all(ids.map(async id => {
+          const record = state.records.find(row => !row.deleted && row.entity === 'user_settings' && row.payload.kind === 'computers' && (row.payload.key === id || valueOf(row).localId === id))
+          if (!record) throw new Error('所选服务器还未同步，请刷新后重新选择')
+          // 直接从该账号原始设置解密，不从网页展示模型读取主机指纹或凭据。
+          const value = await current.crypto.decodeSettings(valueOf(record), 'computers', str(record.payload.key))
+          if (!isObject(value)) throw new Error('服务器设置无效')
+          return { id: str(record.payload.key), value }
+        }))
+        if (cloudMode === 'computer' && !computers.length) throw new Error('请先选择云端任务的电脑')
+        const sshTargets = computers.filter(({ value }) => value.provider !== 'CLOUDFLARE')
+        const cloudflareTools = cloudflareAgentTools(computers.filter(({ value }) => value.provider === 'CLOUDFLARE'), chat.id)
+        const sshTools = sshTargets.length ? sshAgentTools(sshTargets) : []
+        const workspaces = cloudflareTools.length ? { [chat.id]: cloudflareWorkspace(attachments) } : undefined
+        const skills = await freezeAgentSkills(state.records, lastUserText, part => {
+          abort.signal.throwIfAborted()
+          if (!current.alive || sessionRef.current.user.id !== session.user.id) throw new Error('当前账号工作区已关闭')
+          return downloadPart(current.client, sessionRef.current, part, refreshSession)
+        })
+        const input = cloudAgentInput({ id: crypto.randomUUID(), session: chat, lastUser, assistantId: replyId, state,
+          resources: state.records.filter(row => row.entity === 'attachments' && !row.deleted && row.payload.sessionId === chat.id && row.payload.messageId === lastUser.id && isUserVisibleAttachment(row)),
+          config, history: context, system: [system, skills.guide, mcp.guide].filter(Boolean).join('\n\n'), attachments,
+          tools: [...sshTools, ...cloudflareTools, ...skillAgentTools(skills.versions), ...mcp.tools], workspaces, definitions: tools.definitions,
+          ...(search ? { search: { provider: search.provider, apiKey: search.apiKey } } : {}), memory: Boolean(memory), nativeSearch,
+          taskTargets: computers.map(({ id, value }) => ({ computerId: id, displayName: str(value.displayName) || id })),
+        })
+        abort.signal.throwIfAborted()
+        if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return
+        const latest = await createCloudAgent(auth, session.user.id, input)
+        if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return
+        if (cloudWatcher.current) cloudWatcher.current.track(latest)
+        else showCloudRun(latest)
+        if (abort.signal.aborted && latest.running) await controlCloudRun(latest, { type: 'stop' })
+        return
+      }
+      const request = modelRequest(config, context, system, attachments)
       const result = await generate(
         sessionRef.current,
         nativeSearch ? withNativeWebSearch(request, config) : request,
@@ -1968,6 +2496,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         recordOf('sessions', chat.id, { ...(storedChat ?? chat).payload, clientModifiedAt: now, lastModifiedTimestamp: now }),
       ])
       await changed()
+      if (voiceChatEnabled && result.text.trim()) void readAloud(id, result.text)
     } finally {
       live?.finish()
       if (controller.current === abort) controller.current = undefined
@@ -1975,10 +2504,35 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     }
   }
 
-  const send = async (): Promise<void> => {
-    if (busyRef.current || (!draft.trim() && !files.length)) return
+  const send = async (overrideText?: string): Promise<void> => {
+    const rawDraft = typeof overrideText === 'string' ? overrideText : draft
+    if (busyRef.current || (!rawDraft.trim() && !files.length)) return
+    if (activeCloudRun?.running) {
+      // 追加内容由运行器排队和归档；等待审批或凭据时不接受普通消息。
+      if (activeCloudRun.status === 'WAITING_USER' && activeCloudRun.waitingKind === 'question') {
+        if (!rawDraft.trim() || files.length) { setError('请用纯文字回答云端任务的提问'); return }
+        if (await controlCloudRun(activeCloudRun, { type: 'answer', text: rawDraft.trim() })) setDraft(value => value === rawDraft ? '' : value)
+      } else if (['QUEUED', 'RUNNING', 'PAUSED'].includes(activeCloudRun.status)) {
+        const pendingFiles = files
+        await run(async () => {
+          const blocked = blockedInputMessage(rawDraft.trim(), false)
+          if (blocked) throw new Error(blocked)
+          if (pendingFiles.some(file => !/^image\/(jpeg|png|gif|webp)$/.test(file.type)) || pendingFiles.reduce((total, file) => total + Math.ceil(file.size / 3) * 4, 0) > 1_500_000) {
+            throw new Error('追加图片只支持 JPEG、PNG、GIF 或 WebP，合计原文件不得超过 1125000 字节')
+          }
+          const current = currentRuntime()
+          const images = (await modelAttachments(pendingFiles)).map(file => ({ type: 'image' as const, mimeType: file.mime, data: file.dataUrl.split(',')[1] }))
+          if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return
+          if (await controlCloudRun(activeCloudRun, { type: 'steer', text: rawDraft.trim(), messageUuid: crypto.randomUUID(), ...(images.length ? { images } : {}) })) {
+            setDraft(value => value === rawDraft ? '' : value)
+            setFiles(value => value.filter(file => !pendingFiles.includes(file)))
+          }
+        })
+      } else setError(activeCloudRun.waitingKind === 'secret' ? '请用任务里的「提交凭据」，不要发为普通消息' : '请先处理云端任务的等待事项，再追加消息')
+      return
+    }
     // 安卓 AiContentSafetyPolicy：命中拦截规则时不保存、不发送，输入保留在编辑框。
-    const blocked = blockedInputMessage(draft.trim(), imageMode)
+    const blocked = blockedInputMessage(rawDraft.trim(), imageMode)
     if (blocked) {
       setError(blocked)
       return
@@ -1986,13 +2540,48 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     busyRef.current = true
     setBusy(true)
     setError('')
-    const content = draft.trim(),
+    const content = rawDraft.trim(),
       pendingFiles = files
     try {
-      const chat = active ?? (await newSession()),
-        current = currentRuntime()
-      const now = updated(chat),
+      const current = currentRuntime()
+      const targetChatId = active?.id ?? crypto.randomUUID(),
         id = crypto.randomUUID()
+      const resources: StoredRecord[] = []
+      for (const file of pendingFiles) resources.push(...(await uploadResource(current.client, sessionRef.current, file, targetChatId, id, refreshSession)))
+      if (!current.alive) return
+
+      const now = updated(active)
+      const fallbackTitle = (content || pendingFiles[0]?.name || '新对话').slice(0, 40)
+      let chat = active
+      let newChatOptions: JsonObject | undefined
+      if (!chat) {
+        // 仅在消息校验与资源上传成功后，才连同首条用户消息一起写入会话记录，避免产生空会话。
+        newChatOptions = {
+          ...(selectedModel ? { modelId: str(selectedModel.payload.key) } : {}),
+          ...draftOptions,
+        }
+        if (Object.keys(newChatOptions).length > 0) {
+          await saveSetting('conversation_settings', targetChatId, newChatOptions)
+        }
+        if (draftGroup?.trim()) {
+          const encoded = encodeGroupKey(draftGroup)
+          await saveSetting('group_members', `${encoded}.${targetChatId}`, { groupName: draftGroup.trim(), conversationId: targetChatId })
+        }
+        chat = recordOf('sessions', targetChatId, {
+          clientModifiedAt: now,
+          title: fallbackTitle,
+          creationTimestamp: now,
+          lastModifiedTimestamp: now,
+          isImageGeneration: imageMode,
+        })
+      } else {
+        chat = recordOf('sessions', chat.id, {
+          ...chat.payload,
+          clientModifiedAt: now,
+          lastModifiedTimestamp: now,
+          title: str(chat.payload.title) === '新对话' ? fallbackTitle : chat.payload.title,
+        })
+      }
       const user = recordOf('messages', id, {
         sessionId: chat.id,
         text: content || pendingFiles.map(f => f.name).join('\n'),
@@ -2001,26 +2590,20 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         isError: false,
         outputType: 'general',
       })
-      const resources: StoredRecord[] = []
-      for (const file of pendingFiles) resources.push(...(await uploadResource(current.client, sessionRef.current, file, chat.id, id, refreshSession)))
-      if (!current.alive) return
-      await current.client.saveRecords([
-        user,
-        recordOf('sessions', chat.id, {
-          ...chat.payload,
-          clientModifiedAt: now,
-          lastModifiedTimestamp: now,
-          title: str(chat.payload.title) === '新对话' ? (content || pendingFiles[0]?.name || '新对话').slice(0, 40) : chat.payload.title,
-        }),
-        ...resources,
-      ])
+      await current.client.saveRecords([user, chat, ...resources])
+      if (!active) {
+        setDraftMode(false)
+        setDraftGroup(undefined)
+        setDraftOptions({})
+        setSelected(chat.id)
+      }
       setDraft('')
       setFiles([])
       await changed()
       const context = liveRecords.current
         .filter(r => r.entity === 'messages' && !r.deleted && r.payload.sessionId === chat.id && r.id !== id)
         .sort((a, b) => Number(a.payload.timestamp) - Number(b.payload.timestamp))
-      await reply(chat, [...context, user], pendingFiles)
+      await reply(chat, [...context, user], pendingFiles, newChatOptions)
     } catch (value) {
       if (runtime.current?.alive && !(value instanceof DOMException && value.name === 'AbortError')) {
         setError(value instanceof Error ? value.message : '发送失败，未保存的输入仍在编辑框中')
@@ -2036,6 +2619,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
 
   const continueReply = async () => {
     if (!active || busyRef.current) return
+    if (cloudRuns[active.id]?.running) { setError('当前会话正在执行云端任务'); return }
     busyRef.current = true
     setBusy(true)
     try {
@@ -2085,11 +2669,6 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
 
   const download = async (attachment: StoredRecord) => {
     const current = currentRuntime()
-    if (attachment.payload.role === 'message_archive') {
-      const value = await readHistory(current.client, current.crypto, sessionRef.current, records, attachment, refreshSession)
-      if (current.alive) setHistory({ id: attachment.id, value })
-      return
-    }
     if (downloads.preferences && downloads.supported) {
       await downloads.authorize()
       if (await downloads.save(attachment)) return
@@ -2183,122 +2762,110 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     closeAllMenus()
   }
 
-  const filteredSessions = sortedSessions.filter(
-    item =>
-      !query ||
-      str(item.payload.title).toLowerCase().includes(query.toLowerCase()) ||
-      records.some(m => m.entity === 'messages' && !m.deleted && m.payload.sessionId === item.id && str(m.payload.text).toLowerCase().includes(query.toLowerCase()))
-  )
-
   const groupedSessionIds = new Set(memberships.map(m => str(valueOf(m).conversationId)).filter(Boolean))
-  const pinnedSessions = filteredSessions.filter(item => pinned.has(item.id) && !groupedSessionIds.has(item.id))
-  const ungroupedSessions = filteredSessions.filter(item => !pinned.has(item.id) && !groupedSessionIds.has(item.id))
+  const pinnedSessions = sortedSessions.filter(item => pinned.has(item.id) && !groupedSessionIds.has(item.id))
+  const ungroupedSessions = sortedSessions.filter(item => !pinned.has(item.id) && !groupedSessionIds.has(item.id))
 
   /**
-   * 渲染含围栏代码块与文件引用的消息正文。
+   * 渲染含完整 Markdown、语法高亮代码块、数学公式与文件引用的消息正文。
    */
-  const renderFormattedMessageText = (text: string, attachments: StoredRecord[], renderFile: (attachment: StoredRecord, label?: string) => React.ReactNode) => {
-    const segments = parseMessageSegments(text)
-    return segments.map((seg, idx) => {
-      if (seg.kind === 'code') {
-        return <CodeBlockCard key={`code-${idx}`} language={seg.language} code={seg.code} onOpenFullscreen={item => setFullscreenCode(item)} />
-      }
-      if (!seg.content) return null
-      const parts = messageFileParts(seg.content, attachments)
-      return (
-        <span key={`txt-${idx}`}>
-          <MessageFileText parts={parts} renderFile={renderFile} />
-        </span>
-      )
-    })
+  const renderFormattedMessageText = (
+    text: string,
+    attachments: StoredRecord[],
+    renderFile: (attachment: StoredRecord, label?: string) => React.ReactNode,
+    isStreamingMessage = false
+  ) => (
+    <MarkdownContent
+      text={text}
+      attachments={attachments}
+      renderFile={renderFile}
+      isStreaming={isStreamingMessage}
+      onOpenFullscreen={item => setFullscreenCode(item)}
+    />
+  )
+
+  /**
+   * 导出整段对话为 Markdown 文件（Web 端便捷导出增强）。
+   */
+  const exportSessionMarkdown = (targetSession: StoredRecord) => {
+    const title = cleanConversationTitle(str(targetSession.payload.title))
+    const sessionMessages = records
+      .filter(r => r.entity === 'messages' && !r.deleted && r.payload.sessionId === targetSession.id)
+      .sort((a, b) => Number(a.payload.timestamp) - Number(b.payload.timestamp))
+    const md = [
+      `# ${title}`,
+      '',
+      ...sessionMessages.flatMap(m => {
+        const role = m.payload.sender === 'User' ? '用户' : `AI (${str(m.payload.modelName, 'Model')})`
+        return [`## ${role}`, '', str(m.payload.text), '']
+      }),
+    ].join('\n')
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${title.replace(/[\\/:*?"<>|]/g, '_') || 'everytalk-chat'}.md`
+    a.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  /** 计算左侧边栏悬浮菜单在视口中的固定位置，防止被滚动或折叠容器裁剪或遮挡。 */
+  const resolveDrawerMenuPosition = (anchor: { top: number; bottom: number; right: number }, menuHeight = 200): React.CSSProperties => {
+    const winW = typeof window === 'undefined' ? 1280 : window.innerWidth
+    const winH = typeof window === 'undefined' ? 840 : window.innerHeight
+    const left = Math.max(12, Math.min(anchor.right - 208, winW - 224))
+    if (winH - anchor.bottom < menuHeight + 16) {
+      return { position: 'fixed', left, bottom: Math.max(12, winH - anchor.top + 6), zIndex: 90 }
+    }
+    return { position: 'fixed', left, top: anchor.bottom + 6, zIndex: 90 }
   }
 
   /**
-   * 渲染单条会话项（对齐安卓端 DrawerListItem.kt：左侧 8px 激活圆点 + 标题 + 置顶图标 + 悬浮卡片菜单）。
+   * 渲染单条会话项（对齐安卓端 DrawerListItem.kt：左侧 8px 激活圆点 + 清洗后标题 + 运行环 + 置顶图标）。
    */
   const renderSessionRow = (item: StoredRecord) => {
-    const isMenuOpen = sessionMenuId === item.id
+    const isMenuOpen = sessionMenu?.item.id === item.id
+    const isSessionRunning = (streaming?.sessionId === item.id) || remoteRuns[item.id]?.running === true
+    const cleanTitle = cleanConversationTitle(str(item.payload.title, '未命名对话'))
     return (
       <div key={item.id} className={`et-session-row ${item.id === activeId ? 'active' : ''}`}>
         <button
           type="button"
           className="et-session"
           onClick={() => {
+            setSearchOpen(false)
+            setQuery('')
+            setDraftMode(false)
+            setDraftGroup(undefined)
+            setDraftOptions({})
             setSelected(item.id)
             setMobile(false)
             closeAllMenus()
           }}
         >
           <span className="et-session-dot" aria-hidden="true" />
-          <span className="et-session-title">{str(item.payload.title, '未命名对话') || '未命名对话'}</span>
+          <span className="et-session-title">{cleanTitle}</span>
+          {isSessionRunning && <AndroidLoadingRing size={14} strokeWidth={2} />}
           {pinned.has(item.id) && <Pin size={14} className="et-pin-icon" aria-label="已置顶" />}
         </button>
-        <div className="et-menu-anchor">
-          <button
-            type="button"
-            className={`et-session-more ${isMenuOpen ? 'is-open' : ''}`}
-            aria-label="会话操作"
-            onClick={e => {
-              e.stopPropagation()
-              setSessionMenuId(isMenuOpen ? undefined : item.id)
-              setGroupMenuName(undefined)
-            }}
-          >
-            <MoreHorizontal size={16} />
-          </button>
-          {isMenuOpen && (
-            <div className="et-floating-card align-right" role="menu">
-              <button
-                type="button"
-                className="et-floating-item"
-                onClick={() =>
-                  void run(async () => {
-                    await saveSetting('pinned_items', item.id, {}, setting('pinned_items', item.id), pinned.has(item.id))
-                    setSessionMenuId(undefined)
-                  })
-                }
-              >
-                <Pin size={16} />
-                <span className="et-floating-item-label">{pinned.has(item.id) ? '取消置顶' : '置顶'}</span>
-              </button>
-              <button
-                type="button"
-                className="et-floating-item"
-                onClick={() => {
-                  setRenameDialog({ session: item, title: str(item.payload.title) })
-                  setSessionMenuId(undefined)
-                }}
-              >
-                <Edit3 size={16} />
-                <span className="et-floating-item-label">重命名</span>
-              </button>
-              <button
-                type="button"
-                className="et-floating-item"
-                onClick={() => {
-                  setMoveGroupDialog(item)
-                  setSessionMenuId(undefined)
-                }}
-              >
-                <Folder size={16} />
-                <span className="et-floating-item-label">移动到分组</span>
-              </button>
-              <div className="et-floating-divider" />
-              <button
-                type="button"
-                className="et-floating-item et-danger"
-                disabled={busy}
-                onClick={() => {
-                  setDeleteDialog(item)
-                  setSessionMenuId(undefined)
-                }}
-              >
-                <Trash2 size={16} />
-                <span className="et-floating-item-label">删除</span>
-              </button>
-            </div>
-          )}
-        </div>
+        <button
+          type="button"
+          className={`et-session-more ${isMenuOpen ? 'is-open' : ''}`}
+          data-menu-trigger="true"
+          aria-label="会话操作"
+          onClick={e => {
+            e.stopPropagation()
+            if (isMenuOpen) {
+              setSessionMenu(undefined)
+              return
+            }
+            const rect = e.currentTarget.getBoundingClientRect()
+            setSessionMenu({ item, anchor: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right } })
+            setGroupMenu(undefined)
+          }}
+        >
+          <MoreHorizontal size={16} />
+        </button>
       </div>
     )
   }
@@ -2307,11 +2874,20 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     <main
       className="et-app et-workspace"
       onClick={() => {
-        if (modelDropdownOpen || topMoreOpen || fnPanelOpen || sessionMenuId || groupMenuName || aiMenuMessageId || contextPopupMessageId) closeAllMenus()
+        if (modelDropdownOpen || topMoreOpen || fnPanelOpen || computerPickerOpen || sessionMenu || groupMenu || aiMenuMessageId || contextPopupMessageId) closeAllMenus()
       }}
     >
       {previewFile && <MessageFilePreview file={previewFile} onClose={() => setPreviewFile(undefined)} />}
-      {mobile && <button className="et-nav-scrim" aria-label="关闭导航" onClick={() => setMobile(false)} />}
+      {mobile && (
+        <button
+          className="et-nav-scrim"
+          aria-label="关闭导航"
+          onClick={() => {
+            closeAllMenus()
+            setMobile(false)
+          }}
+        />
+      )}
 
       {/* 左侧可拖拽展开抽屉（融合 QoneAgent ResizableSidebar 丝滑收起/拖拽调宽与安卓端 AppDrawerContent.kt） */}
       <aside
@@ -2319,7 +2895,6 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         style={{ '--et-sidebar-w': `${sidebarWidth}px` } as React.CSSProperties}
         aria-label="会话导航"
         aria-hidden={drawerCollapsed && !mobile}
-        onClick={e => e.stopPropagation()}
       >
         <div className="et-sidebar-clip">
           <div className="et-sidebar-frame">
@@ -2342,14 +2917,18 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               <div className="et-drawer-header-actions">
                 <button
                   type="button"
-                  className={`et-drawer-search-btn ${searchOpen || Boolean(query) ? 'is-active' : ''}`}
-                  aria-label={searchOpen ? '收起搜索' : '搜索会话'}
-                  title={searchOpen ? '收起搜索' : '搜索会话'}
+                  className={`et-drawer-search-btn ${searchOpen ? 'is-active' : ''}`}
+                  aria-label={searchOpen ? '退出搜索' : '搜索会话'}
+                  title={searchOpen ? '退出搜索' : '搜索会话'}
                   onClick={() => {
+                    if (typeof window !== 'undefined' && window.innerWidth <= 760) {
+                      setMobile(false)
+                      setSearchOpen(true)
+                      return
+                    }
                     setSearchOpen(prev => {
                       const next = !prev
-                      if (next) window.setTimeout(() => searchInputRef.current?.focus(), 40)
-                      else setQuery('')
+                      if (!next) setQuery('')
                       return next
                     })
                   }}
@@ -2362,62 +2941,47 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               </div>
             </div>
 
-            <div className={`et-collapsible-block ${searchOpen || Boolean(query) ? 'is-open' : ''}`}>
-              <div className="et-collapsible-inner">
-                <div className="et-drawer-search-box">
-                  <Search size={15} />
-                  <input ref={searchInputRef} aria-label="搜索对话" placeholder="搜索对话…" value={query} onChange={e => setQuery(e.target.value)} />
-                  {query && (
-                    <button type="button" className="et-drawer-search-clear" aria-label="清除搜索" onClick={() => setQuery('')}>
-                      <X size={14} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-
             <div className="et-drawer-primary-actions">
               <button
                 type="button"
                 className="et-drawer-action-btn"
                 disabled={!ready || busy}
-                onClick={() =>
-                  void run(async () => {
-                    await newSession()
-                  })
-                }
+                onClick={() => startDraftSession()}
               >
                 <Plus size={18} />
                 <span>开启新对话</span>
               </button>
               <button type="button" className="et-drawer-action-btn is-secondary" disabled={!ready || busy || sessions.length === 0} onClick={() => setClearAllOpen(true)}>
-                <Trash2 size={17} />
+                <Trash2 size={18} />
                 <span>清空记录</span>
               </button>
             </div>
 
-            <nav className="et-sessions">
-              {/* 分组区块（对齐 AppDrawerGroupComponents.kt，支持整体平滑展开/收起） */}
-              <div className="et-drawer-section-head">
+            <nav
+              className="et-sessions"
+              onScroll={() => {
+                if (sessionMenu || groupMenu) {
+                  setSessionMenu(undefined)
+                  setGroupMenu(undefined)
+                }
+              }}
+            >
+              {/* 分组标题行（对齐安卓 AppDrawerContent：整行点击展开收起，展开时才淡入显示右侧 + 钮） */}
+              <div className="et-drawer-section-head is-clickable" onClick={() => setGroupSectionExpanded(prev => !prev)}>
+                <span className="et-drawer-section-title">分组</span>
                 <button
                   type="button"
-                  className="et-drawer-section-toggle"
-                  onClick={() => setGroupSectionExpanded(prev => !prev)}
-                >
-                  <ChevronRight size={13} className={`et-group-chevron ${groupSectionExpanded ? 'is-expanded' : ''}`} />
-                  <span>分组</span>
-                </button>
-                <button
-                  type="button"
-                  className="et-drawer-section-add"
+                  className={`et-drawer-section-add ${groupSectionExpanded ? 'is-visible' : ''}`}
                   aria-label="创建新分组"
                   title="创建新分组"
-                  onClick={() => {
+                  disabled={!groupSectionExpanded}
+                  onClick={e => {
+                    e.stopPropagation()
                     setNewGroupName('')
                     setCreateGroupOpen(true)
                   }}
                 >
-                  <Plus size={15} />
+                  <Plus size={16} />
                 </button>
               </div>
 
@@ -2425,8 +2989,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 <div className="et-collapsible-inner">
                   {groups.map(groupName => {
                     const expanded = expandedGroups[groupName] === true
-                    const groupItems = filteredSessions.filter(s => memberships.some(m => str(valueOf(m).conversationId) === s.id && str(valueOf(m).groupName) === groupName))
-                    const isGroupMenuOpen = groupMenuName === groupName
+                    const groupItems = sortedSessions.filter(s => memberships.some(m => str(valueOf(m).conversationId) === s.id && str(valueOf(m).groupName) === groupName))
+                    const isGroupMenuOpen = groupMenu?.groupName === groupName
                     return (
                       <div key={groupName} className="et-group-block">
                         <div className="et-group-header-row">
@@ -2438,61 +3002,24 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                             <ChevronRight size={16} className={`et-group-chevron ${expanded ? 'is-expanded' : ''}`} />
                             <span className="et-group-title">{groupName}</span>
                           </button>
-                          <div className="et-menu-anchor">
-                            <button
-                              type="button"
-                              className="et-group-more"
-                              aria-label={`分组 ${groupName} 操作`}
-                              onClick={e => {
-                                e.stopPropagation()
-                                setGroupMenuName(isGroupMenuOpen ? undefined : groupName)
-                                setSessionMenuId(undefined)
-                              }}
-                            >
-                              <MoreVertical size={15} />
-                            </button>
-                            {isGroupMenuOpen && (
-                              <div className="et-floating-card align-right" role="menu">
-                                <button
-                                  type="button"
-                                  className="et-floating-item"
-                                  onClick={() =>
-                                    void run(async () => {
-                                      setGroupMenuName(undefined)
-                                      setExpandedGroups(prev => ({ ...prev, [groupName]: true }))
-                                      await newSession(groupName)
-                                    })
-                                  }
-                                >
-                                  <Plus size={16} />
-                                  <span className="et-floating-item-label">新建会话</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="et-floating-item"
-                                  onClick={() => {
-                                    setRenameGroupDialog({ oldName: groupName, newName: groupName })
-                                    setGroupMenuName(undefined)
-                                  }}
-                                >
-                                  <Edit3 size={16} />
-                                  <span className="et-floating-item-label">重命名分组</span>
-                                </button>
-                                <div className="et-floating-divider" />
-                                <button
-                                  type="button"
-                                  className="et-floating-item et-danger"
-                                  onClick={() => {
-                                    setDeleteGroupDialog(groupName)
-                                    setGroupMenuName(undefined)
-                                  }}
-                                >
-                                  <Trash2 size={16} />
-                                  <span className="et-floating-item-label">删除分组</span>
-                                </button>
-                              </div>
-                            )}
-                          </div>
+                          <button
+                            type="button"
+                            className={`et-group-more ${isGroupMenuOpen ? 'is-open' : ''}`}
+                            data-menu-trigger="true"
+                            aria-label={`分组 ${groupName} 操作`}
+                            onClick={e => {
+                              e.stopPropagation()
+                              if (isGroupMenuOpen) {
+                                setGroupMenu(undefined)
+                                return
+                              }
+                              const rect = e.currentTarget.getBoundingClientRect()
+                              setGroupMenu({ groupName, anchor: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right } })
+                              setSessionMenu(undefined)
+                            }}
+                          >
+                            <MoreVertical size={15} />
+                          </button>
                         </div>
                         <div className={`et-group-collapsible ${expanded ? 'is-open' : ''}`}>
                           <div className="et-group-collapsible-inner">
@@ -2507,9 +3034,9 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 </div>
               </div>
 
-              {/* 会话区块（不显示冗余数量标签） */}
+              {/* 会话区块（与「分组」保持一致的标题字号与排版） */}
               <div className="et-drawer-section-head">
-                <span>会话</span>
+                <span className="et-drawer-section-title">会话</span>
               </div>
 
               {pinnedSessions.length > 0 && (
@@ -2529,30 +3056,22 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               )}
 
               {ungroupedSessions.map(renderSessionRow)}
-              {!filteredSessions.length && <p className="et-empty-list">{query ? '没有匹配的对话' : ready ? '创建对话，或等待安卓端同步' : '正在读取对话…'}</p>}
+              {!sortedSessions.length && <p className="et-empty-list">{ready ? '创建对话，或等待安卓端同步' : '正在读取对话…'}</p>}
             </nav>
 
             <div className="et-sidebar-bottom">
               <button
                 type="button"
                 className="et-account-trigger"
-                title="设置与模型管理"
-                onClick={() => setSettings('models')}
+                title="账号与应用信息"
+                onClick={() => setAppInfoOpen(true)}
               >
-                <span className="et-avatar">{name.slice(0, 1).toUpperCase()}</span>
+                <AccountAvatar avatarUrl={avatarUrl} displayName={name} />
                 <div>
                   <strong>{name}</strong>
                   <small>{session.user.email}</small>
                 </div>
               </button>
-              <div className="et-sidebar-bottom-actions">
-                <button type="button" className="et-sidebar-icon-btn" aria-label="模型与设置" title="模型与设置" onClick={() => setSettings('models')}>
-                  <Settings size={17} />
-                </button>
-                <button type="button" className="et-sidebar-icon-btn" aria-label="退出登录" title="退出当前浏览器" onClick={() => void onSignOut()}>
-                  <LogOut size={16} />
-                </button>
-              </div>
             </div>
           </div>
         </div>
@@ -2598,23 +3117,21 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 aria-label="开启新对话"
                 title="开启新对话"
                 disabled={!ready || busy}
-                onClick={() =>
-                  void run(async () => {
-                    await newSession()
-                  })
-                }
+                onClick={() => startDraftSession()}
               >
                 <Plus size={18} />
               </button>
               <button
                 type="button"
-                className="et-collapsed-icon-btn"
+                className={`et-collapsed-icon-btn ${searchOpen ? 'is-active' : ''}`}
                 aria-label="搜索会话"
                 title="搜索会话"
                 onClick={() => {
-                  toggleDesktopDrawer(false)
-                  setSearchOpen(true)
-                  window.setTimeout(() => searchInputRef.current?.focus(), 120)
+                  setSearchOpen(prev => {
+                    const next = !prev
+                    if (!next) setQuery('')
+                    return next
+                  })
                 }}
               >
                 <Search size={17} />
@@ -2635,21 +3152,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
             <div className="et-collapsed-footer">
               <button
                 type="button"
-                className="et-collapsed-icon-btn"
-                aria-label="模型与设置"
-                title="模型与设置"
-                onClick={() => setSettings('models')}
-              >
-                <Settings size={17} />
-              </button>
-              <button
-                type="button"
                 className="et-collapsed-avatar-btn"
-                aria-label="账号与设置"
-                title={`${name} · 账号与设置`}
-                onClick={() => setSettings('models')}
+                aria-label="账号与应用信息"
+                title={`${name} · 账号与应用信息`}
+                onClick={() => setAppInfoOpen(true)}
               >
-                <span className="et-avatar">{name.slice(0, 1).toUpperCase()}</span>
+                <AccountAvatar avatarUrl={avatarUrl} displayName={name} />
               </button>
             </div>
           </div>
@@ -2658,12 +3166,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
 
       {/* 右侧主对话区 */}
       <section className="et-chat">
-        {/* 安卓端 3D 球体粒子点云背景特效（对齐 ParticlesBackground.kt） */}
-        <ParticlesBackground />
-
-        {/* 顶部与底部半透明渐变阴影（对齐安卓端 floatingEdgeGradient） */}
-        <div className="et-chat-fade-top" aria-hidden="true" />
-        <div className="et-chat-fade-bottom" aria-hidden="true" />
+        {/* 安卓端 3D 球体粒子点云背景特效：仅在非搜索的空对话页显示 */}
+        {!searchOpen && !messages.length && !streaming && <ParticlesBackground />}
 
         {/* 顶部悬浮栏（对齐安卓端 AppTopBar.kt 与 QoneAgent ThreadHeader） */}
         <header className="et-topbar" onClick={e => e.stopPropagation()}>
@@ -2682,6 +3186,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               <button
                 type="button"
                 className="et-model-capsule"
+                data-menu-trigger="true"
                 aria-label="切换模型"
                 disabled={busy}
                 onClick={() => {
@@ -2699,32 +3204,34 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               </button>
 
               {modelDropdownOpen && (
-                <div className="et-floating-card align-left" role="listbox" aria-label="模型选择">
-                  {models.map(m => {
-                    const key = str(m.payload.key)
-                    const isSelected = key === str(selectedModel?.payload.key)
-                    const label = str(valueOf(m).name, str(valueOf(m).model))
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`et-floating-item ${isSelected ? 'is-selected' : ''}`}
-                        onClick={() =>
-                          void run(async () => {
-                            await chooseModel(key)
-                            setModelDropdownOpen(false)
-                          })
-                        }
-                      >
-                        <ModelIcon model={str(valueOf(m).model)} />
-                        <span className="et-floating-item-label">
-                          {valueOf(m).imageConfig === true ? '图片 · ' : ''}
-                          {label}
-                        </span>
-                        {isSelected && <Check size={16} />}
-                      </button>
-                    )
-                  })}
+                <div className="et-floating-card align-left et-model-dropdown" role="listbox" aria-label="模型选择">
+                  <div className="et-floating-list">
+                    {models.map(m => {
+                      const key = str(m.payload.key)
+                      const isSelected = key === str(selectedModel?.payload.key)
+                      const label = str(valueOf(m).name, str(valueOf(m).model))
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={`et-floating-item ${isSelected ? 'is-selected' : ''}`}
+                          onClick={() =>
+                            void run(async () => {
+                              await chooseModel(key)
+                              setModelDropdownOpen(false)
+                            })
+                          }
+                        >
+                          <ModelIcon model={str(valueOf(m).model)} />
+                          <span className="et-floating-item-label">
+                            {valueOf(m).imageConfig === true ? '图片 · ' : ''}
+                            {label}
+                          </span>
+                          {isSelected && <Check size={16} />}
+                        </button>
+                      )
+                    })}
+                  </div>
                   <div className="et-floating-divider" />
                   <button
                     type="button"
@@ -2752,16 +3259,13 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                     aria-label="开启新对话"
                     title="开启新对话"
                     disabled={!ready || busy}
-                    onClick={() =>
-                      void run(async () => {
-                        await newSession()
-                      })
-                    }
+                    onClick={() => startDraftSession()}
                   >
                     <Plus size={20} />
                   </button>
                   <button
                     type="button"
+                    data-menu-trigger="true"
                     aria-label="更多操作"
                     title="更多操作"
                     onClick={() => {
@@ -2827,6 +3331,18 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                       type="button"
                       className="et-floating-item"
                       onClick={() => {
+                        exportSessionMarkdown(active)
+                        setTopMoreOpen(false)
+                      }}
+                    >
+                      <FileDown size={16} />
+                      <span className="et-floating-item-label">导出对话 (.md)</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="et-floating-item"
+                      onClick={() => {
+                        setSettingsFromAppInfo(false)
                         setSettings('models')
                         setTopMoreOpen(false)
                       }}
@@ -2851,7 +3367,16 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 )}
               </div>
             ) : (
-              <button type="button" className="et-circle-btn" aria-label="打开设置" title="打开设置" onClick={() => setSettings('models')}>
+              <button
+                type="button"
+                className="et-circle-btn"
+                aria-label="打开设置"
+                title="打开设置"
+                onClick={() => {
+                  setSettingsFromAppInfo(false)
+                  setSettings('models')
+                }}
+              >
                 <Settings size={20} />
               </button>
             )}
@@ -2869,7 +3394,14 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         {downloads.error && (
           <div className="et-banner" role="alert">
             <span>{downloads.error}</span>
-            <button onClick={() => setSettings('data')}>文件保存设置</button>
+            <button
+              onClick={() => {
+                setSettingsFromAppInfo(true)
+                setSettings('data')
+              }}
+            >
+              文件保存设置
+            </button>
           </div>
         )}
         {snapshot.pausedEpoch !== undefined && (
@@ -2899,8 +3431,31 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           </div>
         )}
 
-        {/* 消息流与空对话页（对齐 EmptyChatView.kt、EmptyImageGenerationView.kt 与 BubbleContentTypes.kt） */}
-        <div ref={conversationScrollRef} className="et-conversation" onScroll={handleConversationScroll}>
+        {searchOpen ? (
+          <ConversationSearchPane
+            sessions={sortedSessions}
+            records={records}
+            query={query}
+            onQueryChange={setQuery}
+            onClose={() => {
+              setSearchOpen(false)
+              setQuery('')
+            }}
+            onSelectHit={(sessionId, messageId) => {
+              setSearchOpen(false)
+              setQuery('')
+              setDraftMode(false)
+              setDraftGroup(undefined)
+              setDraftOptions({})
+              setSelected(sessionId)
+              setMobile(false)
+              if (messageId) setHighlightedMessageId(messageId)
+            }}
+          />
+        ) : (
+          <>
+            {/* 消息流与空对话页（对齐 EmptyChatView.kt、EmptyImageGenerationView.kt 与 BubbleContentTypes.kt） */}
+            <div ref={conversationScrollRef} className="et-conversation" onScroll={handleConversationScroll}>
           <div className="et-messages">
             {!messages.length && !streaming && (
               imageMode ? (
@@ -2934,7 +3489,14 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                       <Sparkles size={18} color="#AB47BC" />
                       <span>切换文本对话</span>
                     </button>
-                    <button type="button" className="et-pill-card" onClick={() => setSettings('models')}>
+                    <button
+                      type="button"
+                      className="et-pill-card"
+                      onClick={() => {
+                        setSettingsFromAppInfo(false)
+                        setSettings('models')
+                      }}
+                    >
                       <Settings size={18} color="#FF9800" />
                       <span>图像模型配置</span>
                     </button>
@@ -2965,11 +3527,25 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                       <ImageIcon size={18} color="#4CAF50" />
                       <span>图像创作</span>
                     </button>
-                    <button type="button" className="et-pill-card" onClick={() => startSpeechSession(true)}>
+                    <button
+                      type="button"
+                      className="et-pill-card"
+                      onClick={() => {
+                        setVoiceChatEnabled(true)
+                        void toggleVoiceInput(true)
+                      }}
+                    >
                       <Mic size={18} color="#2196F3" />
                       <span>语音对话</span>
                     </button>
-                    <button type="button" className="et-pill-card" onClick={() => setSettings('models')}>
+                    <button
+                      type="button"
+                      className="et-pill-card"
+                      onClick={() => {
+                        setSettingsFromAppInfo(false)
+                        setSettings('models')
+                      }}
+                    >
                       <SlidersHorizontal size={18} color="#FF9800" />
                       <span>编辑配置</span>
                     </button>
@@ -2992,22 +3568,26 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
             {messages.map(message => {
               const isUser = message.payload.sender === 'User'
               const attachments = records.filter(
-                r => r.entity === 'attachments' && !r.deleted && r.payload.messageId === message.id && (!r.payload.chunkCount || r.payload.chunkIndex === 0)
+                r =>
+                  r.entity === 'attachments' &&
+                  !r.deleted &&
+                  r.payload.messageId === message.id &&
+                  isUserVisibleAttachment(r) &&
+                  (!r.payload.chunkCount || r.payload.chunkIndex === 0)
               )
-              const searchResults = readSearchResults(message.payload.webSearchResults)
-              const steps = readExecutionSteps(message.payload.executionSteps)
               const archived = archiveViews[message.id]
-              const displayParts = archived?.segments ?? displaySegments(message.payload)
+              const searchResults = readSearchResults(archived?.rawMessage?.webSearchResults ?? message.payload.webSearchResults)
+              const execution = !isUser
+                ? buildAiMessageExecution(message.id, message.payload, archived?.rawMessage)
+                : undefined
               const body = isUser ? bodySegments(message.payload) : undefined
-              const messageText = archived?.text || (body ? body.map(part => part.type === 'text' ? part.text : '').join('') : str(message.payload.text))
-              const reasoningText = archived?.reasoning || str(message.payload.reasoning)
-              const durationMs = Number(
-                message.payload.executionDurationMs ??
-                  (Number(message.payload.executionFinishedAt ?? 0) > Number(message.payload.executionStartedAt ?? 0)
-                    ? Number(message.payload.executionFinishedAt) - Number(message.payload.executionStartedAt)
-                    : 0)
-              )
-              const durationSec = durationMs > 0 ? Math.max(1, Math.round(durationMs / 1000)) : undefined
+              const messageText = isUser
+                ? archived?.text || (body ? body.map(part => part.type === 'text' ? part.text : '').join('') : str(message.payload.text))
+                : execution?.contentText || archived?.text || str(message.payload.text)
+              const reasoningText = execution?.reasoningText || archived?.reasoning || str(message.payload.reasoning)
+              const steps = execution?.steps ?? []
+              const messageIsError = message.payload.isError === true || archived?.rawMessage?.isError === true
+              const messageExecutionStatus = str(message.payload.executionStatus) || str(archived?.rawMessage?.executionStatus)
 
               const fileParts = messageFileParts(messageText, attachments)
               const referencedIds = new Set(fileParts.flatMap(part => (part.attachment ? [part.attachment.id] : [])))
@@ -3017,21 +3597,68 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                   attachment={attachment}
                   label={label}
                   savedPath={downloads.savedPaths[attachmentDownloadKey(attachment)]}
-                  onOpen={() => previewAttachment(attachment)}
+                  onOpen={() => run(() => previewAttachment(attachment))}
                   onSave={() => download(attachment)}
                   onShare={fileSharing ? () => shareFile(attachment) : undefined}
                 />
               )
+              const renderAttachmentList = () =>
+                remainingAttachments.length > 0 ? (
+                  <div className="et-attachments">
+                    {remainingAttachments.map(attachment => (
+                      <div key={attachment.id} className="et-attachment-item">
+                        {str(attachment.payload.kind) === 'image' && imageClient && (
+                          <div className="et-image-preview">
+                            <SyncedImage
+                              attachment={attachment}
+                              records={records}
+                              client={imageClient}
+                              session={sessionRef.current}
+                              refreshSession={refreshSession}
+                              onOpenLightbox={info => setImageLightbox(info)}
+                            />
+                          </div>
+                        )}
+                        {renderFile(attachment)}
+                      </div>
+                    ))}
+                  </div>
+                ) : null
 
               const isLongUserMessage = isUser && (messageText.length > 360 || messageText.split('\n').length > 8)
               const isUserExpanded = expandedUserMessages[message.id] === true
               const messageModelName = str(message.payload.modelName, modelLabel)
-              const estimatedTokens = Math.max(1, Math.round((messageText.length + reasoningText.length) * 0.65))
+              const rawUsage = isObject(message.payload.tokenUsage) ? (message.payload.tokenUsage as Record<string, unknown>) : undefined
+              const rawSnapshot = isObject(message.payload.contextUsageSnapshot)
+                ? (message.payload.contextUsageSnapshot as Record<string, unknown>)
+                : undefined
+              const rawModelParams = valueOf(selectedModel).modelParameters
+              const selectedModelParams = isObject(rawModelParams) ? (rawModelParams as Record<string, unknown>) : undefined
+              const modelMaxCtx = Number(
+                rawSnapshot?.contextWindowTokens ??
+                  selectedModelParams?.maxContextTokens ??
+                  selectedModelParams?.contextLimit ??
+                  128000
+              )
+              const contextWindowTokens = Number.isFinite(modelMaxCtx) && modelMaxCtx > 0 ? modelMaxCtx : 128000
+              const estOutput = Math.max(1, Math.round((messageText.length + reasoningText.length) * 0.65))
+              const inputTokens = Number(rawUsage?.inputTokens ?? rawSnapshot?.measuredInputTokens ?? rawSnapshot?.estimatedInputTokens ?? 0)
+              const outputTokens = Number(rawUsage?.outputTokens ?? rawSnapshot?.measuredOutputTokens ?? estOutput)
+              const totalTokens = Number(rawUsage?.totalTokens ?? inputTokens + outputTokens)
+              const isMeasuredUsage = Boolean(rawUsage || rawSnapshot?.dataSource === 'MEASURED')
+              const currentContextTokens = Number(rawSnapshot?.activeContextTokensOverride ?? (inputTokens > 0 ? inputTokens : totalTokens))
+              const usageFraction = Math.min(1, Math.max(0, currentContextTokens / contextWindowTokens))
+              const inputShare = totalTokens > 0 ? Math.min(1, inputTokens / totalTokens) : 0
+              const outputShare = totalTokens > 0 ? Math.min(1 - inputShare, outputTokens / totalTokens) : 1
               const isAiMenuOpen = aiMenuMessageId === message.id
               const isContextPopupOpen = contextPopupMessageId === message.id
 
               return (
-                <article key={message.id} className={`et-message ${isUser ? 'from-user' : 'from-assistant'}`}>
+                <article
+                  key={message.id}
+                  data-message-id={message.id}
+                  className={`et-message ${isUser ? 'from-user' : 'from-assistant'} ${highlightedMessageId === message.id ? 'is-highlighted' : ''}`}
+                >
                   {isUser ? (
                     <div className="et-user-bubble">
                       <UserBubbleClamp
@@ -3053,97 +3680,40 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           <MessageFileText parts={fileParts} renderFile={renderFile} />
                         )}
                       </UserBubbleClamp>
-                      {remainingAttachments.length > 0 && (
-                        <div className="et-attachments">
-                          {remainingAttachments.map(attachment => (
-                            <div key={attachment.id} className="et-attachment-item">
-                              {str(attachment.payload.kind) === 'image' && imageClient && (
-                                <div className="et-image-preview">
-                                  <SyncedImage
-                                    attachment={attachment}
-                                    records={records}
-                                    client={imageClient}
-                                    session={sessionRef.current}
-                                    refreshSession={refreshSession}
-                                    onOpenLightbox={info => setImageLightbox(info)}
-                                  />
-                                </div>
-                              )}
-                              {attachment.payload.role === 'message_archive' ? (
-                                <button onClick={() => void run(() => download(attachment))}>
-                                  <FileDown size={15} />
-                                  完整历史
-                                </button>
-                              ) : (
-                                renderFile(attachment)
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
+                      {renderAttachmentList()}
                     </div>
                   ) : (
                     <div className="et-assistant-body">
-                      {displayParts ? (
-                        <>
-                          {(steps.length > 0 || searchResults.length > 0) && (
-                            <ThinkingExecutionBlock
-                              reasoning=""
-                              steps={steps}
-                              searchResults={searchResults}
-                              isStreaming={false}
-                              hasMainText={true}
-                              durationSeconds={durationSec}
-                              onOpenTimeline={() =>
-                                setTimelineModal({ reasoning: '', steps, searchResults, durationSeconds: durationSec, isStreaming: false })
-                              }
-                            />
-                          )}
-                          {displayParts.map((segment, index) =>
-                            segment.type === 'reasoning' ? (
-                              <ThinkingExecutionBlock
-                                key={`reasoning-${index}`}
-                                reasoning={segment.text}
-                                steps={[]}
-                                searchResults={[]}
-                                isStreaming={false}
-                                hasMainText={true}
-                                onOpenTimeline={() =>
-                                  setTimelineModal({ reasoning: segment.text, steps: [], searchResults: [], isStreaming: false })
-                                }
-                              />
-                            ) : (
-                              <div key={`content-${index}`} className="et-message-text">
-                                {renderFormattedMessageText(segment.text, attachments, renderFile)}
-                              </div>
-                            )
-                          )}
-                        </>
-                      ) : (
-                        <>
-                          {(Boolean(reasoningText) || steps.length > 0) && (
-                            <ThinkingExecutionBlock
-                              reasoning={reasoningText}
-                              steps={steps}
-                              searchResults={searchResults}
-                              isStreaming={false}
-                              hasMainText={true}
-                              durationSeconds={durationSec}
-                              onOpenTimeline={() =>
-                                setTimelineModal({
-                                  reasoning: reasoningText,
-                                  steps,
-                                  searchResults,
-                                  durationSeconds: durationSec,
-                                  isStreaming: false,
-                                })
-                              }
-                            />
-                          )}
-                          <div className="et-message-text">
-                            {renderFormattedMessageText(messageText, attachments, renderFile)}
-                          </div>
-                        </>
+                      {(execution?.hasProcess || searchResults.length > 0 || messageIsError) && (
+                        <ThinkingExecutionBlock
+                          reasoning={reasoningText}
+                          steps={steps}
+                          trace={execution?.processEvents}
+                          searchResults={searchResults}
+                          isStreaming={false}
+                          hasMainText={Boolean(messageText.trim())}
+                          activeStatus={messageExecutionStatus || undefined}
+                          durationMs={execution?.durationMs}
+                          isError={messageIsError}
+                          onOpenTimeline={() =>
+                            setTimelineModal({
+                              key: `${message.id}:${steps.length}:${execution?.processEvents.length ?? 0}`,
+                              reasoning: reasoningText,
+                              steps,
+                              trace: execution?.processEvents,
+                              searchResults,
+                              durationMs: execution?.durationMs,
+                              isStreaming: false,
+                              isError: messageIsError,
+                              activeStatus: messageExecutionStatus || undefined,
+                            })
+                          }
+                        />
+                      )}
+                      {Boolean(messageText) && (
+                        <div className="et-message-text">
+                          {renderFormattedMessageText(messageText, attachments, renderFile)}
+                        </div>
                       )}
 
                       {/* 网页来源胶囊按钮（对齐安卓端 ChatSourcesComponents.kt 的 PageSourcesButton） */}
@@ -3165,34 +3735,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                         </button>
                       )}
 
-                      {remainingAttachments.length > 0 && (
-                        <div className="et-attachments">
-                          {remainingAttachments.map(attachment => (
-                            <div key={attachment.id} className="et-attachment-item">
-                              {str(attachment.payload.kind) === 'image' && imageClient && (
-                                <div className="et-image-preview">
-                                  <SyncedImage
-                                    attachment={attachment}
-                                    records={records}
-                                    client={imageClient}
-                                    session={sessionRef.current}
-                                    refreshSession={refreshSession}
-                                    onOpenLightbox={info => setImageLightbox(info)}
-                                  />
-                                </div>
-                              )}
-                              {attachment.payload.role === 'message_archive' ? (
-                                <button onClick={() => void run(() => download(attachment))}>
-                                  <FileDown size={15} />
-                                  完整历史
-                                </button>
-                              ) : (
-                                renderFile(attachment)
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
+                      {renderAttachmentList()}
                     </div>
                   )}
 
@@ -3259,28 +3802,53 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                         <Share2 size={15} />
                       </button>
 
+                        <button
+                          type="button"
+                          className="et-msg-circle-btn"
+                          aria-label={speakingMessage === message.id ? '停止朗读' : '朗读回复'}
+                          title={speakingMessage === message.id ? '停止朗读' : '朗读回复'}
+                          onClick={() => void readAloud(message.id, messageText)}
+                        >
+                          {speakingMessage === message.id ? <VolumeX size={15} /> : <Volume2 size={15} />}
+                        </button>
+
                         {/* 上下文用量圆环按钮（完全对齐安卓端 AiContextUsageButton & ContextUsageRing 17dp 环形图） */}
                         <div className="et-menu-anchor">
                           <button
                             type="button"
                             className="et-context-ring-btn"
+                            data-menu-trigger="true"
                             aria-label="查看上下文用量"
-                            title={`上下文用量 · ~${estimatedTokens} tok（点击查看详情）`}
+                            title={`上下文用量 · ${totalTokens.toLocaleString()} tokens (${Math.round(usageFraction * 100)}%)`}
                             onClick={() => {
                               setContextPopupMessageId(isContextPopupOpen ? undefined : message.id)
                               setAiMenuMessageId(undefined)
                             }}
                           >
-                            <ContextUsageRing fraction={Math.min(1, estimatedTokens / 8192)} hasData={true} />
+                            <ContextUsageRing fraction={usageFraction} hasData={true} />
                           </button>
 
                           {isContextPopupOpen && (
                             <div className="et-floating-card align-bottom-left et-context-stats-card" role="dialog" aria-label="上下文统计">
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                <strong style={{ fontSize: 13.5, fontWeight: 600 }}>上下文用量</strong>
-                                <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 999, background: 'var(--soft)', color: 'var(--muted)' }}>
-                                  已统计
+                              <div className="et-context-card-head">
+                                <strong>上下文用量</strong>
+                                <span className={`et-context-source-badge ${isMeasuredUsage ? 'is-measured' : ''}`}>
+                                  {isMeasuredUsage ? '实测' : '估算'}
                                 </span>
+                              </div>
+                              <div className="et-context-bar-track" aria-hidden="true">
+                                <span
+                                  className="et-context-bar-input"
+                                  style={{
+                                    width: `${Math.max(inputTokens > 0 ? 3 : 0, Math.round(usageFraction * inputShare * 100))}%`,
+                                  }}
+                                />
+                                <span
+                                  className="et-context-bar-output"
+                                  style={{
+                                    width: `${Math.max(outputTokens > 0 ? 4 : 0, Math.round(usageFraction * outputShare * 100))}%`,
+                                  }}
+                                />
                               </div>
                               <div className="et-context-stat-row">
                                 <span>使用模型</span>
@@ -3293,17 +3861,30 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                                 </div>
                               )}
                               <div className="et-context-stat-row">
-                                <span>本次输出估算</span>
-                                <strong>~{estimatedTokens} tokens</strong>
+                                <span>上下文窗口占比</span>
+                                <strong>
+                                  {currentContextTokens.toLocaleString()} / {contextWindowTokens.toLocaleString()} ({(usageFraction * 100).toFixed(1)}%)
+                                </strong>
                               </div>
+                              {inputTokens > 0 && (
+                                <div className="et-context-stat-row">
+                                  <span>输入 / 输出</span>
+                                  <strong>
+                                    {inputTokens.toLocaleString()} / {outputTokens.toLocaleString()} tokens
+                                  </strong>
+                                </div>
+                              )}
                               <div className="et-context-stat-row">
-                                <span>正文总字数</span>
-                                <strong>{messageText.length} 字符</strong>
+                                <span>本次总计</span>
+                                <strong>
+                                  {isMeasuredUsage ? '' : '~'}
+                                  {totalTokens.toLocaleString()} tokens
+                                </strong>
                               </div>
-                              {durationSec !== undefined && (
+                              {formatExecutionDuration(execution?.durationMs) && (
                                 <div className="et-context-stat-row">
                                   <span>回复用时</span>
-                                  <strong>{durationSec} 秒</strong>
+                                  <strong>{formatExecutionDuration(execution?.durationMs)}</strong>
                                 </div>
                               )}
                             </div>
@@ -3315,6 +3896,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           <button
                             type="button"
                             className="et-msg-circle-btn"
+                            data-menu-trigger="true"
                             aria-label="更多消息操作"
                             title="更多操作"
                             onClick={() => {
@@ -3327,7 +3909,10 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           </button>
 
                           {isAiMenuOpen && (
-                            <div className="et-floating-card align-bottom-left" role="menu">
+                            <div
+                              className={`et-floating-card align-bottom-left${aiMenuPickerMode ? ' et-model-dropdown' : ''}`}
+                              role="menu"
+                            >
                               {!aiMenuPickerMode ? (
                                 <>
                                   <button
@@ -3391,25 +3976,27 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                                     </span>
                                   </button>
                                   <div className="et-floating-divider" />
-                                  {models.map(m => {
-                                    const key = str(m.payload.key)
-                                    const label = str(valueOf(m).name, str(valueOf(m).model))
-                                    return (
-                                      <button
-                                        key={m.id}
-                                        type="button"
-                                        className="et-floating-item"
-                                        onClick={() => {
-                                          setAiMenuMessageId(undefined)
-                                          setAiMenuPickerMode(false)
-                                          setConfirmRegenerate({ message, modelKey: key, modelLabel: label })
-                                        }}
-                                      >
-                                        <ModelIcon model={str(valueOf(m).model)} />
-                                        <span className="et-floating-item-label">{label}</span>
-                                      </button>
-                                    )
-                                  })}
+                                  <div className="et-floating-list">
+                                    {models.map(m => {
+                                      const key = str(m.payload.key)
+                                      const label = str(valueOf(m).name, str(valueOf(m).model))
+                                      return (
+                                        <button
+                                          key={m.id}
+                                          type="button"
+                                          className="et-floating-item"
+                                          onClick={() => {
+                                            setAiMenuMessageId(undefined)
+                                            setAiMenuPickerMode(false)
+                                            setConfirmRegenerate({ message, modelKey: key, modelLabel: label })
+                                          }}
+                                        >
+                                          <ModelIcon model={str(valueOf(m).model)} />
+                                          <span className="et-floating-item-label">{label}</span>
+                                        </button>
+                                      )
+                                    })}
+                                  </div>
                                 </>
                               )}
                             </div>
@@ -3433,14 +4020,16 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                       isStreaming={liveView === streaming || remoteRunning}
                       hasMainText={Boolean(liveView.text.trim())}
                       activeStatus={liveView.activeStatus}
-                      durationSeconds={elapsedSeconds}
+                      durationMs={elapsedSeconds * 1000}
                       onOpenTimeline={() =>
                         setTimelineModal({
+                          key: `live:${elapsedSeconds}`,
                           reasoning: liveView.reasoning,
                           steps: liveView.executionSteps ?? [],
                           searchResults: [],
-                          durationSeconds: elapsedSeconds,
+                          durationMs: elapsedSeconds * 1000,
                           isStreaming: true,
+                          activeStatus: liveView.activeStatus,
                         })
                       }
                     />
@@ -3457,8 +4046,23 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                   )}
                   {liveView.text && (
                     <div className="et-message-text">
-                      {renderFormattedMessageText(liveView.text, [], () => null)}
+                      {renderFormattedMessageText(liveView.text, [], () => null, true)}
                     </div>
+                  )}
+                  {activeCloudRun?.running && remoteShown?.messageUuid === activeCloudRun.messageUuid && (
+                    <>
+                      {['QUEUED', 'RUNNING', 'PAUSED'].includes(activeCloudRun.status) && (
+                        <button type="button" className="et-exec-group-btn" disabled={agentCommandPending}
+                          onClick={() => void controlCloudRun(activeCloudRun, { type: activeCloudRun.status === 'PAUSED' ? 'resume' : 'pause' })}>
+                          {activeCloudRun.status === 'PAUSED' ? '恢复云端任务' : '暂停云端任务'}
+                        </button>
+                      )}
+                      {agentWaitingKey && (activeCloudRun.status === 'WAITING_APPROVAL' || activeCloudRun.waitingKind === 'secret') && (
+                        <button type="button" className="et-exec-group-btn" disabled={agentCommandPending} onClick={() => setAgentDialog(agentWaitingKey)}>
+                          {activeCloudRun.waitingKind === 'secret' ? '提交凭据' : '查看审批请求'}
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
               </article>
@@ -3482,663 +4086,190 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           </button>
         )}
 
-        {/* 底部渐变遮罩与输入栏（对齐安卓端 ChatInputArea.kt & ImageGenerationInputArea.kt） */}
-        <div className="et-composer-wrap">
-          <div className="et-composer-area" onClick={e => e.stopPropagation()}>
-            <input
-              ref={fileInput}
-              type="file"
-              multiple
-              className="et-hidden"
-              onChange={e => {
-                setFiles(items => [...items, ...Array.from(e.target.files ?? [])].slice(0, 5))
-                e.target.value = ''
-              }}
-            />
-            <input
-              ref={imageInput}
-              type="file"
-              accept="image/*"
-              multiple
-              className="et-hidden"
-              onChange={e => {
-                setFiles(items => [...items, ...Array.from(e.target.files ?? [])].slice(0, 5))
-                e.target.value = ''
-              }}
-            />
-            <input
-              ref={cameraInput}
-              type="file"
-              accept="image/*"
-              capture="environment"
-              className="et-hidden"
-              onChange={e => {
-                setFiles(items => [...items, ...Array.from(e.target.files ?? [])].slice(0, 5))
-                e.target.value = ''
-              }}
-            />
-
-            <div className={`et-collapsible-block ${files.length > 0 ? 'is-open' : ''}`}>
-              <div className="et-collapsible-inner">
-                <div className="et-draft-files">
-                  {files.map((file, index) => (
-                    <div key={`${file.name}:${index}`} className="et-draft-file-card">
-                      <span>{file.name}</span>
-                      <button
-                        type="button"
-                        className="et-draft-file-remove"
-                        aria-label={`移除 ${file.name}`}
-                        onClick={() => setFiles(items => items.filter((_, i) => i !== index))}
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <LiquidComposerRow
-              separated={
-                inputFocused ||
-                Boolean(draft.trim()) ||
-                files.length > 0 ||
-                Boolean(imageMode) ||
-                webSearchEnabled ||
-                mcpEnabled ||
-                agentEnabled ||
-                promptEnabled ||
-                fnPanelOpen
+        {/* 底部渐变遮罩与一体式扩展输入栏（对齐安卓端 ChatInputArea.kt） */}
+        <ChatComposer
+          ready={ready}
+          busy={busy}
+          listening={listening}
+          remoteRunning={remoteRunning}
+          draft={draft}
+          onDraftChange={setDraft}
+          files={files}
+          onFilesAdd={incoming => setFiles(items => [...items, ...incoming].slice(0, 5))}
+          onFileRemove={index => setFiles(items => items.filter((_, i) => i !== index))}
+          onClearAll={() => {
+            setDraft('')
+            setFiles([])
+          }}
+          imageMode={imageMode}
+          imageAspectRatio={imageAspectRatio}
+          imageQualitySize={imageQualitySize}
+          currentRatioMeta={currentRatioMeta}
+          agentEnabled={agentEnabled}
+          agentMissingServer={agentMissingServer}
+          servers={availableComputers}
+          selectedServerIds={selectedComputerIds}
+          computerPickerOpen={computerPickerOpen}
+          promptEnabled={promptEnabled}
+          voiceChatEnabled={voiceChatEnabled}
+          voiceTranscribing={voiceTranscribing}
+          fnPanelOpen={fnPanelOpen}
+          onToggleFnPanel={() => {
+            setFnPanelOpen(prev => !prev)
+            setComputerPickerOpen(false)
+            setModelDropdownOpen(false)
+            setTopMoreOpen(false)
+          }}
+          onCloseMenus={() => {
+            setFnPanelOpen(false)
+            setComputerPickerOpen(false)
+            setEnableAgentAfterSelect(false)
+          }}
+          onToggleAgent={() => void run(toggleAgent)}
+          onOpenComputerPicker={() => {
+            setEnableAgentAfterSelect(false)
+            setFnPanelOpen(false)
+            setModelDropdownOpen(false)
+            setTopMoreOpen(false)
+            setComputerPickerOpen(prev => !prev)
+          }}
+          onSelectComputer={serverId => void run(() => selectComputerForChat(serverId))}
+          onToggleVoiceChat={() => {
+            setVoiceChatEnabled(prev => {
+              const next = !prev
+              if (!next) {
+                speechPlaybackRef.current?.stop()
+                speechPlaybackRef.current = undefined
+                setSpeakingMessage('')
               }
-              plusSlot={plusWidth => (
-                <div className="et-plus-wrap" style={{ width: `${Math.round(plusWidth)}px` }}>
-                  <button
-                    type="button"
-                    className="et-plus-btn"
-                    aria-label="打开更多功能"
-                    title="更多功能"
-                    disabled={!ready || busy}
-                    onClick={() => {
-                      setFnPanelOpen(prev => !prev)
-                      setModelDropdownOpen(false)
-                      setTopMoreOpen(false)
-                    }}
-                  >
-                    <Plus size={22} />
-                  </button>
-
-                  {fnPanelOpen && (
-                    <div className="et-floating-card align-bottom-left et-fn-panel" role="menu" aria-label="功能面板">
-                      {imageMode ? (
-                        <>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() => {
-                              setFnPanelOpen(false)
-                              setRatioDialogOpen(true)
-                            }}
-                          >
-                            <span className="et-fn-icon" style={{ color: '#66B5FF' }}>
-                              <SlidersHorizontal size={20} />
-                            </span>
-                            <span className="et-fn-label">画幅比例：{imageAspectRatio || '自动'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() => {
-                              setFnPanelOpen(false)
-                              setRatioDialogOpen(true)
-                            }}
-                          >
-                            <span className="et-fn-icon" style={{ color: '#9C27B0' }}>
-                              <Sparkles size={20} />
-                            </span>
-                            <span className="et-fn-label">图片质量：{imageQualitySize}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() => {
-                              setFnPanelOpen(false)
-                              imageInput.current?.click()
-                            }}
-                          >
-                            <span className="et-fn-icon" style={{ color: '#2CB334' }}>
-                              <ImageIcon size={20} />
-                            </span>
-                            <span className="et-fn-label">选择图片</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() => {
-                              setFnPanelOpen(false)
-                              cameraInput.current?.click()
-                            }}
-                          >
-                            <span className="et-fn-icon" style={{ color: '#2196F3' }}>
-                              <Camera size={20} />
-                            </span>
-                            <span className="et-fn-label">拍照</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() => {
-                              setFnPanelOpen(false)
-                              setSettings('models')
-                            }}
-                          >
-                            <span className="et-fn-icon" style={{ color: '#FF9800' }}>
-                              <Settings size={20} />
-                            </span>
-                            <span className="et-fn-label">调整参数</span>
-                          </button>
-                          {(Boolean(draft.trim()) || files.length > 0) && (
-                            <button
-                              type="button"
-                              className="et-fn-row"
-                              onClick={() => {
-                                setFnPanelOpen(false)
-                                setDraft('')
-                                setFiles([])
-                              }}
-                            >
-                              <span className="et-fn-icon">
-                                <X size={20} />
-                              </span>
-                              <span className="et-fn-label">清空内容</span>
-                            </button>
-                          )}
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() => {
-                              setFnPanelOpen(false)
-                              imageInput.current?.click()
-                            }}
-                          >
-                            <span className="et-fn-icon">
-                              <ImageIcon size={20} />
-                            </span>
-                            <span className="et-fn-label">图片</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() => {
-                              setFnPanelOpen(false)
-                              cameraInput.current?.click()
-                            }}
-                          >
-                            <span className="et-fn-icon">
-                              <Camera size={20} />
-                            </span>
-                            <span className="et-fn-label">相机</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() => {
-                              setFnPanelOpen(false)
-                              fileInput.current?.click()
-                            }}
-                          >
-                            <span className="et-fn-icon">
-                              <Paperclip size={20} />
-                            </span>
-                            <span className="et-fn-label">附件</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() =>
-                              void run(async () => {
-                                await toggleWebSearch()
-                                setFnPanelOpen(false)
-                              })
-                            }
-                          >
-                            <span className="et-fn-icon" style={webSearchEnabled ? { color: '#66B5FF' } : undefined}>
-                              <Globe size={20} />
-                            </span>
-                            <span className="et-fn-label" style={webSearchEnabled ? { color: '#66B5FF', fontWeight: 600 } : undefined}>
-                              联网搜索
-                            </span>
-                            {webSearchEnabled && <Check size={16} color="#66B5FF" />}
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() =>
-                              void run(async () => {
-                                await toggleMcp()
-                                setFnPanelOpen(false)
-                              })
-                            }
-                          >
-                            <span className="et-fn-icon" style={mcpEnabled ? { color: '#FF9800' } : undefined}>
-                              <Wrench size={19} />
-                            </span>
-                            <span className="et-fn-label" style={mcpEnabled ? { color: '#FF9800', fontWeight: 600 } : undefined}>
-                              MCP
-                            </span>
-                            {mcpEnabled && <Check size={16} color="#FF9800" />}
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() =>
-                              void run(async () => {
-                                await toggleAgent()
-                                setFnPanelOpen(false)
-                              })
-                            }
-                          >
-                            <span className="et-fn-icon" style={agentEnabled ? { color: '#26A69A' } : undefined}>
-                              <Terminal size={19} />
-                            </span>
-                            <span className="et-fn-label" style={agentEnabled ? { color: '#26A69A', fontWeight: 600 } : undefined}>
-                              远程代理
-                            </span>
-                            {agentEnabled && <Check size={16} color="#26A69A" />}
-                          </button>
-                          <button
-                            type="button"
-                            className="et-fn-row"
-                            onClick={() => {
-                              setFnPanelOpen(false)
-                              setSystemPromptDraft(currentSystemPrompt)
-                              setSystemPromptOpen(true)
-                            }}
-                          >
-                            <span className="et-fn-icon" style={promptEnabled ? { color: '#CE93D8' } : undefined}>
-                              <Sparkles size={20} />
-                            </span>
-                            <span className="et-fn-label" style={promptEnabled ? { color: '#CE93D8', fontWeight: 600 } : undefined}>
-                              系统提示词
-                            </span>
-                            {promptEnabled && <Check size={16} color="#CE93D8" />}
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-              pillSlot={({ marginLeft, paddingLeft }) => (
-                <div
-                  className="et-composer-pill"
-                  style={{
-                    marginLeft: `${Math.round(marginLeft)}px`,
-                    paddingLeft: `${Math.round(paddingLeft)}px`,
-                  }}
-                >
-                  <div
-                    className={`et-collapsible-block ${
-                      Boolean(imageMode || webSearchEnabled || mcpEnabled || agentEnabled || promptEnabled)
-                        ? 'is-open'
-                        : ''
-                    }`}
-                  >
-                    <div className="et-collapsible-inner">
-                      <div className="et-active-tags">
-                        {imageMode && (
-                          <div
-                            className="et-active-tag is-ratio"
-                            title={imageAspectRatio ? `画幅比例 ${imageAspectRatio} · 点击修改，点击 X 重置为自动` : '生图模式 · 点击选择画幅比例，点击 X 切回文本对话'}
-                          >
-                            <span
-                              className="et-active-tag-body"
-                              onClick={() => setRatioDialogOpen(true)}
-                            >
-                              <span
-                                className="et-ratio-mini-box"
-                                style={{
-                                  width: currentRatioMeta ? Math.round(currentRatioMeta.widthPx * 0.65) : 12,
-                                  height: currentRatioMeta ? Math.round(currentRatioMeta.heightPx * 0.65) : 12,
-                                }}
-                              />
-                              <span>
-                                {imageAspectRatio ? `${imageAspectRatio} · ${imageQualitySize}` : `生图 · 自动 · ${imageQualitySize}`}
-                              </span>
-                            </span>
-                            <button
-                              type="button"
-                              className="et-active-tag-close"
-                              aria-label={imageAspectRatio ? '重置画幅比例为自动' : '退出生图模式，切回文本对话'}
-                              title={imageAspectRatio ? '重置画幅比例为自动' : '退出生图模式，切回文本对话'}
-                              onClick={e => {
-                                e.stopPropagation()
-                                if (imageAspectRatio) {
-                                  void run(async () => {
-                                    await saveConversationImageRatio('', imageQualitySize)
-                                  })
-                                } else {
-                                  const textModel = models.find(m => valueOf(m).imageConfig !== true)
-                                  if (textModel) void run(() => chooseModel(str(textModel.payload.key)))
-                                }
-                              }}
-                            >
-                              <X size={12} />
-                            </button>
-                          </div>
-                        )}
-                        {!imageMode && webSearchEnabled && (
-                          <div className="et-active-tag" title="已开启联网搜索 · 点击 X 关闭">
-                            <span
-                              className="et-active-tag-body"
-                              onClick={() => void run(toggleWebSearch)}
-                            >
-                              <Globe size={13} />
-                              <span>联网搜索</span>
-                            </span>
-                            <button
-                              type="button"
-                              className="et-active-tag-close"
-                              aria-label="关闭联网搜索"
-                              title="关闭联网搜索"
-                              onClick={e => {
-                                e.stopPropagation()
-                                void run(toggleWebSearch)
-                              }}
-                            >
-                              <X size={12} />
-                            </button>
-                          </div>
-                        )}
-                        {!imageMode && mcpEnabled && (
-                          <div className="et-active-tag is-mcp" title="已开启 MCP 工具 · 点击管理，点击 X 关闭">
-                            <span
-                              className="et-active-tag-body"
-                              onClick={() => setSettings('mcp')}
-                            >
-                              <Wrench size={13} />
-                              <span>MCP</span>
-                            </span>
-                            <button
-                              type="button"
-                              className="et-active-tag-close"
-                              aria-label="关闭 MCP"
-                              title="关闭 MCP"
-                              onClick={e => {
-                                e.stopPropagation()
-                                void run(toggleMcp)
-                              }}
-                            >
-                              <X size={12} />
-                            </button>
-                          </div>
-                        )}
-                        {!imageMode && agentEnabled && (
-                          <div className="et-active-tag is-agent" title="已开启远程代理 · 点击管理服务器，点击 X 关闭">
-                            <span
-                              className="et-active-tag-body"
-                              onClick={() => setSettings('servers')}
-                            >
-                              <Terminal size={13} />
-                              <span>远程代理</span>
-                            </span>
-                            <button
-                              type="button"
-                              className="et-active-tag-close"
-                              aria-label="关闭远程代理"
-                              title="关闭远程代理"
-                              onClick={e => {
-                                e.stopPropagation()
-                                void run(toggleAgent)
-                              }}
-                            >
-                              <X size={12} />
-                            </button>
-                          </div>
-                        )}
-                        {promptEnabled && (
-                          <div className="et-active-tag is-prompt" title="已启用系统提示词 · 点击编辑，点击 X 关闭">
-                            <span
-                              className="et-active-tag-body"
-                              onClick={() => {
-                                setSystemPromptDraft(currentSystemPrompt)
-                                setSystemPromptOpen(true)
-                              }}
-                            >
-                              <Sparkles size={13} />
-                              <span>系统提示词</span>
-                            </span>
-                            <button
-                              type="button"
-                              className="et-active-tag-close"
-                              aria-label="关闭系统提示词"
-                              title="关闭系统提示词"
-                              onClick={e => {
-                                e.stopPropagation()
-                                void run(async () => {
-                                  await saveConversationSystemPrompt(currentSystemPrompt, false)
-                                })
-                              }}
-                            >
-                              <X size={12} />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="et-composer-main">
-                    <textarea
-                      ref={input}
-                      value={draft}
-                      disabled={!ready || listening}
-                      aria-label="消息内容"
-                      rows={1}
-                      placeholder={imageMode ? '描述你想生成的图片…' : webSearchEnabled ? '搜索网络...' : ready ? '发消息...' : '正在打开工作区…'}
-                      onFocus={() => setInputFocused(true)}
-                      onBlur={() => setInputFocused(false)}
-                      onChange={e => setDraft(e.target.value)}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                          e.preventDefault()
-                          void send()
-                        }
-                      }}
-                    />
-
-                    {busy ? (
-                      <button type="button" className="et-send" aria-label="停止生成" onClick={() => controller.current?.abort()}>
-                        <Square size={14} fill="currentColor" />
-                      </button>
-                    ) : remoteRunning && !draft.trim() && !files.length ? (
-                      <button
-                        type="button"
-                        className="et-send"
-                        aria-label="停止另一台设备上的生成"
-                        title="停止另一台设备上的生成"
-                        onClick={() => {
-                          if (activeId) void requestLiveStop({ session: () => sessionRef.current, refresh: refreshSession }, activeId)
-                        }}
-                      >
-                        <Square size={14} fill="currentColor" />
-                      </button>
-                    ) : draft.trim() || files.length > 0 ? (
-                      <button type="button" className="et-send" disabled={!ready} aria-label={imageMode ? '生成图片' : '发送消息'} onClick={() => void send()}>
-                        <ArrowUp size={18} strokeWidth={2.5} />
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className={`et-send ${listening ? 'is-listening' : ''}`}
-                        disabled={!ready}
-                        aria-label={listening ? '停止语音输入' : '语音输入'}
-                        title={listening ? '停止语音输入' : '语音输入'}
-                        onClick={toggleVoiceInput}
-                      >
-                        <Mic size={18} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            />
-          </div>
-        </div>
+              return next
+            })
+          }}
+          onOpenSystemPrompt={() => {
+            setSystemPromptDraft(currentSystemPrompt)
+            setSystemPromptOpen(true)
+          }}
+          onOpenRatioDialog={() => setRatioDialogOpen(true)}
+          onOpenSettings={tab => {
+            setSettingsFromAppInfo(false)
+            setSettings(tab)
+          }}
+          onSend={() => void send()}
+          onAbort={() => controller.current?.abort()}
+          onStopRemote={() => {
+            if (!activeId) return
+            const auth = { session: () => sessionRef.current, refresh: refreshSession }
+            if (activeCloudRun?.running) void controlCloudRun(activeCloudRun, { type: 'stop' })
+            else void requestLiveStop(auth, activeId)
+          }}
+          onToggleVoice={() => void toggleVoiceInput()}
+          onSwitchToTextModel={() => {
+            const textModel = models.find(m => valueOf(m).imageConfig !== true)
+            if (textModel) void run(() => chooseModel(str(textModel.payload.key)))
+          }}
+          installedSkills={installedSkills}
+          inputRef={input}
+          fileInputRef={fileInput}
+          imageInputRef={imageInput}
+          cameraInputRef={cameraInput}
+        />
+          </>
+        )}
       </section>
 
-      {/* 设置面板弹窗 */}
+      {/* Web 端全局命令与跨会话搜索面板 (Ctrl/Cmd + K) */}
+      <CommandPalette
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        sessions={sortedSessions}
+        records={records}
+        onSelectHit={(sessionId, messageId) => {
+          setSearchOpen(false)
+          setQuery('')
+          setDraftMode(false)
+          setDraftGroup(undefined)
+          setDraftOptions({})
+          setSelected(sessionId)
+          setMobile(false)
+          if (messageId) setHighlightedMessageId(messageId)
+        }}
+        onNewChat={() => startDraftSession()}
+        onOpenSettings={tab => {
+          setSettingsFromAppInfo(false)
+          setSettings(tab)
+        }}
+        onOpenAppInfo={() => setAppInfoOpen(true)}
+        onOpenSystemPrompt={() => {
+          setSystemPromptDraft(currentSystemPrompt)
+          setSystemPromptOpen(true)
+        }}
+      />
+
+      {/* 个人与账号应用信息页（对齐安卓端 AppInfoScreen.kt，从左下角进入） */}
+      <AppInfoDialog
+        open={appInfoOpen}
+        onClose={() => setAppInfoOpen(false)}
+        displayName={name}
+        email={session.user.email ?? ''}
+        avatarUrl={avatarUrl}
+        hasCustomAvatar={Boolean(accountProfile.avatarUrl)}
+        isLocalPreview={session.user.id === LOCAL_PREVIEW_SESSION.user.id}
+        enabledMemoryCount={
+          records.filter(r => r.entity === 'memories' && !r.deleted && valueOf(r).enabled !== false).length
+        }
+        onSaveAvatar={async nextAvatarUrl => {
+          const existing = setting('account_profile', 'default')
+          await saveSetting('account_profile', 'default', { ...valueOf(existing), avatarUrl: nextAvatarUrl }, existing)
+        }}
+        onOpenSection={section => {
+          setSettingsFromAppInfo(true)
+          setSettings(section)
+        }}
+        onSignOut={() => void onSignOut()}
+      />
+
+      {/* 设置面板弹窗（对齐安卓端 SettingsScreen.kt，从主界面右上角进入） */}
       {settings && (
         <SettingsPanel
           records={settingsPanelRecords}
-          onClose={() => setSettings(undefined)}
+          onClose={() => {
+            setSettings(undefined)
+            setSettingsFromAppInfo(false)
+          }}
           saveSetting={saveSetting}
           saveMemory={saveMemory}
           error={sync.error}
           reportError={setError}
           downloads={downloads}
           initialTab={settings}
+          accountEmail={session.user.email ?? ''}
+          accountAvatarUrl={avatarUrl}
+          navFilter={settingsFromAppInfo ? ['account', 'data', 'memory'] : ['models', 'voice', 'mcp', 'skills', 'servers', 'data']}
+          onBack={
+            settingsFromAppInfo
+              ? () => {
+                  setSettings(undefined)
+                  setAppInfoOpen(true)
+                }
+              : undefined
+          }
         />
       )}
 
-      {/* 思考与工具执行完整时间线弹窗（对齐安卓端 ReasoningBottomSheet & ThinkingExecutionTimeline.kt） */}
+      {/* 思考与工具执行完整时间线弹窗（1:1 对齐安卓端 ReasoningBottomSheet & ThinkingExecutionTimeline.kt） */}
       {timelineModal && (
-        <div className="et-modal-backdrop" onClick={e => { if (e.target === e.currentTarget) setTimelineModal(undefined) }}>
-          <section role="dialog" aria-modal="true" aria-label="思考与执行过程" className="et-timeline-dialog">
-            <div className="et-dialog-header">
-              <div>
-                <h3>思考与执行时间线</h3>
-                <p>
-                  {timelineModal.durationSeconds
-                    ? `总耗时 ${timelineModal.durationSeconds} 秒`
-                    : timelineModal.isStreaming
-                      ? '正在实时执行中'
-                      : '完整推理与工具调用记录'}
-                </p>
-              </div>
-              <button type="button" aria-label="关闭时间线" onClick={() => setTimelineModal(undefined)}>
-                <X size={18} />
-              </button>
-            </div>
-            <div className="et-timeline-scroll">
-              <div className="et-timeline">
-                {Boolean(timelineModal.reasoning.trim()) && (
-                  <div className="et-timeline-node">
-                    <div className="et-timeline-track">
-                      <span className="et-timeline-line is-top is-hidden" />
-                      <span className="et-timeline-marker is-thinking">
-                        <Sparkles size={12} />
-                      </span>
-                      <span className="et-timeline-line is-bottom" />
-                    </div>
-                    <div className="et-timeline-content">
-                      <div className="et-timeline-title">思考过程</div>
-                      <div className="et-timeline-reasoning">{timelineModal.reasoning}</div>
-                    </div>
-                  </div>
-                )}
-
-                {timelineModal.steps.map((step, index) => {
-                  const isFirst = !timelineModal.reasoning.trim() && index === 0
-                  return (
-                    <div key={step.id} className="et-timeline-node">
-                      <div className="et-timeline-track">
-                        <span className={`et-timeline-line is-top ${isFirst ? 'is-hidden' : ''}`} />
-                        <span
-                          className={`et-timeline-marker ${
-                            step.isError
-                              ? 'is-error'
-                              : step.type === 'search'
-                                ? 'is-search'
-                                : step.type === 'web'
-                                  ? 'is-web'
-                                  : 'is-tool'
-                          }`}
-                        >
-                          {step.type === 'search' ? (
-                            <Search size={12} />
-                          ) : step.type === 'web' ? (
-                            <Globe size={12} />
-                          ) : (
-                            <Wrench size={12} />
-                          )}
-                        </span>
-                        <span className="et-timeline-line is-bottom" />
-                      </div>
-                      <div className="et-timeline-content">
-                        <div className="et-timeline-title">
-                          {step.type === 'search' ? '搜索网页' : step.type === 'web' ? '读取网页' : '调用工具'}
-                        </div>
-                        <div className="et-capsule-wrap">
-                          {step.type === 'web'
-                            ? step.labels.map(url => (
-                                <a
-                                  key={url}
-                                  href={url.startsWith('http') ? url : `https://${url}`}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="et-website-capsule"
-                                >
-                                  <img src={siteFaviconUrl(url)} alt="" loading="lazy" />
-                                  <span>{extractHost(url)}</span>
-                                </a>
-                              ))
-                            : step.labels.map(label => (
-                                <span key={label} className="et-capsule-label">
-                                  <span>{label}</span>
-                                </span>
-                              ))}
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })}
-
-                {timelineModal.searchResults.length > 0 && (
-                  <div className="et-timeline-node">
-                    <div className="et-timeline-track">
-                      <span
-                        className={`et-timeline-line is-top ${
-                          !timelineModal.reasoning.trim() && timelineModal.steps.length === 0 ? 'is-hidden' : ''
-                        }`}
-                      />
-                      <span className="et-timeline-marker is-web">
-                        <Globe size={12} />
-                      </span>
-                      <span className="et-timeline-line is-bottom" />
-                    </div>
-                    <div className="et-timeline-content">
-                      <div className="et-timeline-title">已浏览网页 ({timelineModal.searchResults.length})</div>
-                      <div className="et-capsule-wrap">
-                        {timelineModal.searchResults.map(item => (
-                          <a key={item.url} href={item.url} target="_blank" rel="noreferrer" className="et-website-capsule">
-                            <img src={siteFaviconUrl(item.url)} alt="" loading="lazy" />
-                            <span>{extractHost(item.url)}</span>
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                <div className="et-timeline-node">
-                  <div className="et-timeline-track">
-                    <span className="et-timeline-line is-top" />
-                    <span className="et-timeline-marker is-done">
-                      <CheckCircle2 size={13} />
-                    </span>
-                    <span className="et-timeline-line is-bottom is-hidden" />
-                  </div>
-                  <div className="et-timeline-content">
-                    <div className="et-timeline-title">{timelineModal.isStreaming ? '正在执行中…' : '思考完成'}</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
-        </div>
+        <ExecutionTimelineModal
+          key={timelineModal.key}
+          reasoning={timelineModal.reasoning}
+          steps={timelineModal.steps}
+          trace={timelineModal.trace}
+          searchResults={timelineModal.searchResults}
+          durationMs={timelineModal.durationMs}
+          isStreaming={timelineModal.isStreaming}
+          isError={timelineModal.isError}
+          activeStatus={timelineModal.activeStatus}
+          onClose={() => setTimelineModal(undefined)}
+        />
       )}
 
       {/* 网页来源详情对话框（对齐安卓端 WebSourcesDialog.kt） */}
@@ -4176,32 +4307,84 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         </div>
       )}
 
-      {/* 代码块全屏查看与预览对话框（对齐安卓端 FullScreenCodeViewerDialog.kt） */}
+      {/* 代码块全屏查看与预览对话框（纯图标操作栏 + 支持直接在新网页中打开预览） */}
       {fullscreenCode && (
-        <div className="et-modal-backdrop" onClick={e => { if (e.target === e.currentTarget) setFullscreenCode(undefined) }}>
+        <div
+          className="et-modal-backdrop"
+          onClick={e => {
+            if (e.target === e.currentTarget) {
+              setFullscreenCopied(false)
+              setFullscreenCode(undefined)
+            }
+          }}
+        >
           <section role="dialog" aria-modal="true" aria-label="全屏代码查看" className="et-code-fullscreen-dialog">
             <header className="et-code-fullscreen-header">
               <span className="et-code-lang">{fullscreenCode.language.toUpperCase()}</span>
               <div className="et-code-actions">
-                {(fullscreenCode.language === 'html' || fullscreenCode.language === 'svg' || fullscreenCode.language === 'xml') && (
-                  <button
-                    type="button"
-                    className={`et-code-capsule ${fullscreenCode.preview ? 'is-active' : ''}`}
-                    onClick={() => setFullscreenCode({ ...fullscreenCode, preview: !fullscreenCode.preview })}
-                  >
-                    {fullscreenCode.preview ? <Code2 size={13} /> : <Eye size={13} />}
-                    <span>{fullscreenCode.preview ? '查看代码' : '渲染预览'}</span>
-                  </button>
+                <button
+                  type="button"
+                  className="et-code-icon-btn"
+                  aria-label={fullscreenCopied ? '已复制' : '复制代码'}
+                  title={fullscreenCopied ? '已复制' : '复制代码'}
+                  onClick={() => {
+                    void navigator.clipboard.writeText(fullscreenCode.code).then(() => {
+                      setFullscreenCopied(true)
+                      window.setTimeout(() => setFullscreenCopied(false), 1500)
+                    })
+                  }}
+                >
+                  {fullscreenCopied ? <Check size={17} /> : <Copy size={17} />}
+                </button>
+                {isPreviewableCode(fullscreenCode.language, fullscreenCode.code) && (
+                  <>
+                    <button
+                      type="button"
+                      className="et-code-icon-btn"
+                      aria-label="在新网页打开预览"
+                      title="在新网页打开预览"
+                      onClick={() => openCodePreviewInNewTab(fullscreenCode.language, fullscreenCode.code, isLightTheme)}
+                    >
+                      <ExternalLink size={17} />
+                    </button>
+                    <div className="et-code-preview-switch" role="group" aria-label="代码与预览切换">
+                      <span
+                        className={`et-code-switch-thumb ${fullscreenCode.preview ? 'is-preview' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <button
+                        type="button"
+                        className={`et-code-switch-btn ${!fullscreenCode.preview ? 'is-active' : ''}`}
+                        aria-label="代码"
+                        aria-pressed={!fullscreenCode.preview}
+                        title="查看源码"
+                        onClick={() => setFullscreenCode({ ...fullscreenCode, preview: false })}
+                      >
+                        <Terminal size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`et-code-switch-btn ${fullscreenCode.preview ? 'is-active' : ''}`}
+                        aria-label="预览"
+                        aria-pressed={fullscreenCode.preview}
+                        title="实时预览"
+                        onClick={() => setFullscreenCode({ ...fullscreenCode, preview: true })}
+                      >
+                        <Play size={15} />
+                      </button>
+                    </div>
+                  </>
                 )}
                 <button
                   type="button"
-                  className="et-code-capsule"
-                  onClick={() => void navigator.clipboard.writeText(fullscreenCode.code)}
+                  className="et-code-icon-btn"
+                  aria-label="关闭全屏代码"
+                  title="关闭"
+                  onClick={() => {
+                    setFullscreenCopied(false)
+                    setFullscreenCode(undefined)
+                  }}
                 >
-                  <Copy size={13} />
-                  <span>复制代码</span>
-                </button>
-                <button type="button" aria-label="关闭全屏代码" onClick={() => setFullscreenCode(undefined)}>
                   <X size={18} />
                 </button>
               </div>
@@ -4212,15 +4395,29 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                   title="全屏渲染预览"
                   className="et-code-preview-frame"
                   sandbox=""
-                  srcDoc={
-                    fullscreenCode.language === 'svg'
-                      ? `<!doctype html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh">${fullscreenCode.code}</body></html>`
-                      : fullscreenCode.code
-                  }
+                  srcDoc={buildCodePreviewSrcDoc(fullscreenCode.language, fullscreenCode.code, isLightTheme)}
                 />
               ) : (
                 <pre className="et-code-pre">
-                  <code>{fullscreenCode.code}</code>
+                  <code>
+                    {fullscreenCode.code.split('\n').map((line, idx) => {
+                      const tokens = tokenizeCodeLine(line, fullscreenCode.language)
+                      return (
+                        <span key={idx} className="et-code-line">
+                          <span className="et-code-line-text">
+                            {tokens.length > 0
+                              ? tokens.map((tok, tIdx) => (
+                                  <span key={tIdx} className={`et-tok-${tok.type}`}>
+                                    {tok.value}
+                                  </span>
+                                ))
+                              : ' '}
+                          </span>
+                          {'\n'}
+                        </span>
+                      )
+                    })}
+                  </code>
                 </pre>
               )}
             </div>
@@ -4306,78 +4503,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         </div>
       )}
 
-      {/* 沉浸式语音对话大屏（对齐安卓端 VoiceInputScreen.kt & VoiceOrb.kt） */}
-      {voiceOverlayOpen && (
-        <div className="et-voice-overlay" role="dialog" aria-modal="true" aria-label="语音对话">
-          <ParticlesBackground forceWhite />
-          <div className="et-voice-top">
-            <span>语音对话 · {voiceLanguage}</span>
-            <button
-              type="button"
-              className="et-voice-btn"
-              style={{ width: 40, height: 40 }}
-              aria-label="关闭语音界面"
-              onClick={() => {
-                recognition.current?.stop()
-                setVoiceOverlayOpen(false)
-              }}
-            >
-              <X size={18} />
-            </button>
-          </div>
 
-          <div className="et-voice-stage">
-            <div className="et-voice-orb-wrap">
-              {listening && <span className="et-voice-ring" />}
-              {listening && <span className="et-voice-ring delay-1" />}
-              <div className="et-voice-orb">
-                <Mic size={36} color="#FFFFFF" />
-              </div>
-            </div>
-            <div className="et-voice-status">{listening ? '正在聆听，请说话…' : '语音已暂停，可点击下方发送或重说'}</div>
-            <div className="et-voice-transcript">{draft || '识别到的文字会实时显示在这里…'}</div>
-          </div>
-
-          <div className="et-voice-controls">
-            <button
-              type="button"
-              className="et-voice-btn"
-              title="清空并重新说话"
-              onClick={() => {
-                recognition.current?.stop()
-                setDraft('')
-                window.setTimeout(() => startSpeechSession(true), 120)
-              }}
-            >
-              <RotateCcw size={22} />
-            </button>
-            <button
-              type="button"
-              className="et-voice-btn is-primary"
-              title={listening ? '停止聆听' : '开始聆听'}
-              onClick={() => {
-                if (listening) recognition.current?.stop()
-                else startSpeechSession(true)
-              }}
-            >
-              {listening ? <Square size={22} fill="currentColor" /> : <Mic size={26} />}
-            </button>
-            <button
-              type="button"
-              className="et-voice-btn"
-              title="完成并发送"
-              disabled={!draft.trim()}
-              onClick={() => {
-                recognition.current?.stop()
-                setVoiceOverlayOpen(false)
-                void send()
-              }}
-            >
-              <ArrowUp size={24} />
-            </button>
-          </div>
-        </div>
-      )}
 
 
 
@@ -4488,6 +4614,65 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           </section>
         </div>
       )}
+
+      {/* 复用现有对话框样式；等待点或任务变化就卸载表单，凭据不进入 React 状态、草稿或同步。 */}
+      {agentInterventionOpen && activeCloudRun && (() => {
+        const task = activeCloudRun
+        const secret = task.waitingKind === 'secret'
+        const unknown = task.waitingKind === 'unknown'
+        const args = task.toolArguments ?? {}
+        const skill = task.toolName === 'request_skill_secret' || str(args.scope).toUpperCase() === 'SKILL'
+        const envPath = !skill && (str(args.scope, 'SERVER_ENV').toUpperCase() || 'SERVER_ENV') === 'SERVER_ENV' ? str(args.path) : ''
+        const title = secret ? '安全提交凭据' : unknown ? '上次操作结果未知' : '审批工具调用'
+        const submit = async (action: CloudAgentAction) => {
+          if (await controlCloudRun(task, action)) setAgentDialog(undefined)
+        }
+        return (
+          <div className="et-modal-backdrop" onClick={e => { if (e.target === e.currentTarget) setAgentDialog(undefined) }}>
+            <section role="dialog" aria-modal="true" aria-label={title} className="et-dialog" onKeyDown={e => { if (e.key === 'Escape') setAgentDialog(undefined) }}>
+              <div className="et-dialog-header is-centered">
+                <div>
+                  <h3>{title}</h3>
+                  <p>{secret ? (envPath ? `提交会写入服务器文件 ${envPath}，可能替换同名变量。` : '凭据不会作为聊天消息发送。') : unknown ? '重新执行可能重复上次的操作。' : '确认工具及参数后再决定。'}</p>
+                </div>
+              </div>
+              <form onSubmit={e => {
+                e.preventDefault()
+                if (!secret) { void submit({ type: 'approval', approved: true, ...(unknown ? { retryUnknown: true } : {}) }); return }
+                const form = e.currentTarget
+                const fields = new FormData(form)
+                const value = fields.get('agent-secret')
+                if (typeof value !== 'string' || !value) return
+                form.reset()
+                void submit({ type: 'secret', secret: value, ...(skill ? { remember: fields.has('agent-remember') } : {}) })
+              }}>
+                {secret ? (
+                  <>
+                    <p>{str(args.name)} {str(args.reason).slice(0, 500)}</p>
+                    {envPath && <p>目标：{str(args.computer_id, str(args.target_id, '任务绑定的服务器'))}</p>}
+                    <input autoFocus type="password" name="agent-secret" aria-label="凭据" autoComplete="off" maxLength={8192} required />
+                    {skill && <label><input type="checkbox" name="agent-remember" /> 保存到账号供以后使用</label>}
+                  </>
+                ) : (
+                  <>
+                    <p>{task.toolName}</p>
+                    <textarea readOnly aria-label="待审批工具参数" rows={5} value={JSON.stringify(args, null, 2)} />
+                  </>
+                )}
+                <div className="et-dialog-actions">
+                  <button autoFocus={!secret} type="button" className="et-dialog-cancel" onClick={() => setAgentDialog(undefined)}>关闭</button>
+                  <button type="button" className="et-dialog-cancel" disabled={agentCommandPending} onClick={() => void submit({ type: 'approval', approved: false })}>
+                    {secret ? '拒绝提供' : unknown ? '不重新执行' : '拒绝'}
+                  </button>
+                  <button type="submit" className="et-dialog-confirm" disabled={agentCommandPending}>
+                    {secret ? '提交凭据' : unknown ? '确认重新执行' : '批准本次操作'}
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
+        )
+      })()}
 
       {/* 删除会话确认对话框（对齐安卓端 DeleteConfirmationDialog） */}
       {deleteDialog && (
@@ -4939,21 +5124,109 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         </div>
       )}
 
-      {/* 完整历史归档对话框 */}
-      {history && (
-        <div className="et-modal-backdrop" onClick={e => { if (e.target === e.currentTarget) setHistory(undefined) }}>
-          <section role="dialog" aria-modal="true" aria-label="完整历史" className="et-dialog et-dialog-wide">
-            <div className="et-dialog-header">
-              <div>
-                <h3>完整历史归档</h3>
-                <p>归档已完成解密和摘要校验，以下内容仅供查看</p>
-              </div>
-              <button type="button" className="et-msg-circle-btn" aria-label="关闭历史" onClick={() => setHistory(undefined)}>
-                <X size={18} />
-              </button>
-            </div>
-            <pre className="et-history">{JSON.stringify(history.value, null, 2)}</pre>
-          </section>
+      {/* 左侧边栏会话/分组视口级悬浮卡片菜单（避免被折叠动画容器裁剪或被兄弟行遮挡） */}
+      {sessionMenu && (
+        <div
+          className="et-floating-card"
+          style={resolveDrawerMenuPosition(sessionMenu.anchor, 200)}
+          role="menu"
+          onClick={e => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="et-floating-item"
+            onClick={() =>
+              void run(async () => {
+                const target = sessionMenu.item
+                setSessionMenu(undefined)
+                await saveSetting('pinned_items', target.id, {}, setting('pinned_items', target.id), pinned.has(target.id))
+              })
+            }
+          >
+            <Pin size={16} />
+            <span className="et-floating-item-label">{pinned.has(sessionMenu.item.id) ? '取消置顶' : '置顶'}</span>
+          </button>
+          <button
+            type="button"
+            className="et-floating-item"
+            onClick={() => {
+              setRenameDialog({ session: sessionMenu.item, title: str(sessionMenu.item.payload.title) })
+              setSessionMenu(undefined)
+            }}
+          >
+            <Edit3 size={16} />
+            <span className="et-floating-item-label">重命名</span>
+          </button>
+          <button
+            type="button"
+            className="et-floating-item"
+            onClick={() => {
+              setMoveGroupDialog(sessionMenu.item)
+              setSessionMenu(undefined)
+            }}
+          >
+            <Folder size={16} />
+            <span className="et-floating-item-label">移动到分组</span>
+          </button>
+          <div className="et-floating-divider" />
+          <button
+            type="button"
+            className="et-floating-item et-danger"
+            disabled={busy}
+            onClick={() => {
+              setDeleteDialog(sessionMenu.item)
+              setSessionMenu(undefined)
+            }}
+          >
+            <Trash2 size={16} />
+            <span className="et-floating-item-label">删除</span>
+          </button>
+        </div>
+      )}
+
+      {groupMenu && (
+        <div
+          className="et-floating-card"
+          style={resolveDrawerMenuPosition(groupMenu.anchor, 160)}
+          role="menu"
+          onClick={e => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="et-floating-item"
+            onClick={() => {
+              const targetGroup = groupMenu.groupName
+              setGroupMenu(undefined)
+              setExpandedGroups(prev => ({ ...prev, [targetGroup]: true }))
+              startDraftSession(targetGroup)
+            }}
+          >
+            <Plus size={16} />
+            <span className="et-floating-item-label">新建会话</span>
+          </button>
+          <button
+            type="button"
+            className="et-floating-item"
+            onClick={() => {
+              setRenameGroupDialog({ oldName: groupMenu.groupName, newName: groupMenu.groupName })
+              setGroupMenu(undefined)
+            }}
+          >
+            <Edit3 size={16} />
+            <span className="et-floating-item-label">重命名</span>
+          </button>
+          <div className="et-floating-divider" />
+          <button
+            type="button"
+            className="et-floating-item et-danger"
+            onClick={() => {
+              setDeleteGroupDialog(groupMenu.groupName)
+              setGroupMenu(undefined)
+            }}
+          >
+            <Trash2 size={16} />
+            <span className="et-floating-item-label">删除</span>
+          </button>
         </div>
       )}
     </main>

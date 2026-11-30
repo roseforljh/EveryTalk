@@ -10,6 +10,7 @@
     "lint": "eslint . --max-warnings=0",
     "typecheck": "next typegen && tsc --noEmit",
     "test": "bun test test",
+    "test:e2e": "bun test test/streaming.e2e.test.ts",
     "check:workspace": "tsc --noEmit -p tsconfig.workspace.json"
   },
   "dependencies": {

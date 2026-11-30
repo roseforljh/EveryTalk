@@ -92,12 +92,12 @@ const DEMO_CYBERPUNK_IMAGE_SVG = `data:image/svg+xml;utf8,${encodeURIComponent(`
  */
 async function ensureLocalPreviewSeed(client: SyncClient): Promise<void> {
   const existing = await client.snapshot()
-  const PREVIEW_SEED_VERSION = 'v5_mcp_skills_servers_complete'
+  const PREVIEW_SEED_VERSION = 'v6_no_empty_sessions'
   const versionRecord = existing.records.find(
     r => r.entity === 'user_settings' && !r.deleted && r.payload.kind === 'preview_seed_version'
   )
 
-  // 如果已经初始化过相同版本的种子数据，且至少有会话，直接跳过
+  // 如果已经初始化过相同版本的种子数据，且至少有非空会话，直接跳过
   if (
     versionRecord &&
     versionRecord.payload.key === PREVIEW_SEED_VERSION &&
@@ -107,6 +107,22 @@ async function ensureLocalPreviewSeed(client: SyncClient): Promise<void> {
   }
 
   const now = Date.now()
+  // 清理历史上误创建的无消息空会话，保证无内容时不产生会话条目
+  const existingMessageSessionIds = new Set(
+    existing.records
+      .filter(r => r.entity === 'messages' && !r.deleted && typeof r.payload.sessionId === 'string')
+      .map(r => String(r.payload.sessionId))
+  )
+  for (const staleSession of existing.records) {
+    if (staleSession.entity === 'sessions' && !staleSession.deleted && !existingMessageSessionIds.has(staleSession.id)) {
+      await client.saveLocal(
+        'sessions',
+        staleSession.id,
+        { ...staleSession.payload, clientModifiedAt: Math.max(now, Number(staleSession.payload.clientModifiedAt ?? 0) + 1) },
+        true
+      )
+    }
+  }
 
   // 1. 定义合规的标准 UUID 会话与附件标识
   const S_CORE_TIMELINE = '10000000-0000-4000-8000-000000000001'
@@ -114,7 +130,6 @@ async function ensureLocalPreviewSeed(client: SyncClient): Promise<void> {
   const S_IMAGE_GEN = '30000000-0000-4000-8000-000000000003'
   const S_CODE_PREVIEW = '40000000-0000-4000-8000-000000000004'
   const S_SYSTEM_PROMPT = '50000000-0000-4000-8000-000000000005'
-  const S_WELCOME_EMPTY = '60000000-0000-4000-8000-000000000006'
 
   const IMG_ATTACHMENT_ID = '70000000-0000-4000-8000-000000000007'
 
@@ -144,7 +159,7 @@ async function ensureLocalPreviewSeed(client: SyncClient): Promise<void> {
   const aiReplyTimelineText = [
     '已完成全部组件与对话框的对齐检查！你可以直接在当前界面交互体验以下模块：',
     '',
-    '1. **思考与工具执行时间线**：点击上方「已思考 6 秒」折叠头可收起或展开 3 行思考预览与工具调用步骤；点击「详情」按钮可打开完整的垂直时间线弹窗。',
+    '1. **思考与工具执行时间线**：点击上方「已思考 6 秒」折叠头可收起或展开 3 行思考预览与工具调用步骤；点击「点击查看完整思考与执行时间线」可打开完整的垂直时间线弹窗。',
     '2. **网页来源胶囊与消息底部工具栏**：点击下方的「3 个网页来源」胶囊可打开来源详情弹窗；点击底部的 Token 胶囊、`...` 更多菜单或左下角设置图标，即可查看所有对齐后的弹窗与开关。',
   ].join('\n')
 
@@ -279,15 +294,6 @@ async function ensureLocalPreviewSeed(client: SyncClient): Promise<void> {
       kind: 'group_members',
       key: `VUkx.${S_SYSTEM_PROMPT}`,
       value: { groupName: '日常助手', conversationId: S_SYSTEM_PROMPT },
-    }),
-
-    // 会话 6：空白文本会话（未分组，展示 2x2 欢迎卡片）
-    makeRecord('sessions', S_WELCOME_EMPTY, {
-      clientModifiedAt: now - 150_000,
-      title: '新建自由对话',
-      creationTimestamp: now - 150_000,
-      lastModifiedTimestamp: now - 150_000,
-      isImageGeneration: false,
     }),
 
     // 长期记忆全局开关与 4 条代表性长期记忆
@@ -629,13 +635,13 @@ async function ensureLocalPreviewSeed(client: SyncClient): Promise<void> {
       key: 'server-hk-docker',
       value: {
         id: 'server-hk-docker',
-        name: '香港生产开发节点 (Docker 隔离)',
+        name: '香港生产开发节点',
         provider: 'SSH',
         host: '43.154.88.120',
         port: 22,
         username: 'ubuntu',
         authKind: 'PRIVATE_KEY',
-        runMode: 'CONTAINER',
+        runMode: 'DIRECT',
         status: 'READY',
         permissionMode: 'ASK',
         privateNetworkAllowed: false,
@@ -687,7 +693,7 @@ async function ensureLocalPreviewSeed(client: SyncClient): Promise<void> {
         port: 443,
         username: 'cloudflare-oauth',
         authKind: 'OAUTH',
-        runMode: 'CONTAINER',
+        runMode: 'DIRECT',
         status: 'READY',
         permissionMode: 'AUTO',
         privateNetworkAllowed: false,
@@ -867,6 +873,7 @@ async function ensureLocalPreviewSeed(client: SyncClient): Promise<void> {
       sessionId: S_IMAGE_GEN,
       name: 'cyberpunk-neon-street-16-9.svg',
       kind: 'image',
+      mime: 'image/svg+xml',
       mimeType: 'image/svg+xml',
       size: 4096,
       dataUrl: DEMO_CYBERPUNK_IMAGE_SVG,
@@ -920,7 +927,14 @@ async function ensureLocalPreviewSeed(client: SyncClient): Promise<void> {
     }),
   ]
 
-  await client.saveRecords(records)
+  // 仅写入本地尚不存在的种子记录及版本标记，避免重新初始化时覆盖已存在的 messages 记录触发防覆盖校验
+  const existingNonDeletedKeys = new Set(existing.records.filter(r => !r.deleted).map(r => r.key))
+  const recordsToWrite = records.filter(
+    r => !existingNonDeletedKeys.has(r.key) || (r.entity === 'user_settings' && r.payload.kind === 'preview_seed_version')
+  )
+  if (recordsToWrite.length > 0) {
+    await client.saveRecords(recordsToWrite)
+  }
 }
 
 /** 生命周期只跟账号绑定。刷新令牌不会重开数据库，StrictMode 清理后使用全新连接。 */
