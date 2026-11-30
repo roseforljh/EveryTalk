@@ -48,7 +48,8 @@
   --et-composer-border: #48474C;
   --et-composer-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
   --et-user-bubble-bg: #2C2C2E;
-  --et-user-bubble-fg: #FFFFFF;
+  --et-user-bubble-fg: #EDEDED;
+  --et-reasoning-text: #D0D0D0;
   --et-fn-icon-bg: #3B3B3B;
   --et-pill-card-bg: transparent;
   --et-pill-card-border: rgba(255, 255, 255, 0.15);
@@ -63,8 +64,8 @@
   --et-scroll-btn-bg: #222226;
   --et-scroll-btn-border: rgba(255, 255, 255, 0.22);
   --et-scroll-btn-fg: #FFFFFF;
-  --et-sources-bg: #18181A;
-  --et-sources-border: rgba(255, 255, 255, 0.11);
+  --et-sources-bg: transparent;
+  --et-sources-border: rgba(255, 255, 255, 0.13);
   --et-timeline-capsule-bg: #1F1F23;
   --et-timeline-line: rgba(255, 255, 255, 0.14);
   --et-hover-glow: 0 0 12px rgba(255, 255, 255, 0.38);
@@ -108,7 +109,8 @@
   --et-composer-border: rgba(15, 23, 42, 0.12);
   --et-composer-shadow: 0 6px 24px rgba(15, 23, 42, 0.10);
   --et-user-bubble-bg: #E8E8E8;
-  --et-user-bubble-fg: #0D0D0D;
+  --et-user-bubble-fg: #000000;
+  --et-reasoning-text: #424242;
   --et-fn-icon-bg: #E8E8E8;
   --et-pill-card-bg: transparent;
   --et-pill-card-border: rgba(15, 23, 42, 0.10);
@@ -123,8 +125,8 @@
   --et-scroll-btn-bg: #FFFFFF;
   --et-scroll-btn-border: rgba(15, 23, 42, 0.12);
   --et-scroll-btn-fg: #3F3F46;
-  --et-sources-bg: #F3F4F6;
-  --et-sources-border: rgba(15, 23, 42, 0.08);
+  --et-sources-bg: #F1F1EF;
+  --et-sources-border: transparent;
   --et-timeline-capsule-bg: #EFEFF3;
   --et-timeline-line: rgba(15, 23, 42, 0.12);
   --et-hover-glow: 0 0 8px rgba(15, 23, 42, 0.18);
@@ -155,8 +157,9 @@
     --et-composer-bg: #FFFFFF;
     --et-composer-border: rgba(15, 23, 42, 0.12);
     --et-composer-shadow: 0 6px 24px rgba(15, 23, 42, 0.08);
-    --et-user-bubble-bg: #ECEEF2;
-    --et-user-bubble-fg: #18181B;
+    --et-user-bubble-bg: #E8E8E8;
+    --et-user-bubble-fg: #000000;
+    --et-reasoning-text: #424242;
     --et-fn-icon-bg: #EFEFF4;
     --et-pill-card-bg: #FFFFFF;
     --et-pill-card-border: rgba(15, 23, 42, 0.11);
@@ -171,8 +174,8 @@
     --et-scroll-btn-bg: #FFFFFF;
     --et-scroll-btn-border: rgba(15, 23, 42, 0.12);
     --et-scroll-btn-fg: #3F3F46;
-    --et-sources-bg: #F3F4F6;
-    --et-sources-border: rgba(15, 23, 42, 0.08);
+    --et-sources-bg: #F1F1EF;
+    --et-sources-border: transparent;
     --et-timeline-capsule-bg: #EFEFF3;
     --et-timeline-line: rgba(15, 23, 42, 0.12);
     --et-hover-glow: 0 0 8px rgba(15, 23, 42, 0.18);
@@ -1613,28 +1616,37 @@
   text-shadow: var(--et-hover-glow);
 }
 
-/* ==================== 消息气泡与底部工具栏 ==================== */
+/* ==================== 消息气泡与底部工具栏（1:1 对齐安卓端 BubbleContentTypes & ChatMessagesList） ==================== */
 .et-message {
-  padding: 4px 0;
-  margin: 10px 0 18px;
+  padding: 2px 0;
+  margin: 0 0 12px;
   position: relative;
   display: flex;
   flex-direction: column;
 }
 .et-message.from-user {
   align-items: flex-end;
+  margin-bottom: 14px;
 }
 .et-message.from-assistant {
   align-items: flex-start;
 }
-.et-user-bubble {
+.et-user-column {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   max-width: min(71%, 620px);
+  width: fit-content;
+}
+.et-user-bubble {
+  max-width: 100%;
   width: fit-content;
   background: var(--et-user-bubble-bg);
   color: var(--et-user-bubble-fg);
-  border-radius: 18px 2px 18px 18px;
-  padding: 10px 14px;
+  border-radius: 18px 0 18px 18px;
+  padding: 0;
   position: relative;
+  overflow: hidden;
 }
 .et-message.is-highlighted .et-user-bubble,
 .et-message.is-highlighted .et-assistant-body {
@@ -1643,8 +1655,13 @@
   border-radius: 16px;
   transition: outline-color 0.4s ease;
 }
+.et-user-clamp-root {
+  position: relative;
+  width: 100%;
+}
 .et-user-clamp-wrap {
   position: relative;
+  padding: 10px 14px;
 }
 .et-body-segments {
   white-space: pre-wrap;
@@ -1654,89 +1671,127 @@
   margin: 0 4px;
   vertical-align: middle;
 }
-.et-user-clamp-wrap.is-animatable {
-  overflow: hidden;
-  transition: max-height 0.34s cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: max-height;
-}
 .et-user-clamp-wrap.is-collapsed {
-  max-height: 210px;
+  max-height: clamp(180px, 32dvh, 320px);
   overflow: hidden;
 }
-.et-user-fade {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 52px;
-  background: linear-gradient(to bottom, transparent, var(--et-user-bubble-bg));
-  pointer-events: none;
-  opacity: 1;
-  transition: opacity 0.26s ease;
+.et-user-clamp-wrap.is-faded {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 88px),
+    rgba(0, 0, 0, 0.86) calc(100% - 62px),
+    rgba(0, 0, 0, 0.45) calc(100% - 35px),
+    rgba(0, 0, 0, 0.1) calc(100% - 13px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 88px),
+    rgba(0, 0, 0, 0.86) calc(100% - 62px),
+    rgba(0, 0, 0, 0.45) calc(100% - 35px),
+    rgba(0, 0, 0, 0.1) calc(100% - 13px),
+    transparent 100%
+  );
 }
-.et-user-fade.is-hidden {
-  opacity: 0;
+.et-user-clamp-wrap.is-expanded-scroll {
+  max-height: max(280px, 56dvh);
+  overflow-y: auto;
+}
+.et-user-message-text.has-toggle-reserve {
+  padding-bottom: 40px;
 }
 .et-user-expand-chevron {
-  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
   flex-shrink: 0;
 }
 .et-user-expand-chevron.is-expanded {
   transform: rotate(180deg);
 }
-.et-app .et-user-expand-btn {
-  width: 100%;
+/* 底部中央同色系悬浮展开/收起胶囊（对齐安卓端 UserBubbleToggle） */
+.et-app .et-user-toggle-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
   height: 28px;
-  margin-top: 4px;
-  padding: 0 10px;
+  padding: 0 8px 0 12px;
   border-radius: 999px;
   font-size: 12px;
-  color: var(--muted);
-  justify-content: center;
-  gap: 4px;
-  background: transparent !important;
-  background-color: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-  transition: color 0.16s ease;
+  font-weight: var(--q-weight-medium);
+  color: color-mix(in srgb, var(--et-user-bubble-fg) 78%, transparent);
+  background: color-mix(in srgb, var(--et-user-bubble-bg) 90%, #FFFFFF 10%) !important;
+  border: 0.5px solid color-mix(in srgb, var(--et-user-bubble-fg) 14%, transparent) !important;
+  gap: 2px;
+  z-index: 2;
+  transition: transform 120ms ease, color 160ms ease, background-color 160ms ease;
 }
-.et-app .et-user-expand-btn:hover:not(:disabled) {
-  background: transparent !important;
-  background-color: transparent !important;
-  color: var(--fg) !important;
+:root[data-theme='light'] .et-app .et-user-toggle-pill {
+  background: color-mix(in srgb, var(--et-user-bubble-bg) 95%, #000000 5%) !important;
+  border-color: color-mix(in srgb, var(--et-user-bubble-fg) 8%, transparent) !important;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .et-app .et-user-toggle-pill {
+    background: color-mix(in srgb, var(--et-user-bubble-bg) 95%, #000000 5%) !important;
+    border-color: color-mix(in srgb, var(--et-user-bubble-fg) 8%, transparent) !important;
+  }
+}
+.et-app .et-user-toggle-pill:hover:not(:disabled) {
+  color: var(--et-user-bubble-fg) !important;
+  text-shadow: none;
+}
+.et-app .et-user-toggle-pill:active:not(:disabled) {
+  transform: translateX(-50%) scale(0.94);
 }
 .et-assistant-body {
   width: 100%;
   max-width: 100%;
 }
+.et-incomplete-badge {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
 .et-message-text {
-  font-size: 15px;
-  line-height: 1.68;
+  font-size: 16px;
+  line-height: 26px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   tab-size: 2;
 }
+.et-top-anchor-reserve {
+  width: 100%;
+  flex-shrink: 0;
+  pointer-events: none;
+}
 .et-message-tools {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  color: var(--muted);
+  gap: 0;
+  margin-top: 2px;
+  margin-left: -6px;
+  color: color-mix(in srgb, var(--fg) 60%, transparent);
   position: relative;
 }
+/* 用户消息操作条悬浮于气泡右下角，不占用常规文档流高度，彻底消除消息间空白黑洞 */
 .et-message.from-user .et-message-tools {
+  position: absolute;
+  top: calc(100% + 1px);
+  right: 0;
+  z-index: 6;
   justify-content: flex-end;
-  margin-top: 0;
-  padding-top: 8px;
-  height: 44px;
+  margin: 0;
+  padding: 0;
+  height: 30px;
   width: fit-content;
-  margin-left: auto;
+  gap: 2px;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
   transition: opacity 0.16s ease, visibility 0s linear 0.16s;
 }
-.et-message.from-user .et-user-bubble:hover ~ .et-message-tools,
+.et-message.from-user:hover .et-message-tools,
 .et-message.from-user .et-message-tools:hover,
 .et-message.from-user:has(.et-message-tools :focus-visible) .et-message-tools {
   opacity: 1;
@@ -1744,13 +1799,12 @@
   pointer-events: auto;
   transition: opacity 0.16s ease, visibility 0s;
 }
-.et-app .et-msg-circle-btn,
-.et-app .et-msg-circle-btn.is-user-btn {
+.et-app .et-msg-circle-btn {
   width: 36px;
   height: 36px;
   border-radius: 50%;
   padding: 0;
-  color: var(--muted);
+  color: color-mix(in srgb, var(--fg) 60%, transparent);
   background: transparent !important;
   background-color: transparent !important;
   border: none !important;
@@ -1760,6 +1814,10 @@
   justify-content: center;
   flex-shrink: 0;
   transition: color 0.16s ease;
+}
+.et-app .et-msg-circle-btn.is-user-btn {
+  width: 28px;
+  height: 28px;
 }
 .et-app .et-msg-circle-btn:hover:not(:disabled),
 .et-app .et-msg-circle-btn.is-user-btn:hover:not(:disabled) {
@@ -1773,7 +1831,7 @@
   height: 36px;
   border-radius: 50%;
   padding: 0;
-  color: var(--muted);
+  color: color-mix(in srgb, var(--fg) 60%, transparent);
   background: transparent !important;
   background-color: transparent !important;
   border: none !important;
@@ -1791,8 +1849,8 @@
   color: var(--fg) !important;
 }
 .et-context-ring-svg {
-  width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
   transform: rotate(-90deg);
   display: block;
 }
@@ -1801,33 +1859,128 @@
   padding: 16px 18px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 .et-context-stat-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   font-size: var(--q-text-xs);
-  color: var(--muted);
+  color: color-mix(in srgb, var(--fg) 62%, transparent);
 }
 .et-context-stat-row strong {
   color: var(--fg);
   font-weight: var(--q-weight-semibold);
 }
+.et-context-compact-total {
+  font-size: 16px;
+  font-weight: var(--q-weight-semibold);
+}
+.et-context-section-label {
+  font-size: 12px;
+  color: color-mix(in srgb, var(--fg) 62%, transparent);
+  margin-top: 4px;
+}
+.et-context-dir-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.et-context-dir-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.et-context-dir-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.et-context-dir-icon.is-input {
+  background: rgba(16, 163, 127, 0.12);
+  color: #10A37F;
+}
+.et-context-dir-icon.is-output {
+  background: rgba(109, 91, 208, 0.12);
+  color: #6D5BD0;
+}
+.et-context-dir-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.et-context-dir-text small {
+  font-size: 11px;
+  color: color-mix(in srgb, var(--fg) 55%, transparent);
+  line-height: 1.3;
+}
+.et-context-dir-text strong {
+  font-size: 14px;
+  font-weight: var(--q-weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+.et-context-divider {
+  height: 1px;
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  margin: 4px 0;
+}
+.et-context-window-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.et-context-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.et-context-metric small {
+  font-size: 11px;
+  color: color-mix(in srgb, var(--fg) 55%, transparent);
+}
+.et-context-metric strong {
+  font-size: 15px;
+  font-weight: var(--q-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+.et-context-progress-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  overflow: hidden;
+  margin-top: 2px;
+}
+.et-context-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 220ms ease;
+}
+.et-context-meta-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: color-mix(in srgb, var(--fg) 52%, transparent);
+  padding-top: 2px;
+}
 
-
-
-
-
-/* ==================== AI 思考与工具执行过程 ==================== */
+/* ==================== AI 思考与工具执行过程（1:1 对齐安卓端 ChatLoadingComponents & ThinkingUI） ==================== */
 .et-shimmer-text {
   background: linear-gradient(
     90deg,
-    var(--muted) 0%,
-    var(--muted) 35%,
-    var(--fg) 50%,
-    var(--muted) 65%,
-    var(--muted) 100%
+    color-mix(in srgb, var(--et-reasoning-text) 58%, transparent) 0%,
+    color-mix(in srgb, var(--et-reasoning-text) 58%, transparent) 34%,
+    color-mix(in srgb, var(--fg) 98%, transparent) 50%,
+    color-mix(in srgb, var(--et-reasoning-text) 58%, transparent) 66%,
+    color-mix(in srgb, var(--et-reasoning-text) 58%, transparent) 100%
   );
   background-size: 220% 100%;
   -webkit-background-clip: text;
@@ -1840,31 +1993,57 @@
   100% { background-position: -100% 0; }
 }
 .et-loading-stage {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 2px 6px;
-  font-size: var(--q-text-xs);
-  font-weight: var(--q-weight-medium);
-  color: var(--muted);
+  gap: 12px;
+  height: 34px;
+  padding: 0 12px 0 6px;
+  background: transparent;
 }
 .et-breathing-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--muted);
+  background: var(--fg);
   flex-shrink: 0;
-  animation: et-dot-breathe 1.6s ease-in-out infinite;
+  animation: et-dot-breathe 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite alternate;
 }
 @keyframes et-dot-breathe {
-  0%, 100% { opacity: 0.45; transform: scale(0.88); }
-  50% { opacity: 0.95; transform: scale(1.12); }
+  0% { opacity: 0.18; }
+  100% { opacity: 0.52; }
+}
+.et-loading-stage-text {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: var(--q-weight-regular);
+  color: color-mix(in srgb, var(--fg) 92%, transparent);
+}
+.et-loading-stage-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.et-loading-stage-sep {
+  flex-shrink: 0;
+}
+.et-loading-stage-elapsed {
+  display: inline-block;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  animation: et-elapsed-tick 240ms cubic-bezier(0.2, 0, 0, 1);
+}
+@keyframes et-elapsed-tick {
+  0% { opacity: 0; transform: translateY(5px) scale(0.985); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
 }
 .et-exec-chain {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  margin: 2px 0 8px;
+  margin: 0 0 6px;
   max-width: 100%;
 }
 .et-exec-header-row {
@@ -1876,12 +2055,14 @@
 .et-app .et-exec-header {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 6px 4px 0;
+  gap: 6px;
+  min-height: 24px;
+  padding: 2px 4px 2px 0;
   border-radius: 8px;
-  font-size: var(--q-text-xs);
+  font-size: 14px;
+  line-height: 20px;
   font-weight: var(--q-weight-medium);
-  color: var(--muted);
+  color: var(--et-reasoning-text);
   background: transparent !important;
   background-color: transparent !important;
   border: none !important;
@@ -1894,19 +2075,19 @@
   color: var(--fg) !important;
 }
 .et-exec-chevron {
-  transition: transform 0.28s cubic-bezier(0.2, 0, 0, 1);
-  color: var(--muted);
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  color: color-mix(in srgb, var(--fg) 72%, transparent);
   flex-shrink: 0;
   transform: rotate(-90deg);
 }
 .et-exec-chevron.is-expanded {
   transform: rotate(0deg);
 }
-/* 思考与执行过程展开/收起平滑高度动效（对齐安卓端 AnimatedVisibility） */
+/* 思考与执行过程展开/收起平滑高度动效（对齐安卓端 AnimatedVisibility 240ms/280ms） */
 .et-exec-collapsible {
   display: grid;
   grid-template-rows: 0fr;
-  transition: grid-template-rows 0.3s cubic-bezier(0.2, 0, 0, 1), opacity 0.24s ease;
+  transition: grid-template-rows 0.26s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.16s ease;
   opacity: 0;
   width: 100%;
 }
@@ -1928,19 +2109,15 @@
 .et-exec-commentary {
   width: 100%;
   padding: 2px 0;
-  font-size: var(--q-text-base);
-  line-height: 1.6;
   color: var(--fg);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
   cursor: pointer;
 }
 .et-reasoning-preview-card {
   width: 100%;
   padding: 6px 10px;
-  border-radius: 12px;
-  font-size: var(--q-text-sm);
-  line-height: 1.5;
+  border-radius: 0;
+  font-size: 14px;
+  line-height: 20px;
   color: var(--muted);
   background: transparent !important;
   background-color: transparent !important;
@@ -1955,7 +2132,14 @@
   transition: color 0.16s ease;
 }
 :root[data-theme='light'] .et-reasoning-preview-card {
-  background: rgba(15, 23, 42, 0.035) !important;
+  border-radius: 12px;
+  background: rgba(244, 244, 246, 0.72) !important;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .et-reasoning-preview-card {
+    border-radius: 12px;
+    background: rgba(244, 244, 246, 0.72) !important;
+  }
 }
 .et-reasoning-preview-card:hover {
   color: var(--fg) !important;
@@ -2021,7 +2205,7 @@
   cursor: pointer;
 }
 
-/* 完整执行时间线弹窗 */
+/* 完整执行时间线弹窗（对齐安卓端 ReasoningBottomSheet & ThinkingExecutionTimeline） */
 .et-timeline-dialog {
   width: min(580px, 94vw);
   max-height: 86dvh;
@@ -2031,11 +2215,80 @@
   border: 1px solid var(--et-dialog-border);
   border-radius: var(--dialog-radius);
   box-shadow: var(--et-dialog-shadow);
-  padding: 24px 26px;
-  gap: 16px;
+  padding: 18px 22px 20px;
+  gap: 10px;
   overflow: hidden;
   animation: et-pop-in 0.18s cubic-bezier(0.2, 0, 0, 1);
 }
+.et-timeline-sheet-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+}
+.et-timeline-sheet-title-wrap {
+  text-align: center;
+}
+.et-timeline-sheet-title-wrap h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: var(--q-weight-semibold);
+  color: var(--fg);
+}
+.et-timeline-sheet-title-wrap p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.et-app .et-timeline-close-btn {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--fg) 8%, transparent) !important;
+  color: var(--muted);
+}
+.et-app .et-timeline-close-btn:hover:not(:disabled) {
+  color: var(--fg);
+  text-shadow: none;
+}
+.et-app .et-timeline-close-btn:active:not(:disabled) {
+  transform: translateY(-50%) scale(0.93);
+}
+.et-timeline-chevron {
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  color: color-mix(in srgb, var(--fg) 72%, transparent);
+  flex-shrink: 0;
+}
+.et-timeline-chevron.is-expanded {
+  transform: rotate(180deg);
+}
+.et-timeline-marker.is-active svg {
+  animation: et-timeline-pulse 1.2s ease-in-out infinite alternate;
+}
+@keyframes et-timeline-pulse {
+  0% { transform: scale(0.94); }
+  100% { transform: scale(1.06); }
+}
+.et-timeline-detail-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.et-timeline-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.et-timeline-status-dot.is-done { background: #00A86B; }
+.et-timeline-status-dot.is-running { background: #F06A00; }
+.et-timeline-status-dot.is-error { background: #E5484D; }
 .et-timeline-scroll {
   overflow-y: auto;
   flex: 1;
@@ -2135,20 +2388,27 @@
   flex-wrap: wrap;
   gap: 6px;
 }
-.et-app .et-capsule-label {
+.et-app .et-capsule-label,
+span.et-capsule-label {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
+  gap: 7px;
+  padding: 6px 11px;
   border-radius: 999px;
-  background: var(--et-timeline-capsule-bg);
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  border: 0.75px solid color-mix(in srgb, var(--fg) 14%, transparent);
   font-size: 12px;
   line-height: 16px;
-  font-weight: var(--q-weight-medium);
-  color: var(--fg);
-  max-width: 100%;
+  font-weight: var(--q-weight-regular);
+  color: var(--muted);
+  max-width: min(280px, 100%);
 }
+.et-capsule-label.is-search .et-capsule-icon { color: #2563EB; }
+.et-capsule-label.is-web .et-capsule-icon { color: #00A86B; }
+.et-capsule-label.is-tool .et-capsule-icon { color: #F06A00; }
+.et-capsule-label.is-agent .et-capsule-icon { color: #00897B; }
 .et-app .et-capsule-label:hover:not(:disabled) {
+  color: var(--fg);
   text-shadow: none;
 }
 .et-capsule-label span {
@@ -2235,18 +2495,18 @@
   white-space: nowrap;
 }
 
-/* ==================== 网页来源胶囊按钮与弹窗 ==================== */
+/* ==================== 网页来源胶囊按钮与弹窗（对齐安卓端 ChatSourcesComponents.kt） ==================== */
 .et-app .et-sources-pill {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  margin-top: 12px;
-  padding: 7px 14px 7px 10px;
+  gap: 8px;
+  margin: 2px 0 8px;
+  padding: 7px 12px 7px 10px;
   border-radius: 24px;
   background: var(--et-sources-bg);
   border: 1px solid var(--et-sources-border);
-  font-size: var(--q-text-xs);
-  font-weight: var(--q-weight-semibold);
+  font-size: 14px;
+  font-weight: var(--q-weight-bold);
   color: var(--fg);
 }
 .et-app .et-sources-pill:hover:not(:disabled) {
@@ -2257,11 +2517,10 @@
   align-items: center;
 }
 .et-sources-favicon {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   background: var(--surface);
-  border: 1.5px solid var(--et-sources-bg);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2269,11 +2528,11 @@
   flex-shrink: 0;
 }
 .et-sources-favicon + .et-sources-favicon {
-  margin-left: -8px;
+  margin-left: -10px;
 }
 .et-sources-favicon img {
-  width: 14px;
-  height: 14px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   object-fit: contain;
 }
@@ -2553,10 +2812,56 @@
 /* ==================== 附件与预览 ==================== */
 .et-attachments {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   align-items: flex-start;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 8px;
+  max-width: 100%;
+}
+.et-attachments.is-user-side {
+  margin-top: 0;
+  margin-bottom: 6px;
+  align-items: flex-end;
+}
+.et-user-image-strip {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+  height: 100px;
+}
+.et-user-image-thumb {
+  height: 100px;
+  min-width: 56px;
+  max-width: 160px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--fg) 45%, transparent);
+  background: var(--surface);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.et-user-image-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
+  display: block;
+}
+.et-ai-image-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(520px, 100%);
+}
+.et-attachment-files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: inherit;
+  gap: 8px;
 }
 .et-attachment-item {
   display: inline-flex;
@@ -4292,7 +4597,7 @@
   .et-topbar { height: 60px; padding: 0 14px; }
   .et-sync-status span { display: none; }
   .et-messages { padding: 74px 16px 124px; }
-  .et-user-bubble { max-width: 86%; }
+  .et-user-column { max-width: 85%; }
   .et-composer-wrap { padding: 20px 12px 12px; }
   .et-draft-files { padding-left: 0; }
   .et-modal-backdrop { padding: 12px; }
@@ -4323,7 +4628,7 @@
   .et-parameter-grid { grid-template-columns: 1fr; }
   .et-ratio-grid { grid-template-columns: 1fr; }
   .et-api-card-meta { padding-left: 0; }
-  .et-message.from-user .et-message-tools { opacity: 0.85; }
+  .et-message.from-user .et-message-tools { position: static; margin-top: 2px; opacity: 0.78; visibility: visible; pointer-events: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
   .et-app * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
@@ -5132,9 +5437,9 @@
 .et-markdown {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  font-size: 15.5px;
-  line-height: 1.65;
+  gap: 14px;
+  font-size: 16px;
+  line-height: 26px;
   white-space: normal;
   overflow-wrap: anywhere;
 }

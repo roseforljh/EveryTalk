@@ -79,11 +79,19 @@ describe('正文文件链接', () => {
       deleted: false,
       payload: { name: 'history.et', resourceDigest: 'abc' },
     }
+    const namedArchiveFile: StoredRecord = {
+      id: 'arc-named',
+      key: 'attachments:arc-named',
+      entity: 'attachments',
+      deleted: false,
+      payload: { name: '完整历史', mime: 'application/octet-stream' },
+    }
     expect(isUserVisibleAttachment(mediaFile)).toBe(true)
     expect(isUserVisibleAttachment(archiveFile)).toBe(false)
     expect(isUserVisibleAttachment(toolFile)).toBe(false)
     expect(isUserVisibleAttachment(legacyToolFile)).toBe(false)
     expect(isUserVisibleAttachment(legacyArchiveFile)).toBe(false)
+    expect(isUserVisibleAttachment(namedArchiveFile)).toBe(false)
     expect(messageFileParts('查看 tool-result.et', [toolFile, legacyToolFile]).some(part => part.attachment)).toBe(false)
 
     const html = renderToStaticMarkup(createElement(MessageFileLink, { attachment: mediaFile, onSave: async () => {} }))

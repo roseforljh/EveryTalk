@@ -30,4 +30,13 @@ export default {
     NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL ?? properties.get('EVERYTALK_SYNC_BASE_URL') ?? '',
   },
   images: { formats: ['image/avif', 'image/webp'], remotePatterns: [{ protocol: 'https', hostname: 'qone.kuz7.com' }] },
+  async headers() {
+    return [
+      {
+        // /chat 壳页禁止浏览器与 CDN 长期缓存，避免发版后仍加载旧 chunk（如已移除的“完整历史”按钮）。
+        source: '/chat',
+        headers: [{ key: 'Cache-Control', value: 'no-store, no-cache, must-revalidate' }],
+      },
+    ]
+  },
 }

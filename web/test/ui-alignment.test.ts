@@ -183,6 +183,20 @@ describe('Web 与安卓 UI 对齐核心模块', () => {
     expect(settingsSrc).not.toContain('Docker 容器隔离')
   })
 
+  it('聊天页配置防缓存且全流程交互组件对齐安卓端规范，不再渲染完整历史按钮', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const chatPageSrc = fs.readFileSync(path.join(process.cwd(), 'app', 'chat', 'page.tsx'), 'utf8')
+    const nextConfigSrc = fs.readFileSync(path.join(process.cwd(), 'next.config.mjs'), 'utf8')
+    const workspaceSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'Workspace.tsx'), 'utf8')
+    expect(chatPageSrc).toContain("dynamic = 'force-dynamic'")
+    expect(nextConfigSrc).toContain('no-store')
+    expect(workspaceSrc).not.toContain('完整历史')
+    expect(workspaceSrc).toContain('LoadingStageIndicator')
+    expect(workspaceSrc).toContain('et-user-toggle-pill')
+    expect(workspaceSrc).toContain('et-context-dir-grid')
+  })
+
   it('ConversationSearchPane 可跨标题与消息提取高亮摘要并聚合命中次数', async () => {
     const { buildConversationSearchResults } = await import('../src/ConversationSearchPane')
     const sessions = [

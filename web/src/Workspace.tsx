@@ -313,64 +313,90 @@ function AndroidLoadingRing({ size = 18, strokeWidth = 2.2 }: { size?: number; s
 }
 
 /**
- * 用户长消息气泡平滑展开/收起容器（对齐安卓端 animateContentSize 与底部渐变遮罩动效）。
- * 实时测量内容真实高度并通过显式 max-height 像素值驱动 CSS 过渡动画。
+ * 对齐安卓端 ChatLoadingComponents.kt 的 LoadingStageIndicator：
+ * 34px 透明行 + 左侧 6px 单色呼吸点（透明度 0.18 ↔ 0.52 往返）+ 单行状态文字 + · + 竖向滑入秒表。
+ */
+function LoadingStageIndicator({ text, elapsedSeconds }: { text: string; elapsedSeconds: number }) {
+  const label = text.trim() || '等待首个响应'
+  return (
+    <div className="et-loading-stage" role="status" aria-live="polite">
+      <span className="et-breathing-dot" aria-hidden="true" />
+      <span className="et-loading-stage-text">
+        <span className="et-loading-stage-label">{label}</span>
+        <span className="et-loading-stage-sep" aria-hidden="true"> · </span>
+        <span key={elapsedSeconds} className="et-loading-stage-elapsed">{`${elapsedSeconds}s`}</span>
+      </span>
+    </div>
+  )
+}
+
+/**
+ * 用户长消息气泡平滑展开/收起容器（1:1 对齐安卓端 BubbleContentTypes.kt 的 UserOrErrorMessageContent + UserBubbleToggle）。
+ * 收起态按视口 32% 限高并配合底部 88px 透明度渐隐遮罩；展开态按 56% 限高允许气泡内滚动，
+ * 底部中央悬浮同色系圆角胶囊（展开 / 收起），不再在气泡外附加整行按钮。
  */
 function UserBubbleClamp({
-  isLong,
   expanded,
   onToggle,
   children,
 }: {
-  isLong: boolean
   expanded: boolean
   onToggle: () => void
   children: React.ReactNode
 }) {
-  const innerRef = useRef<HTMLDivElement>(null)
-  const [contentHeight, setContentHeight] = useState(520)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const [hasOverflow, setHasOverflow] = useState(false)
 
   useLayoutEffect(() => {
-    const el = innerRef.current
-    if (!el || !isLong) return
+    const contentEl = contentRef.current
+    if (!contentEl) return
     const measure = () => {
-      const next = el.scrollHeight
-      if (next > 0) setContentHeight(next)
+      const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800
+      const collapsedLimit = Math.min(Math.max(Math.round(viewportH * 0.32), 180), 320)
+      setHasOverflow(contentEl.scrollHeight > collapsedLimit + 4)
     }
     measure()
     if (typeof ResizeObserver !== 'undefined') {
       const observer = new ResizeObserver(measure)
-      observer.observe(el)
+      observer.observe(contentEl)
       return () => observer.disconnect()
     }
-  }, [isLong, expanded, children])
+  }, [children])
 
-  if (!isLong) {
-    return (
-      <div className="et-user-clamp-wrap">
-        <div className="et-message-text">{children}</div>
-      </div>
-    )
-  }
+  useEffect(() => {
+    if (!expanded && scrollRef.current) {
+      scrollRef.current.scrollTo({ top: 0, behavior: 'smooth' })
+    }
+  }, [expanded])
 
-  const targetMaxHeight = expanded ? `${Math.max(contentHeight + 12, 240)}px` : '210px'
+  const showToggle = hasOverflow || expanded
 
   return (
-    <>
+    <div className={`et-user-clamp-root${showToggle ? ' has-toggle' : ''}${expanded ? ' is-expanded' : ''}`}>
       <div
-        className={`et-user-clamp-wrap is-animatable ${expanded ? 'is-expanded' : 'is-collapsed'}`}
-        style={{ maxHeight: targetMaxHeight }}
+        ref={scrollRef}
+        className={`et-user-clamp-wrap${hasOverflow && !expanded ? ' is-collapsed is-faded' : ''}${expanded && hasOverflow ? ' is-expanded-scroll' : ''}`}
       >
-        <div ref={innerRef} className="et-message-text">
+        <div
+          ref={contentRef}
+          className={`et-message-text et-user-message-text${expanded && showToggle ? ' has-toggle-reserve' : ''}`}
+        >
           {children}
         </div>
-        <div className={`et-user-fade ${expanded ? 'is-hidden' : ''}`} aria-hidden="true" />
       </div>
-      <button type="button" className="et-user-expand-btn" onClick={onToggle}>
-        <span>{expanded ? '收起' : '展开全文'}</span>
-        <ChevronDown size={14} className={`et-user-expand-chevron ${expanded ? 'is-expanded' : ''}`} />
-      </button>
-    </>
+      {showToggle && (
+        <button
+          type="button"
+          className="et-user-toggle-pill"
+          aria-expanded={expanded}
+          onClick={onToggle}
+        >
+          <span>{expanded ? '收起' : '展开'}</span>
+          <ChevronDown size={14} className={`et-user-expand-chevron ${expanded ? 'is-expanded' : ''}`} />
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -468,18 +494,45 @@ const IMAGE_RATIO_OPTIONS: Array<{ ratio: string; label: string; size2k: string;
 ]
 
 /**
- * 清理思考内容的 Markdown 符号，用于与安卓端 ThinkingUI.kt 一致的 3 行纯文本思考预览卡。
+ * 清理思考内容的 Markdown 符号并提取最新预览片段（对齐安卓端 ThinkingUI.kt 的 LatestReasoningPreviewText）。
+ * ponytail: 按末尾字符与行窗口近似最新三行，避免每次流式字符到达重测全文排版。
  */
 function stripMarkdownToPlainPreview(raw: string): string {
-  return raw
+  const tail = raw.length > 2000 ? raw.slice(-2000) : raw
+  const cleaned = tail
     .replace(/```[\s\S]*?(?:```|$)/g, '[代码片段]')
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+[.)]\s+/gm, '')
     .replace(/^\s*>\s+/gm, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/[*_`~]/g, '')
     .replace(/\n{2,}/g, '\n')
     .trim()
+  const lines = cleaned.split('\n').map(line => line.trim()).filter(Boolean)
+  const latestLines = lines.slice(-3).join('\n')
+  if (latestLines.length <= 240) return latestLines
+  return `…${latestLines.slice(-239).trimStart()}`
+}
+
+/** 对齐安卓端 AiContextUsagePopup.kt 的颜色平滑插值：<=50% 绿→琥珀，>50% 琥珀→红。 */
+function resolveContextUsageColor(fraction: number): string {
+  const p = Math.max(0, Math.min(1, fraction))
+  const lerp = (a: [number, number, number], b: [number, number, number], t: number) =>
+    `rgb(${Math.round(a[0] + (b[0] - a[0]) * t)}, ${Math.round(a[1] + (b[1] - a[1]) * t)}, ${Math.round(a[2] + (b[2] - a[2]) * t)})`
+  const green: [number, number, number] = [34, 197, 94]
+  const amber: [number, number, number] = [245, 158, 11]
+  const red: [number, number, number] = [239, 68, 68]
+  return p <= 0.5 ? lerp(green, amber, p * 2) : lerp(amber, red, (p - 0.5) * 2)
+}
+
+/** 对齐安卓端 formatCompactUsageTokens：会话累计 token 保留一位小数缩写。 */
+function formatCompactUsageTokens(tokens: number): string {
+  const value = Math.max(0, Math.round(tokens))
+  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B`
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, '')}K`
+  return String(value)
 }
 
 /**
@@ -504,24 +557,18 @@ function siteFaviconUrl(url: string): string {
  */
 function ContextUsageRing({ fraction, hasData }: { fraction: number; hasData: boolean }) {
   const stroke = 2
-  const radius = 7
+  const radius = 6.5
   const circumference = 2 * Math.PI * radius
   const p = Math.max(0, Math.min(1, fraction))
   const strokeDashoffset = circumference * (1 - p)
-  const color = !hasData
-    ? 'rgba(255, 255, 255, 0.32)'
-    : p <= 0.5
-      ? '#22C55E'
-      : p <= 0.8
-        ? '#F59E0B'
-        : '#EF4444'
+  const color = !hasData ? 'currentColor' : resolveContextUsageColor(p)
   return (
-    <svg className="et-context-ring-svg" viewBox="0 0 18 18" aria-hidden="true">
-      <circle cx="9" cy="9" r={radius} fill="none" stroke="currentColor" strokeWidth={stroke} opacity={0.16} />
+    <svg className="et-context-ring-svg" viewBox="0 0 17 17" aria-hidden="true">
+      <circle cx="8.5" cy="8.5" r={radius} fill="none" stroke="currentColor" strokeWidth={stroke} opacity={0.14} />
       {hasData && p > 0 && (
         <circle
-          cx="9"
-          cy="9"
+          cx="8.5"
+          cy="8.5"
           r={radius}
           fill="none"
           stroke={color}
@@ -613,6 +660,7 @@ function ThinkingExecutionBlock({
   durationMs,
   isError,
   onOpenTimeline,
+  onOpenFullscreen,
 }: {
   reasoning: string
   steps: ExecutionStepItem[]
@@ -624,6 +672,7 @@ function ThinkingExecutionBlock({
   durationMs?: number
   isError?: boolean
   onOpenTimeline: () => void
+  onOpenFullscreen?: (req: FullscreenCodeRequest) => void
 }) {
   const shouldAutoExpand = isStreaming && !hasMainText
   const [manualExpanded, setManualExpanded] = useState<boolean | undefined>(undefined)
@@ -671,7 +720,7 @@ function ThinkingExecutionBlock({
           }}
         >
           <span className={isStreaming && !hasMainText ? 'et-shimmer-text' : ''}>{headerLabel}</span>
-          {expandable && <ChevronDown size={15} className={`et-exec-chevron ${expanded ? 'is-expanded' : ''}`} />}
+          {expandable && <ChevronDown size={17} className={`et-exec-chevron ${expanded ? 'is-expanded' : ''}`} />}
         </button>
       </div>
 
@@ -689,12 +738,14 @@ function ThinkingExecutionBlock({
                         title="点击查看完整思考与执行时间线"
                         onClick={onOpenTimeline}
                       >
-                        {section.text}
+                        <MarkdownContent
+                          text={section.text}
+                          onOpenFullscreen={onOpenFullscreen ?? (() => {})}
+                        />
                       </div>
                     )
                   }
-                  const lines = stripMarkdownToPlainPreview(section.text).split('\n').filter(Boolean)
-                  const preview = lines.slice(-3).join('\n')
+                  const preview = stripMarkdownToPlainPreview(section.text)
                   if (!preview) return null
                   return (
                     <div
@@ -776,23 +827,31 @@ function ExecutionTimelineModal({
     -1,
   )
   const showStandaloneSources = searchResults.length > 0 && sourceItemIndex < 0
+  const pendingStepIndex = orderedItems.findIndex(item => item.kind === 'step' && !item.entry.step.completed)
+  const distinctSources = useMemo(() => {
+    const seen = new Set<string>()
+    return searchResults.filter(item => {
+      const key = extractHost(item.url) || item.url
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+  }, [searchResults])
+  const visibleSources = distinctSources.slice(0, 5)
+  const remainingSourcesCount = Math.max(0, distinctSources.length - visibleSources.length)
 
   return (
     <div className="et-modal-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
-      <section role="dialog" aria-modal="true" aria-label="思考与执行过程" className="et-timeline-dialog">
-        <div className="et-dialog-header">
-          <div>
-            <h3>思考与执行时间线</h3>
-            <p>
-              {durationText
-                ? `总耗时 ${durationText}`
-                : isStreaming
-                  ? '正在实时执行中'
-                  : '完整推理与工具调用记录'}
-            </p>
+      <section role="dialog" aria-modal="true" aria-label="思考与执行" className="et-timeline-dialog">
+        <div className="et-timeline-sheet-header">
+          <div className="et-timeline-sheet-title-wrap">
+            <h3>思考与执行</h3>
+            {(durationText || isStreaming) && (
+              <p>{durationText ? `耗时 ${durationText}` : '正在实时执行中'}</p>
+            )}
           </div>
-          <button type="button" className="et-msg-circle-btn" aria-label="关闭时间线" onClick={onClose}>
-            <X size={18} />
+          <button type="button" className="et-timeline-close-btn" aria-label="关闭时间线" onClick={onClose}>
+            <X size={16} />
           </button>
         </div>
 
@@ -802,12 +861,13 @@ function ExecutionTimelineModal({
               const isFirst = itemIndex === 0
               if (item.kind === 'reasoning' || item.kind === 'commentary') {
                 const isExpanded = collapsedReasoning[itemIndex] !== true
+                const isNodeActive = Boolean(isStreaming && item.kind === 'reasoning' && pendingStepIndex < 0 && itemIndex === orderedItems.length - 1)
                 return (
                   <div key={`nar-${itemIndex}`} className="et-timeline-node">
                     <div className="et-timeline-track">
                       <span className={`et-timeline-line is-top ${isFirst ? 'is-hidden' : ''}`} />
-                      <span className={`et-timeline-marker ${item.kind === 'reasoning' ? 'is-thinking' : 'is-commentary'}`}>
-                        <Sparkles size={12} />
+                      <span className={`et-timeline-marker ${item.kind === 'reasoning' ? 'is-thinking' : 'is-commentary'}${isNodeActive ? ' is-active' : ''}`}>
+                        <Sparkles size={14} />
                       </span>
                       <span className="et-timeline-line is-bottom" />
                     </div>
@@ -817,12 +877,14 @@ function ExecutionTimelineModal({
                         className="et-timeline-node-toggle"
                         onClick={() => setCollapsedReasoning(prev => ({ ...prev, [itemIndex]: isExpanded }))}
                       >
-                        <span className="et-timeline-title">思考过程</span>
-                        <ChevronDown size={14} className={`et-exec-chevron ${isExpanded ? 'is-expanded' : ''}`} />
+                        <span className={`et-timeline-title${isNodeActive ? ' et-shimmer-text' : ''}`}>思考过程</span>
+                        <ChevronDown size={15} className={`et-timeline-chevron ${isExpanded ? 'is-expanded' : ''}`} />
                       </button>
                       {isExpanded && (
                         <div className="et-timeline-reasoning-card">
-                          <div className="et-timeline-reasoning">{item.text}</div>
+                          <div className="et-timeline-reasoning">
+                            <MarkdownContent text={item.text} onOpenFullscreen={() => {}} />
+                          </div>
                         </div>
                       )}
                     </div>
@@ -833,6 +895,7 @@ function ExecutionTimelineModal({
               const { step, invocationCount } = item.entry
               const hasDetail = Boolean(step.detail || step.resultPreview)
               const isStepExpanded = expandedSteps[step.id] ?? Boolean(step.isError && hasDetail)
+              const isStepActive = Boolean(isStreaming && itemIndex === pendingStepIndex)
               const toggleStep = () => setExpandedSteps(prev => ({ ...prev, [step.id]: !isStepExpanded }))
               const markerClass = step.isError
                 ? 'is-error'
@@ -856,19 +919,19 @@ function ExecutionTimelineModal({
                 <div key={`${step.id}-${itemIndex}`} className="et-timeline-node">
                   <div className="et-timeline-track">
                     <span className={`et-timeline-line is-top ${isFirst ? 'is-hidden' : ''}`} />
-                    <span className={`et-timeline-marker ${markerClass}`}>
-                      <StepIcon size={12} />
+                    <span className={`et-timeline-marker ${markerClass}${isStepActive ? ' is-active' : ''}`}>
+                      <StepIcon size={14} />
                     </span>
                     <span className="et-timeline-line is-bottom" />
                   </div>
                   <div className="et-timeline-content">
                     {hasDetail ? (
                       <button type="button" className="et-timeline-node-toggle" onClick={toggleStep}>
-                        <span className="et-timeline-title">{step.title}</span>
-                        <ChevronDown size={14} className={`et-exec-chevron ${isStepExpanded ? 'is-expanded' : ''}`} />
+                        <span className={`et-timeline-title${isStepActive ? ' et-shimmer-text' : ''}`}>{step.title}</span>
+                        <ChevronDown size={15} className={`et-timeline-chevron ${isStepExpanded ? 'is-expanded' : ''}`} />
                       </button>
                     ) : (
-                      <div className="et-timeline-title">{step.title}</div>
+                      <div className={`et-timeline-title${isStepActive ? ' et-shimmer-text' : ''}`}>{step.title}</div>
                     )}
 
                     {step.labels.length > 0 && (
@@ -890,12 +953,12 @@ function ExecutionTimelineModal({
                               <button
                                 key={label}
                                 type="button"
-                                className="et-capsule-label"
+                                className={`et-capsule-label is-${step.type}`}
                                 onClick={() => hasDetail && toggleStep()}
                               >
-                                <StepIcon size={12} aria-hidden="true" />
+                                <StepIcon size={14} className="et-capsule-icon" aria-hidden="true" />
                                 <span>{displayToolLabel(label)}</span>
-                                {invocationCount > 1 && <em className="et-capsule-count">× {invocationCount}</em>}
+                                {invocationCount > 1 && <em className="et-capsule-count">x {invocationCount}</em>}
                               </button>
                             ))}
                       </div>
@@ -904,9 +967,12 @@ function ExecutionTimelineModal({
                     {isStepExpanded && hasDetail && (
                       <div className={`et-timeline-detail-card ${step.isError ? 'is-error' : ''}`}>
                         <div className="et-timeline-detail-meta">
-                          <span>{step.isError ? '执行失败' : step.completed ? '已完成' : '执行中'}</span>
+                          <span className="et-timeline-detail-status">
+                            <span className={`et-timeline-status-dot ${step.isError ? 'is-error' : step.completed ? 'is-done' : 'is-running'}`} />
+                            <span>{step.isError ? '执行失败' : step.completed ? '已完成' : '执行中'}</span>
+                          </span>
                           {step.durationMs && formatExecutionDuration(step.durationMs) && (
-                            <span>{formatExecutionDuration(step.durationMs)}</span>
+                            <span>{`耗时 ${formatExecutionDuration(step.durationMs)}`}</span>
                           )}
                         </div>
                         {step.detail && <pre className="et-timeline-detail-code">{step.detail}</pre>}
@@ -914,14 +980,17 @@ function ExecutionTimelineModal({
                       </div>
                     )}
 
-                    {itemIndex === sourceItemIndex && searchResults.length > 0 && (
+                    {itemIndex === sourceItemIndex && visibleSources.length > 0 && (
                       <div className="et-capsule-wrap">
-                        {searchResults.map(item => (
-                          <a key={item.url} href={item.url} target="_blank" rel="noreferrer" className="et-website-capsule">
-                            <img src={siteFaviconUrl(item.url)} alt="" loading="lazy" />
-                            <span>{extractHost(item.url)}</span>
+                        {visibleSources.map(src => (
+                          <a key={src.url} href={src.url} target="_blank" rel="noreferrer" className="et-website-capsule">
+                            <img src={siteFaviconUrl(src.url)} alt="" loading="lazy" />
+                            <span>{extractHost(src.url)}</span>
                           </a>
                         ))}
+                        {remainingSourcesCount > 0 && (
+                          <span className="et-capsule-label is-muted">{`+${remainingSourcesCount} 个来源`}</span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -934,19 +1003,22 @@ function ExecutionTimelineModal({
                 <div className="et-timeline-track">
                   <span className={`et-timeline-line is-top ${orderedItems.length === 0 ? 'is-hidden' : ''}`} />
                   <span className="et-timeline-marker is-web">
-                    <Globe size={12} />
+                    <Globe size={14} />
                   </span>
                   <span className="et-timeline-line is-bottom" />
                 </div>
                 <div className="et-timeline-content">
-                  <div className="et-timeline-title">查阅网站 ({searchResults.length})</div>
+                  <div className="et-timeline-title">查阅网站</div>
                   <div className="et-capsule-wrap">
-                    {searchResults.map(item => (
-                      <a key={item.url} href={item.url} target="_blank" rel="noreferrer" className="et-website-capsule">
-                        <img src={siteFaviconUrl(item.url)} alt="" loading="lazy" />
-                        <span>{extractHost(item.url)}</span>
+                    {visibleSources.map(src => (
+                      <a key={src.url} href={src.url} target="_blank" rel="noreferrer" className="et-website-capsule">
+                        <img src={siteFaviconUrl(src.url)} alt="" loading="lazy" />
+                        <span>{extractHost(src.url)}</span>
                       </a>
                     ))}
+                    {remainingSourcesCount > 0 && (
+                      <span className="et-capsule-label is-muted">{`+${remainingSourcesCount} 个来源`}</span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -955,13 +1027,13 @@ function ExecutionTimelineModal({
             <div className="et-timeline-node">
               <div className="et-timeline-track">
                 <span className={`et-timeline-line is-top ${orderedItems.length === 0 && !showStandaloneSources ? 'is-hidden' : ''}`} />
-                <span className={`et-timeline-marker ${isError ? 'is-error' : isStreaming ? 'is-thinking' : 'is-done'}`}>
-                  {isError ? <X size={13} /> : isStreaming ? <Sparkles size={12} /> : <CheckCircle2 size={13} />}
+                <span className={`et-timeline-marker ${isError ? 'is-error' : isStreaming ? 'is-thinking is-active' : 'is-done'}`}>
+                  {isError ? <X size={14} /> : isStreaming ? <Sparkles size={14} /> : <CheckCircle2 size={14} />}
                 </span>
                 <span className="et-timeline-line is-bottom is-hidden" />
               </div>
               <div className="et-timeline-content">
-                <div className="et-timeline-title">
+                <div className={`et-timeline-title${isStreaming ? ' et-shimmer-text' : ''}`}>
                   {isError ? '执行失败' : isStreaming ? activeStatus || '正在执行中…' : '完成'}
                 </div>
                 {isError && activeStatus && <div className="et-timeline-error-box">{activeStatus}</div>}
@@ -1328,6 +1400,10 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   }, [reportedKey])
 
   const conversationScrollRef = useRef<HTMLDivElement>(null)
+  // 对齐安卓端 TopAnchor 与自动跟随：手动上滑后不强制拽回底部，发送新消息时置顶本轮用户气泡并预留底部展开空间。
+  const autoFollowRef = useRef(true)
+  const pendingAnchorMessageIdRef = useRef<string | undefined>(undefined)
+  const [topAnchorReservePx, setTopAnchorReservePx] = useState(0)
   const messagesEnd = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -1521,9 +1597,31 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   useEffect(() => {
     setFileSharing(typeof navigator.share === 'function' && typeof navigator.canShare === 'function')
   }, [])
+
+  // 发送新消息后将本轮用户气泡对齐至视口顶部附近，并预留底部空间供加载指示器、思考区与正文向下自然生长。
+  useLayoutEffect(() => {
+    const anchorId = pendingAnchorMessageIdRef.current
+    const scrollEl = conversationScrollRef.current
+    if (!anchorId || !scrollEl) return
+    const targetEl = scrollEl.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`)
+    if (!targetEl) return
+    pendingAnchorMessageIdRef.current = undefined
+    const reserve = Math.max(0, Math.round(scrollEl.clientHeight - targetEl.offsetHeight - 210))
+    setTopAnchorReservePx(reserve)
+    window.requestAnimationFrame(() => {
+      const container = conversationScrollRef.current
+      const el = container?.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`)
+      if (!container || !el) return
+      container.scrollTo({ top: Math.max(0, el.offsetTop - 76), behavior: 'smooth' })
+    })
+  }, [messages.length, activeId])
+
+  // 仅在用户位于底部跟随态且未被置顶锚点锁定时自动滚到底部，手动上翻阅读时不再强行拽回。
   useEffect(() => {
+    if (pendingAnchorMessageIdRef.current || !autoFollowRef.current) return
+    if (topAnchorReservePx > 0 && (streaming || remoteRunning)) return
     messagesEnd.current?.scrollIntoView({ block: 'end', behavior: 'instant' })
-  }, [messages.length, streaming?.text, activeId])
+  }, [messages.length, streaming?.text, streaming?.reasoning, activeId, topAnchorReservePx, streaming, remoteRunning])
 
   useEffect(() => {
     if (!highlightedMessageId || searchOpen) return
@@ -1645,16 +1743,25 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     setSessionMenu(undefined)
     setGroupMenu(undefined)
     setShowScrollBottom(false)
+    autoFollowRef.current = true
+    setTopAnchorReservePx(0)
   }, [activeId])
 
   const handleConversationScroll = () => {
     const el = conversationScrollRef.current
     if (!el) return
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    autoFollowRef.current = distanceFromBottom <= 80
     setShowScrollBottom(distanceFromBottom > 160)
+    // 回复结束后用户继续下滑触底时自然释放置顶预留空间。
+    if (!streaming && !remoteRunning && topAnchorReservePx > 0 && distanceFromBottom < 40) {
+      setTopAnchorReservePx(0)
+    }
   }
 
   const scrollToBottom = () => {
+    autoFollowRef.current = true
+    setTopAnchorReservePx(0)
     messagesEnd.current?.scrollIntoView({ block: 'end', behavior: 'smooth' })
     setShowScrollBottom(false)
   }
@@ -1816,7 +1923,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               }))
             }
           } catch {
-            // 网络或解密失败：继续显示原来的“完整历史”附件链接。
+            // 网络或解密失败：静默等待后续重试，不在聊天区暴露内部归档附件。
           }
         }
       } finally {
@@ -2591,6 +2698,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         outputType: 'general',
       })
       await current.client.saveRecords([user, chat, ...resources])
+      pendingAnchorMessageIdRef.current = id
+      autoFollowRef.current = true
       if (!active) {
         setDraftMode(false)
         setDraftGroup(undefined)
@@ -2599,12 +2708,21 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       }
       setDraft('')
       setFiles([])
+      // 用户消息落盘后立即展示等待态指示器，消除连接模型/MCP 发现前的空白空窗期。
+      setStreaming({
+        text: '',
+        reasoning: '',
+        activeStatus: imageMode ? '正在生成图片' : '等待首个响应',
+        sessionId: chat.id,
+        startedAt: Date.now(),
+      })
       await changed()
       const context = liveRecords.current
         .filter(r => r.entity === 'messages' && !r.deleted && r.payload.sessionId === chat.id && r.id !== id)
         .sort((a, b) => Number(a.payload.timestamp) - Number(b.payload.timestamp))
       await reply(chat, [...context, user], pendingFiles, newChatOptions)
     } catch (value) {
+      setStreaming(undefined)
       if (runtime.current?.alive && !(value instanceof DOMException && value.name === 'AbortError')) {
         setError(value instanceof Error ? value.message : '发送失败，未保存的输入仍在编辑框中')
       }
@@ -3602,31 +3720,43 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                   onShare={fileSharing ? () => shareFile(attachment) : undefined}
                 />
               )
-              const renderAttachmentList = () =>
-                remainingAttachments.length > 0 ? (
-                  <div className="et-attachments">
-                    {remainingAttachments.map(attachment => (
-                      <div key={attachment.id} className="et-attachment-item">
-                        {str(attachment.payload.kind) === 'image' && imageClient && (
-                          <div className="et-image-preview">
+              const renderAttachmentList = (isUserSide = false) => {
+                if (remainingAttachments.length === 0) return null
+                const imageItems = remainingAttachments.filter(att => str(att.payload.kind) === 'image' && imageClient)
+                const fileItems = remainingAttachments.filter(att => !(str(att.payload.kind) === 'image' && imageClient))
+                return (
+                  <div className={`et-attachments${isUserSide ? ' is-user-side' : ''}`}>
+                    {imageItems.length > 0 && (
+                      <div className={isUserSide ? 'et-user-image-strip' : 'et-ai-image-stack'}>
+                        {imageItems.map(attachment => (
+                          <div key={attachment.id} className={isUserSide ? 'et-user-image-thumb' : 'et-image-preview'}>
                             <SyncedImage
                               attachment={attachment}
                               records={records}
-                              client={imageClient}
+                              client={imageClient!}
                               session={sessionRef.current}
                               refreshSession={refreshSession}
                               onOpenLightbox={info => setImageLightbox(info)}
                             />
                           </div>
-                        )}
-                        {renderFile(attachment)}
+                        ))}
                       </div>
-                    ))}
+                    )}
+                    {fileItems.length > 0 && (
+                      <div className="et-attachment-files">
+                        {fileItems.map(attachment => (
+                          <div key={attachment.id} className="et-attachment-item">
+                            {renderFile(attachment)}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                ) : null
+                )
+              }
 
-              const isLongUserMessage = isUser && (messageText.length > 360 || messageText.split('\n').length > 8)
               const isUserExpanded = expandedUserMessages[message.id] === true
+              const hasUserTextContent = Boolean(messageText.trim()) || Boolean(body?.some(part => part.type === 'skill'))
               const messageModelName = str(message.payload.modelName, modelLabel)
               const rawUsage = isObject(message.payload.tokenUsage) ? (message.payload.tokenUsage as Record<string, unknown>) : undefined
               const rawSnapshot = isObject(message.payload.contextUsageSnapshot)
@@ -3641,17 +3771,19 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                   128000
               )
               const contextWindowTokens = Number.isFinite(modelMaxCtx) && modelMaxCtx > 0 ? modelMaxCtx : 128000
+              const hasUsageData = Boolean(rawUsage || rawSnapshot)
               const estOutput = Math.max(1, Math.round((messageText.length + reasoningText.length) * 0.65))
               const inputTokens = Number(rawUsage?.inputTokens ?? rawSnapshot?.measuredInputTokens ?? rawSnapshot?.estimatedInputTokens ?? 0)
               const outputTokens = Number(rawUsage?.outputTokens ?? rawSnapshot?.measuredOutputTokens ?? estOutput)
               const totalTokens = Number(rawUsage?.totalTokens ?? inputTokens + outputTokens)
+              const conversationTotalTokens = Number(rawSnapshot?.conversationLifetimeTokens ?? totalTokens)
               const isMeasuredUsage = Boolean(rawUsage || rawSnapshot?.dataSource === 'MEASURED')
               const currentContextTokens = Number(rawSnapshot?.activeContextTokensOverride ?? (inputTokens > 0 ? inputTokens : totalTokens))
               const usageFraction = Math.min(1, Math.max(0, currentContextTokens / contextWindowTokens))
-              const inputShare = totalTokens > 0 ? Math.min(1, inputTokens / totalTokens) : 0
-              const outputShare = totalTokens > 0 ? Math.min(1 - inputShare, outputTokens / totalTokens) : 1
+              const usageColor = resolveContextUsageColor(usageFraction)
               const isAiMenuOpen = aiMenuMessageId === message.id
               const isContextPopupOpen = contextPopupMessageId === message.id
+              const isIncompleteMessage = message.payload.isIncomplete === true
 
               return (
                 <article
@@ -3660,27 +3792,30 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                   className={`et-message ${isUser ? 'from-user' : 'from-assistant'} ${highlightedMessageId === message.id ? 'is-highlighted' : ''}`}
                 >
                   {isUser ? (
-                    <div className="et-user-bubble">
-                      <UserBubbleClamp
-                        isLong={isLongUserMessage}
-                        expanded={isUserExpanded}
-                        onToggle={() => setExpandedUserMessages(prev => ({ ...prev, [message.id]: !isUserExpanded }))}
-                      >
-                        {body ? (
-                          <span className="et-body-segments">
-                            {body.map((part, index) => part.type === 'skill' ? (
-                              <span key={index} className="et-skill-file-chip">
-                                {part.displayName || part.skillId}
+                    <div className="et-user-column">
+                      {renderAttachmentList(true)}
+                      {hasUserTextContent && (
+                        <div className="et-user-bubble">
+                          <UserBubbleClamp
+                            expanded={isUserExpanded}
+                            onToggle={() => setExpandedUserMessages(prev => ({ ...prev, [message.id]: !isUserExpanded }))}
+                          >
+                            {body ? (
+                              <span className="et-body-segments">
+                                {body.map((part, index) => part.type === 'skill' ? (
+                                  <span key={index} className="et-skill-file-chip">
+                                    {part.displayName || part.skillId}
+                                  </span>
+                                ) : part.text ? (
+                                  <MessageFileText key={index} parts={messageFileParts(part.text, attachments)} renderFile={renderFile} />
+                                ) : null)}
                               </span>
-                            ) : part.text ? (
-                              <MessageFileText key={index} parts={messageFileParts(part.text, attachments)} renderFile={renderFile} />
-                            ) : null)}
-                          </span>
-                        ) : (
-                          <MessageFileText parts={fileParts} renderFile={renderFile} />
-                        )}
-                      </UserBubbleClamp>
-                      {renderAttachmentList()}
+                            ) : (
+                              <MessageFileText parts={fileParts} renderFile={renderFile} />
+                            )}
+                          </UserBubbleClamp>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="et-assistant-body">
@@ -3695,6 +3830,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           activeStatus={messageExecutionStatus || undefined}
                           durationMs={execution?.durationMs}
                           isError={messageIsError}
+                          onOpenFullscreen={item => setFullscreenCode(item)}
                           onOpenTimeline={() =>
                             setTimelineModal({
                               key: `${message.id}:${steps.length}:${execution?.processEvents.length ?? 0}`,
@@ -3710,13 +3846,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           }
                         />
                       )}
-                      {Boolean(messageText) && (
-                        <div className="et-message-text">
-                          {renderFormattedMessageText(messageText, attachments, renderFile)}
-                        </div>
+
+                      {isIncompleteMessage && (
+                        <div className="et-incomplete-badge">回复未完整结束</div>
                       )}
 
-                      {/* 网页来源胶囊按钮（对齐安卓端 ChatSourcesComponents.kt 的 PageSourcesButton） */}
+                      {/* 网页来源胶囊按钮（对齐安卓端 ChatAiMessageComponents.kt：置于思考过程下方、AI 正文上方） */}
                       {searchResults.length > 0 && (
                         <button
                           type="button"
@@ -3731,11 +3866,16 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                             ))}
                           </span>
                           <span>{searchResults.length} 个网页来源</span>
-                          <ChevronRight size={14} />
                         </button>
                       )}
 
-                      {renderAttachmentList()}
+                      {Boolean(messageText) && (
+                        <div className="et-message-text">
+                          {renderFormattedMessageText(messageText, attachments, renderFile)}
+                        </div>
+                      )}
+
+                      {renderAttachmentList(false)}
                     </div>
                   )}
 
@@ -3754,7 +3894,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                         })
                       }
                     >
-                      {copied === message.id ? <Check size={15} /> : <Copy size={15} />}
+                      {copied === message.id ? <Check size={17} /> : <Copy size={17} />}
                     </button>
 
                     {isUser ? (
@@ -3769,7 +3909,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                             input.current?.focus()
                           }}
                         >
-                          <Edit3 size={15} />
+                          <Edit3 size={16} />
                         </button>
                         <button
                           type="button"
@@ -3779,28 +3919,28 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           disabled={busy}
                           onClick={() => void regenerateFromMessage(message)}
                         >
-                          <RefreshCw size={15} />
+                          <RefreshCw size={16} />
                         </button>
                       </>
                     ) : (
                       <>
                         <button
-                        type="button"
-                        className="et-msg-circle-btn"
-                        aria-label="分享回复"
-                        title="分享或复制内容"
-                        onClick={() => {
-                          if (typeof navigator !== 'undefined' && navigator.share) {
-                            void navigator.share({ text: messageText }).catch(() => null)
-                          } else {
-                            void navigator.clipboard.writeText(messageText)
-                            setCopied(message.id)
-                            window.setTimeout(() => setCopied(''), 1500)
-                          }
-                        }}
-                      >
-                        <Share2 size={15} />
-                      </button>
+                          type="button"
+                          className="et-msg-circle-btn"
+                          aria-label="分享回复"
+                          title="分享或复制内容"
+                          onClick={() => {
+                            if (typeof navigator !== 'undefined' && navigator.share) {
+                              void navigator.share({ text: messageText }).catch(() => null)
+                            } else {
+                              void navigator.clipboard.writeText(messageText)
+                              setCopied(message.id)
+                              window.setTimeout(() => setCopied(''), 1500)
+                            }
+                          }}
+                        >
+                          <Share2 size={17} />
+                        </button>
 
                         <button
                           type="button"
@@ -3809,10 +3949,10 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           title={speakingMessage === message.id ? '停止朗读' : '朗读回复'}
                           onClick={() => void readAloud(message.id, messageText)}
                         >
-                          {speakingMessage === message.id ? <VolumeX size={15} /> : <Volume2 size={15} />}
+                          {speakingMessage === message.id ? <VolumeX size={17} /> : <Volume2 size={17} />}
                         </button>
 
-                        {/* 上下文用量圆环按钮（完全对齐安卓端 AiContextUsageButton & ContextUsageRing 17dp 环形图） */}
+                        {/* 上下文用量圆环按钮（完全对齐安卓端 AiContextUsageButton & AiContextUsagePopupContent） */}
                         <div className="et-menu-anchor">
                           <button
                             type="button"
@@ -3825,7 +3965,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                               setAiMenuMessageId(undefined)
                             }}
                           >
-                            <ContextUsageRing fraction={usageFraction} hasData={true} />
+                            <ContextUsageRing fraction={usageFraction} hasData={hasUsageData || totalTokens > 0} />
                           </button>
 
                           {isContextPopupOpen && (
@@ -3836,57 +3976,56 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                                   {isMeasuredUsage ? '实测' : '估算'}
                                 </span>
                               </div>
-                              <div className="et-context-bar-track" aria-hidden="true">
+
+                              <div className="et-context-section-label">本次请求</div>
+                              <div className="et-context-dir-grid">
+                                <div className="et-context-dir-item">
+                                  <span className="et-context-dir-icon is-input"><ArrowUp size={14} /></span>
+                                  <div className="et-context-dir-text">
+                                    <small>输入</small>
+                                    <strong style={{ color: '#10A37F' }}>{inputTokens.toLocaleString()}</strong>
+                                  </div>
+                                </div>
+                                <div className="et-context-dir-item">
+                                  <span className="et-context-dir-icon is-output"><ArrowDown size={14} /></span>
+                                  <div className="et-context-dir-text">
+                                    <small>输出</small>
+                                    <strong style={{ color: '#6D5BD0' }}>{outputTokens.toLocaleString()}</strong>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="et-context-divider" />
+
+                              <div className="et-context-stat-row">
+                                <span>会话累计</span>
+                                <strong className="et-context-compact-total">{formatCompactUsageTokens(conversationTotalTokens)}</strong>
+                              </div>
+
+                              <div className="et-context-window-grid">
+                                <div className="et-context-metric">
+                                  <small>当前上下文</small>
+                                  <strong style={{ color: usageColor }}>{currentContextTokens.toLocaleString()}</strong>
+                                </div>
+                                <div className="et-context-metric">
+                                  <small>上下文窗口</small>
+                                  <strong>{contextWindowTokens.toLocaleString()}</strong>
+                                </div>
+                              </div>
+
+                              <div className="et-context-progress-track" aria-hidden="true">
                                 <span
-                                  className="et-context-bar-input"
-                                  style={{
-                                    width: `${Math.max(inputTokens > 0 ? 3 : 0, Math.round(usageFraction * inputShare * 100))}%`,
-                                  }}
-                                />
-                                <span
-                                  className="et-context-bar-output"
-                                  style={{
-                                    width: `${Math.max(outputTokens > 0 ? 4 : 0, Math.round(usageFraction * outputShare * 100))}%`,
-                                  }}
+                                  className="et-context-progress-fill"
+                                  style={{ width: `${Math.round(usageFraction * 100)}%`, background: usageColor }}
                                 />
                               </div>
-                              <div className="et-context-stat-row">
-                                <span>使用模型</span>
-                                <strong>{messageModelName || '默认模型'}</strong>
+
+                              <div className="et-context-meta-foot">
+                                <span>{messageModelName || '默认模型'}</span>
+                                {formatExecutionDuration(execution?.durationMs) && (
+                                  <span>{`耗时 ${formatExecutionDuration(execution?.durationMs)}`}</span>
+                                )}
                               </div>
-                              {str(message.payload.providerName) && (
-                                <div className="et-context-stat-row">
-                                  <span>模型服务商</span>
-                                  <strong>{str(message.payload.providerName)}</strong>
-                                </div>
-                              )}
-                              <div className="et-context-stat-row">
-                                <span>上下文窗口占比</span>
-                                <strong>
-                                  {currentContextTokens.toLocaleString()} / {contextWindowTokens.toLocaleString()} ({(usageFraction * 100).toFixed(1)}%)
-                                </strong>
-                              </div>
-                              {inputTokens > 0 && (
-                                <div className="et-context-stat-row">
-                                  <span>输入 / 输出</span>
-                                  <strong>
-                                    {inputTokens.toLocaleString()} / {outputTokens.toLocaleString()} tokens
-                                  </strong>
-                                </div>
-                              )}
-                              <div className="et-context-stat-row">
-                                <span>本次总计</span>
-                                <strong>
-                                  {isMeasuredUsage ? '' : '~'}
-                                  {totalTokens.toLocaleString()} tokens
-                                </strong>
-                              </div>
-                              {formatExecutionDuration(execution?.durationMs) && (
-                                <div className="et-context-stat-row">
-                                  <span>回复用时</span>
-                                  <strong>{formatExecutionDuration(execution?.durationMs)}</strong>
-                                </div>
-                              )}
                             </div>
                           )}
                         </div>
@@ -3905,7 +4044,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                               setContextPopupMessageId(undefined)
                             }}
                           >
-                            <MoreHorizontal size={16} />
+                            <MoreHorizontal size={18} />
                           </button>
 
                           {isAiMenuOpen && (
@@ -3934,7 +4073,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                                     onClick={() => setAiMenuPickerMode(true)}
                                   >
                                     <Sparkles size={16} />
-                                    <span className="et-floating-item-label">切换模型重答</span>
+                                    <span className="et-floating-item-label">{messageModelName || '切换模型'}</span>
                                     <ChevronRight size={15} />
                                   </button>
                                   <button
@@ -4010,7 +4149,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
             })}
 
             {liveView && (
-              <article className="et-message from-assistant" aria-live="polite">
+              <article className="et-message from-assistant is-streaming" aria-live="polite">
                 <div className="et-assistant-body">
                   {Boolean(liveView.reasoning) || Boolean(liveView.executionSteps?.length) ? (
                     <ThinkingExecutionBlock
@@ -4021,6 +4160,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                       hasMainText={Boolean(liveView.text.trim())}
                       activeStatus={liveView.activeStatus}
                       durationMs={elapsedSeconds * 1000}
+                      onOpenFullscreen={item => setFullscreenCode(item)}
                       onOpenTimeline={() =>
                         setTimelineModal({
                           key: `live:${elapsedSeconds}`,
@@ -4035,13 +4175,10 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                     />
                   ) : (
                     !liveView.text && (
-                      <div className="et-loading-stage">
-                        <AndroidLoadingRing size={16} strokeWidth={2.2} />
-                        <span className="et-shimmer-text">
-                          {imageMode ? '正在生成图片' : liveView.activeStatus || '正在连接模型'}
-                        </span>
-                        <span>· {elapsedSeconds}s</span>
-                      </div>
+                      <LoadingStageIndicator
+                        text={imageMode ? '正在生成图片' : liveView.activeStatus || '等待首个响应'}
+                        elapsedSeconds={elapsedSeconds}
+                      />
                     )
                   )}
                   {liveView.text && (
@@ -4068,7 +4205,9 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               </article>
             )}
 
-            
+            {topAnchorReservePx > 0 && (
+              <div className="et-top-anchor-reserve" style={{ minHeight: topAnchorReservePx }} aria-hidden="true" />
+            )}
             <div ref={messagesEnd} />
           </div>
         </div>

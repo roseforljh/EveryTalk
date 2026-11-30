@@ -10,7 +10,7 @@ const escapeRegex = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g
 
 /**
  * 判断同步附件是否属于用户可见文件（对齐安卓端规则）。
- * message_archive、tool_result、context_compaction 及旧版缺少 role 的内部同步文件（tool-result.et / history.et）均不在聊天界面展示。
+ * message_archive、tool_result、context_compaction 及旧版缺少 role 的内部同步文件（tool-result.et / history.et / 完整历史）均不在聊天界面展示。
  */
 export function isUserVisibleAttachment(record: StoredRecord): boolean {
   const { role, name, resultPath, compactionId, resourceDigest } = record.payload
@@ -19,7 +19,7 @@ export function isUserVisibleAttachment(record: StoredRecord): boolean {
   if (typeof compactionId === 'string' && compactionId.length > 0) return false
   if (typeof resourceDigest === 'string' && resourceDigest.length > 0) return false
   const fileName = typeof name === 'string' ? name.split(/[\\/]/).pop()?.trim().toLowerCase() : ''
-  if (fileName === 'tool-result.et' || fileName === 'history.et') return false
+  if (fileName === 'tool-result.et' || fileName === 'history.et' || fileName === '完整历史') return false
   return true
 }
 
