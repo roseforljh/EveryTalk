@@ -1623,6 +1623,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  contain: layout style;
 }
 .et-message.from-user {
   align-items: flex-end;
@@ -4838,7 +4839,7 @@ span.et-capsule-label {
   cursor: pointer;
   text-align: left;
   gap: 12px;
-  transition: all 0.18s cubic-bezier(0.2, 0, 0, 1);
+  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
 }
 .et-app .et-theme-card:hover {
   color: var(--fg);

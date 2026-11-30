@@ -5,8 +5,11 @@ import {
   buildOrderedExecutionItems,
   formatExecutionDuration,
   formatExecutionStepsSummary,
+  normalizeTokenUsage,
   resolveExecutionHeaderTitle,
+  serializeTraceToDisplaySegments,
 } from '../src/execution-process'
+import { parseCloudAgentRun } from '../src/cloud-agent'
 
 describe('执行过程（对齐安卓端 ThinkingUI / ThinkingExecutionTimeline）', () => {
   test('多轮思考与工具调用合并为单个执行过程，不再拆成多个思考过程标题', () => {
@@ -97,5 +100,119 @@ describe('执行过程（对齐安卓端 ThinkingUI / ThinkingExecutionTimeline�
     expect(formatExecutionStepsSummary([{ type: 'agent', count: 4 }])).toBe('执行了 4 项服务器操作')
     expect(formatExecutionStepsSummary([{ type: 'tool', count: 2 }])).toBe('调用了 2 个工具')
     expect(formatExecutionStepsSummary([{ type: 'search' }, { type: 'web' }])).toBe('执行了 2 项操作')
+  })
+
+  test('流式阶段标题能从等待首个响应平滑切换到正在接收思考与处理计时', () => {
+    expect(
+      resolveExecutionHeaderTitle({
+        isStreaming: true,
+        hasToolGroups: false,
+        activeStatus: '等待首个响应',
+        steps: [],
+        hasReasoning: false,
+      }),
+    ).toBe('等待首个响应')
+
+    expect(
+      resolveExecutionHeaderTitle({
+        isStreaming: true,
+        hasToolGroups: false,
+        activeStatus: '等待首个响应',
+        steps: [],
+        hasReasoning: true,
+      }),
+    ).toBe('正在接收思考')
+
+    expect(
+      resolveExecutionHeaderTitle({
+        isStreaming: true,
+        hasToolGroups: true,
+        activeStatus: '搜索网页',
+        durationMs: 4200,
+        steps: [{ id: 's1', type: 'search', title: '搜索网页', labels: ['q'], completed: false }],
+        hasReasoning: true,
+      }),
+    ).toBe('正在处理 · 4秒')
+  })
+
+  test('网页执行轨迹序列化回传与 Token 用量规范化可完整还原多轮过程', () => {
+    const trace = [
+      { type: 'reasoning' as const, text: '先思考需求', startedAtMillis: 1000, finishedAtMillis: 2500 },
+      {
+        type: 'tool' as const,
+        step: {
+          id: 't1',
+          type: 'search' as const,
+          toolName: 'web_search',
+          title: '搜索网页',
+          labels: ['EveryTalk'],
+          detail: '{"query":"EveryTalk"}',
+          resultPreview: '找到 3 条结果',
+          completed: true,
+          durationMs: 600,
+        },
+        startedAtMillis: 2600,
+        finishedAtMillis: 3200,
+      },
+      { type: 'content' as const, text: '我先汇总如下：', startedAtMillis: 3300, finishedAtMillis: 3500 },
+      { type: 'reasoning' as const, text: '再次检查正文', startedAtMillis: 3600, finishedAtMillis: 4000 },
+      { type: 'content' as const, text: '最终结论文本', startedAtMillis: 4100, finishedAtMillis: 5000 },
+    ]
+    const displaySegments = serializeTraceToDisplaySegments(trace)
+    const view = buildAiMessageExecution('m-web-rt', {
+      text: '我先汇总如下：最终结论文本',
+      reasoning: '先思考需求\n再次检查正文',
+      displaySegments,
+      executionStartedAt: 1000,
+      executionFinishedAt: 5000,
+    })
+    expect(view.contentText).toBe('最终结论文本')
+    expect(view.steps).toHaveLength(1)
+    expect(view.steps[0]?.title).toBe('搜索网页')
+    expect(view.processEvents.some(e => e.type === 'content' && e.text === '我先汇总如下：')).toBe(true)
+
+    expect(normalizeTokenUsage({ prompt_tokens: 120, completion_tokens: 45, total_tokens: 165 })).toEqual({
+      inputTokens: 120,
+      outputTokens: 45,
+      totalTokens: 165,
+      source: 'MEASURED',
+    })
+  })
+
+  test('parseCloudAgentRun 保留完整 executionTrace 思考、旁白与标准化工具参数', () => {
+    const run = parseCloudAgentRun({
+      version: 1,
+      id: '11111111-1111-4111-8111-111111111111',
+      sessionUuid: '22222222-2222-4222-8222-222222222222',
+      assistantMessageUuid: '33333333-3303-4333-8333-333333333333',
+      generation: 1,
+      cursor: 2,
+      status: 'RUNNING',
+      snapshot: {
+        startedAt: 1700000000000,
+        reasoning: '分析中',
+        text: '先看目录最终输出',
+        executionStatus: '正在执行命令',
+        trace: [
+          { kind: 'reasoning', text: '分析中', startedAt: 1700000000000, finishedAt: 1700000000500 },
+          { kind: 'content', text: '先看目录', startedAt: 1700000000600, finishedAt: 1700000000700 },
+          {
+            kind: 'tool',
+            id: 'call-1',
+            name: 'exec',
+            arguments: { command: 'ls -la' },
+            resultPreview: 'total 12',
+            startedAt: 1700000000800,
+            finishedAt: 1700000001200,
+          },
+          { kind: 'content', text: '最终输出', startedAt: 1700000001300 },
+        ],
+      },
+    })
+    expect(run).toBeDefined()
+    expect(run?.result.executionTrace).toHaveLength(4)
+    expect(run?.result.executionSteps?.[0]?.type).toBe('agent')
+    expect(run?.result.executionSteps?.[0]?.title).toBe('执行命令')
+    expect(run?.result.executionSteps?.[0]?.labels).toEqual(['ls -la'])
   })
 })

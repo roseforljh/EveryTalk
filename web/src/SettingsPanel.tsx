@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   ArrowLeft,
   Check,
@@ -245,7 +245,7 @@ const MCP_BUILTIN_CONNECTORS: Array<{
     name: 'Gmail',
     description: '通过 Google OAuth 授权接入邮件检索、摘要与草稿生成工具',
     accentColor: '#EA4335',
-    url: 'mcp://oauth/gmail',
+    url: 'https://oauth.everytalk.cc/mcp/gmail',
     transportType: 'HTTP',
     tools: [
       { name: 'gmail_search_messages', description: '按发件人、主题或时间范围搜索 Gmail 邮件' },
@@ -257,7 +257,7 @@ const MCP_BUILTIN_CONNECTORS: Array<{
     name: 'Microsoft 365',
     description: '接入 Outlook 邮件、日历日程与 OneDrive 文档上下文工具',
     accentColor: '#00A4EF',
-    url: 'mcp://oauth/microsoft',
+    url: 'https://oauth.everytalk.cc/mcp/microsoft',
     transportType: 'HTTP',
     tools: [
       { name: 'outlook_list_events', description: '查询近期日程安排与会议邀请' },
@@ -391,6 +391,7 @@ export function SettingsPanel(props: {
   accountAvatarUrl?: string
   navFilter?: SettingsTab[]
   onBack?: () => void
+  onTestMcpServer?: (record: StoredRecord) => Promise<{ ok: boolean; tools: Array<{ name: string; description: string }>; error?: string }>
 }) {
   const {
     records,
@@ -405,6 +406,7 @@ export function SettingsPanel(props: {
     accountAvatarUrl,
     navFilter,
     onBack,
+    onTestMcpServer,
   } = props
   const [tab, setTab] = useState<ActiveTab>(() => normalizeSettingsTab(initialTab))
   const [editing, setEditing] = useState<{ record?: StoredRecord; key: string; value: JsonObject }>()
@@ -444,6 +446,19 @@ export function SettingsPanel(props: {
     hasEncryptedHeaders: boolean
     keyTouched: boolean
   }>()
+  const [mcpProbingIds, setMcpProbingIds] = useState<Record<string, boolean>>({})
+  const [mcpProbeStatus, setMcpProbeStatus] = useState<Record<string, { ok: boolean; tools: Array<{ name: string; description: string }>; error?: string }>>({})
+  const probeMcp = async (record: StoredRecord) => {
+    if (!onTestMcpServer) return
+    const serverId = str(record.payload.key)
+    setMcpProbingIds(prev => ({ ...prev, [serverId]: true }))
+    try {
+      const res = await onTestMcpServer(record)
+      setMcpProbeStatus(prev => ({ ...prev, [serverId]: res }))
+    } finally {
+      setMcpProbingIds(prev => ({ ...prev, [serverId]: false }))
+    }
+  }
   const [mcpKeyDialog, setMcpKeyDialog] = useState<{
     provider: McpKeyProviderSpec
     record?: StoredRecord
@@ -576,11 +591,11 @@ export function SettingsPanel(props: {
     refreshCatalog(false)
   }, [])
 
-  const settings = records.filter(r => r.entity === 'user_settings' && !r.deleted)
-  const models = settings.filter(r => r.payload.kind === 'api_configs')
+  const settings = useMemo(() => records.filter(r => r.entity === 'user_settings' && !r.deleted), [records])
+  const models = useMemo(() => settings.filter(r => r.payload.kind === 'api_configs'), [settings])
 
   // 按平台分组模型（对齐安卓端 SettingsScreen.kt 的 apiConfigsByApiKeyAndModality，不区分全部/文本/图片筛选）
-  const groupedModels = models.reduce<
+  const groupedModels = useMemo(() => models.reduce<
     Array<{
       groupKey: string
       providerLabel: string
@@ -607,7 +622,7 @@ export function SettingsPanel(props: {
       })
     }
     return acc
-  }, [])
+  }, []), [models])
 
   const searches = settings.filter(r => r.payload.kind === 'web_search_configs')
   const selectedSearchRecord = settings.find(r => r.payload.kind === 'selected_models' && r.payload.key === 'web_search')
@@ -1406,7 +1421,9 @@ export function SettingsPanel(props: {
                     const name = str(val.name, serverId)
                     const enabled = val.enabled !== false
                     const accent = resolveMcpAccentColor(name)
-                    const tools = Array.isArray(val.tools) ? val.tools.filter(isObject) : []
+                    const probe = mcpProbeStatus[serverId]
+                    const tools = probe?.ok ? probe.tools : Array.isArray(val.tools) ? val.tools.filter(isObject) : []
+                    const isProbing = mcpProbingIds[serverId] === true
                     const isExpanded = expandedMcpIds[serverId] === true
 
                     return (
@@ -1439,14 +1456,34 @@ export function SettingsPanel(props: {
                             <strong>
                               <span>{name}</span>
                               <span className="et-model-type-badge">{str(val.transportType, 'HTTP')}</span>
-                              <span className={`et-provider-key-badge ${enabled ? 'is-configured' : ''}`}>
-                                {enabled ? `已连接 · ${tools.length} 个可用工具` : '已暂停'}
+                              <span className={`et-provider-key-badge ${enabled && probe?.ok !== false ? 'is-configured' : ''}`}>
+                                {!enabled
+                                  ? '已暂停'
+                                  : isProbing
+                                    ? '探测工具中…'
+                                    : probe && !probe.ok
+                                      ? `连接异常 · ${probe.error || '请检查地址或密钥'}`
+                                      : tools.length > 0
+                                        ? `已连接 · ${tools.length} 个可用工具`
+                                        : '已启用 · 点击刷新工具'}
                               </span>
                             </strong>
                             <small>{str(val.description, str(val.url))}</small>
                           </div>
 
                           <div className="et-search-provider-controls">
+                            {enabled && onTestMcpServer && (
+                              <button
+                                type="button"
+                                className="et-filter-chip"
+                                disabled={isProbing}
+                                title="向后端测试并刷新此 MCP 服务器的可用工具清单"
+                                onClick={() => void probeMcp(item)}
+                              >
+                                <RefreshCw size={13} className={isProbing ? 'et-spin' : ''} />
+                                <span>{isProbing ? '检测中' : '测试连接'}</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="et-filter-chip"
@@ -1681,16 +1718,20 @@ export function SettingsPanel(props: {
                             role="switch"
                             aria-checked={isEnabled}
                             className={`et-switch ${isEnabled ? 'is-checked' : ''}`}
-                            onClick={() =>
+                            onClick={() => {
+                              if (!existing) {
+                                reportError(`${connector.name} 需在 Android 客户端完成 OAuth 或邮箱授权码绑定并同步后方可在网页端使用`)
+                                return
+                              }
                               void run(async () => {
                                 await saveSetting(
                                   'mcp_configs',
                                   connector.key,
                                   {
                                     // 保留安卓记录的本地业务 ID，避免编辑后被当成另一台服务器。
-                                    id: str(existing ? valueOf(existing).id : '', connector.key),
+                                    id: str(valueOf(existing).id, connector.key),
                                     name: connector.name,
-                                    url: connector.url,
+                                    url: str(valueOf(existing).url, connector.url),
                                     transportType: connector.transportType,
                                     preset: 'CUSTOM',
                                     enabled: !isEnabled,
@@ -1701,7 +1742,7 @@ export function SettingsPanel(props: {
                                   existing
                                 )
                               })
-                            }
+                            }}
                           >
                             <span className="et-switch-thumb" />
                           </button>

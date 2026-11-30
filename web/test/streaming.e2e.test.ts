@@ -6,9 +6,10 @@ import { commandCloudAgent, createCloudAgent, parseCloudAgentRun, watchCloudAgen
 import { cloudAgentInput, cloudChatMode, decodeSshCredential, skillAgentTools, sshAgentTools } from '../src/cloud-agent-input'
 import { cloudflareAgentTools, cloudflareWorkspace } from '../src/cloud-agent-cloudflare'
 import { freezeAgentSkills } from '../src/cloud-agent-skills'
-import { freezeCloudMcp } from '../src/cloud-agent-mcp'
+import { freezeCloudMcp, getMcpDiscoveryStatus } from '../src/cloud-agent-mcp'
+import { extractMcpApiKey } from '../src/settings-contract'
 import { digest } from '../src/crypto'
-import type { AuthSession, StoredRecord } from '../src/types'
+import type { AuthSession, JsonObject, StoredRecord } from '../src/types'
 
 const session: AuthSession = { access_token: 'test-token', refresh_token: '', expires_at: 0, user: { id: 'test-user' } }
 const request = modelRequest({ address: 'https://example.com', model: 'm', apiKey: 'dummy' }, [], '')
@@ -415,5 +416,54 @@ test('MCP 自动发现：只声明已启用且可用的工具，大服务按需�
     expect(cloudChatMode(false, { mcpEnabled: false, computerId: 'old-target' }, records, '使用已开启的工具', tools.length > 0)).toBe('tools')
     expect(cloudChatMode(false, { agentEnabled: true }, records, '', true)).toBe('computer')
     expect(cloudChatMode(true, {}, records, '', true)).toBe('model')
+  })
+})
+
+test('MCP 兼容对象请求头、下划线头名、自定义端口及省略 type 的 tool inputSchema', async () => {
+  const records: StoredRecord[] = [{
+    entity: 'user_settings',
+    id: 'compat-mcp',
+    key: 'user_settings:compat-mcp',
+    deleted: false,
+    payload: {
+      kind: 'mcp_servers',
+      key: 'compat-mcp',
+      value: {
+        localId: 'compat-mcp',
+        name: 'Context7 Custom',
+        enabled: true,
+        endpoint: 'https://mcp.example.com:8443/mcp',
+        transport: 'HTTP',
+        headers: { CONTEXT7_API_KEY: 'ctx-key', Authorization: 'Bearer tok-123' },
+      },
+    },
+  }]
+  const seen: JsonObject[] = []
+  await withHttp(async (req, response) => {
+    if (req.method !== 'POST' || req.url !== `${agentPath}/mcp-tools`) { response.writeHead(404).end(); return }
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(Buffer.from(chunk))
+    seen.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as JsonObject)
+    response.setHeader('Content-Type', 'application/json')
+    response.end(JSON.stringify({
+      tools: [
+        { name: 'ping', description: '无参探测', inputSchema: {} },
+        { name: 'query-docs', description: '查询文档', inputSchema: { properties: { q: { type: 'string' } } } },
+      ],
+    }))
+  }, async () => {
+    const signal = new AbortController().signal
+    const { tools } = await freezeCloudMcp(auth, session.user.id, records, signal, async value => value, 2_000)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toEqual({
+      url: 'https://mcp.example.com:8443/mcp',
+      transport: 'streamable_http',
+      headers: { CONTEXT7_API_KEY: 'ctx-key', Authorization: 'Bearer tok-123' },
+    })
+    expect(tools).toHaveLength(2)
+    expect(tools[0]?.parameters).toEqual({ type: 'object', properties: {} })
+    expect(tools[1]?.parameters).toEqual({ type: 'object', properties: { q: { type: 'string' } } })
+    expect(getMcpDiscoveryStatus(session.user.id, 'compat-mcp')?.ok).toBe(true)
+    expect(extractMcpApiKey({ Authorization: 'Bearer tok-123' })).toEqual({ apiKey: 'tok-123', hasEncryptedHeaders: false })
   })
 })

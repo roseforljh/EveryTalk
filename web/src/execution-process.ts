@@ -167,7 +167,7 @@ function resolveToolTitle(toolName: string, args: JsonObject | undefined, fallba
 /** 将安卓同步或归档中的任意工具步骤对象规整为统一的 ExecutionStepItem。 */
 export function normalizeExecutionStep(raw: JsonObject, fallbackId: string): ExecutionStepItem {
   const toolName = textOf(raw.toolName || raw.tool).trim()
-  const rawDetail = textOf(raw.detail)
+  const rawDetail = isObject(raw.detail) ? JSON.stringify(raw.detail) : textOf(raw.detail)
   const args = parseJsonObject(rawDetail)
   const type = mapStepType(raw.type ?? raw.stepType, toolName)
   const title = resolveToolTitle(toolName, args, textOf(raw.title))
@@ -269,6 +269,9 @@ export function traceFromDisplaySegments(payload: JsonObject, messageId = 'msg')
           id: `sync:${messageId}:${index}`,
           stepType: item.stepType,
           tool: item.tool,
+          title: item.title,
+          detail: item.detail,
+          resultPreview: item.resultPreview,
           started: item.started,
           completed: item.completed ?? (finishedAtMillis !== undefined),
           isError: item.isError,
@@ -442,6 +445,45 @@ export function buildExecutionProcessSections(
   return sections
 }
 
+/** 将网页实时 executionTrace 序列化为安卓兼容的 displaySegments，供持久化与跨端还原使用。 */
+export function serializeTraceToDisplaySegments(trace: ExecutionTraceEvent[]): JsonObject[] {
+  return trace.map(event => {
+    if (event.type === 'tool') {
+      return {
+        type: 'tool',
+        stepType: event.step.type,
+        tool: event.step.toolName ?? event.step.title,
+        ...(event.step.title ? { title: event.step.title } : {}),
+        ...(event.step.detail ? { detail: event.step.detail } : {}),
+        ...(event.step.resultPreview ? { resultPreview: event.step.resultPreview } : {}),
+        completed: event.step.completed,
+        isError: event.step.isError === true,
+        ...(event.startedAtMillis !== undefined ? { startedAt: event.startedAtMillis } : {}),
+        ...(event.finishedAtMillis !== undefined ? { finishedAt: event.finishedAtMillis } : {}),
+        ...(event.step.durationMs !== undefined ? { durationMs: event.step.durationMs } : {}),
+      }
+    }
+    return {
+      type: event.type,
+      text: event.text,
+      ...(event.startedAtMillis !== undefined ? { startedAt: event.startedAtMillis } : {}),
+      ...(event.finishedAtMillis !== undefined ? { finishedAt: event.finishedAtMillis } : {}),
+    }
+  })
+}
+
+/** 从各类上游 usage 结构提取规范化 tokenUsage（供持久化与上下文环显示）。 */
+export function normalizeTokenUsage(rawUsage: unknown): JsonObject | undefined {
+  if (!isObject(rawUsage)) return undefined
+  const input =
+    numOf(rawUsage.inputTokens ?? rawUsage.input_tokens ?? rawUsage.prompt_tokens ?? rawUsage.promptTokenCount) ?? 0
+  const output =
+    numOf(rawUsage.outputTokens ?? rawUsage.output_tokens ?? rawUsage.completion_tokens ?? rawUsage.candidatesTokenCount) ?? 0
+  const total = numOf(rawUsage.totalTokens ?? rawUsage.total_tokens ?? rawUsage.totalTokenCount) ?? input + output
+  if (input === 0 && output === 0 && total === 0) return undefined
+  return { inputTokens: input, outputTokens: output, totalTokens: total, source: 'MEASURED' }
+}
+
 /**
  * 汇总单条 AI 消息的执行区视图（对应安卓端 AiMessageExecutionGroup + foldedNarratives）。
  * 同一回复中位于最终正文之前的所有思考、工具调用与中间旁白统一收拢到顶部一个总执行区，
@@ -454,8 +496,25 @@ export function buildAiMessageExecution(
 ): AiMessageExecutionView {
   const archiveTrace = archivedMessage ? parseRawTrace(archivedMessage.executionTrace, messageId) : []
   const payloadTrace = parseRawTrace(payload.executionTrace, messageId)
+  const directTrace = Array.isArray(payload.executionTrace)
+    ? (payload.executionTrace as unknown[]).flatMap((item, index): ExecutionTraceEvent[] => {
+        if (!isObject(item) || typeof item.type !== 'string') return []
+        const startedAtMillis = numOf(item.startedAtMillis ?? item.startedAt)
+        const finishedAtMillis = numOf(item.finishedAtMillis ?? item.finishedAt)
+        if (item.type === 'reasoning' && typeof item.text === 'string' && item.text.trim()) {
+          return [{ type: 'reasoning', text: item.text, startedAtMillis, finishedAtMillis }]
+        }
+        if (item.type === 'content' && typeof item.text === 'string' && item.text.trim()) {
+          return [{ type: 'content', text: item.text, startedAtMillis, finishedAtMillis }]
+        }
+        if (item.type === 'tool' && isObject(item.step)) {
+          return [{ type: 'tool', step: normalizeExecutionStep(item.step, `${messageId}:direct:${index}`), startedAtMillis, finishedAtMillis }]
+        }
+        return []
+      })
+    : []
   const segmentTrace = traceFromDisplaySegments(payload, messageId)
-  const trace = archiveTrace.length ? archiveTrace : payloadTrace.length ? payloadTrace : segmentTrace
+  const trace = archiveTrace.length ? archiveTrace : payloadTrace.length ? payloadTrace : directTrace.length ? directTrace : segmentTrace
 
   const rawText = (archivedMessage && textOf(archivedMessage.text)) || textOf(payload.text)
   const rawReasoning = (archivedMessage && textOf(archivedMessage.reasoning)) || textOf(payload.reasoning)
@@ -561,7 +620,8 @@ export function resolveExecutionHeaderTitle(params: {
   const activeText = params.activeStatus?.trim()
   if (params.isStreaming && !params.hasToolGroups) {
     if (activeText && !GENERIC_EXECUTION_STATUS.has(activeText)) return activeText
-    return activeText || (params.hasReasoning ? '正在接收思考' : '等待首个响应')
+    if (params.hasReasoning) return '正在接收思考'
+    return activeText || '等待首个响应'
   }
   if (params.isStreaming) {
     return elapsedText ? `正在处理 · ${elapsedText}` : '正在处理'

@@ -240,11 +240,12 @@ export function matchMcpKeyProvider(config: JsonObject): McpKeyProviderSpec | un
  */
 export function extractKeyProviderValue(provider: McpKeyProviderSpec, config: JsonObject): string {
   if (provider.keyHeader) {
-    if (!Array.isArray(config.headers)) return ''
-    const hit = config.headers.find(
-      (entry): entry is [string, string] =>
-        Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string' && entry[0] === provider.keyHeader
-    )
+    const entries: Array<[string, string]> = Array.isArray(config.headers)
+      ? config.headers.filter((entry): entry is [string, string] => Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string')
+      : isObject(config.headers) && !('$enc' in config.headers)
+        ? Object.entries(config.headers).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+        : []
+    const hit = entries.find(entry => entry[0].toLowerCase() === provider.keyHeader!.toLowerCase())
     if (!hit) return ''
     const raw = hit[1]
     return provider.keyPrefix && raw.startsWith(provider.keyPrefix) ? raw.slice(provider.keyPrefix.length) : raw

@@ -1,6 +1,6 @@
 'use client'
 
-import { Fragment, useState, type ReactNode } from 'react'
+import { Fragment, memo, useMemo, useState, type ReactNode } from 'react'
 import { Check, ChevronRight, Copy, ExternalLink } from 'lucide-react'
 import { CodeBlockCard, type FullscreenCodeRequest } from './CodeBlockCard'
 import { MessageFileText, messageFileParts } from './MessageFileLink'
@@ -436,8 +436,9 @@ function MarkdownDetails({
 
 /**
  * AI 与用户消息富文本 Markdown 渲染组件（对齐安卓端 ChatMarkdownTextStyle.kt 与 UnifiedMarkdownRenderer）。
+ * 使用 React.memo 与块解析缓存避免输入框打字或秒表刷新时重复解析全部历史消息。
  */
-export function MarkdownContent({
+export const MarkdownContent = memo(function MarkdownContent({
   text,
   attachments = [],
   renderFile = () => null,
@@ -450,7 +451,7 @@ export function MarkdownContent({
   isStreaming?: boolean
   onOpenFullscreen?: (item: FullscreenCodeRequest) => void
 }) {
-  const blocks = parseMarkdownBlocks(text)
+  const blocks = useMemo(() => parseMarkdownBlocks(text), [text])
   const openFullscreen = onOpenFullscreen ?? (() => {})
 
   return (
@@ -548,7 +549,7 @@ export function MarkdownContent({
       })}
     </div>
   )
-}
+})
 
 /** 渲染可能含内联文件与 Markdown 的消息（用于普通文件、纯文本或报错回退）。 */
 export function PlainOrFileText({

@@ -114,26 +114,43 @@ export const isCanonicalUuid = (value: string): boolean =>
 
 /** 网页独有字段（工具列表、技能包文件、工作区演示数据）不进入合同，按账号存本机，不伪造同步。 */
 const extrasStoreKey = (userId: string): string => `everytalk-web-setting-extras:${userId}`
+let extrasCacheKey = ''
+let extrasCacheRaw: string | null = null
+let extrasCacheMap: JsonObject = {}
 
-export function readSettingExtras(userId: string, kind: string, key: string): JsonObject {
+function loadExtrasMap(userId: string): JsonObject {
   if (typeof localStorage === 'undefined') return {}
   try {
-    const all: unknown = JSON.parse(localStorage.getItem(extrasStoreKey(userId)) ?? '{}')
-    const entry = isObject(all) ? all[`${kind}:${key}`] : undefined
-    return object(entry) ?? {}
+    const key = extrasStoreKey(userId)
+    const raw = localStorage.getItem(key)
+    if (key === extrasCacheKey && raw === extrasCacheRaw) return extrasCacheMap
+    const parsed: unknown = JSON.parse(raw ?? '{}')
+    extrasCacheKey = key
+    extrasCacheRaw = raw
+    extrasCacheMap = isObject(parsed) ? parsed : {}
+    return extrasCacheMap
   } catch {
     return {}
   }
 }
 
+export function readSettingExtras(userId: string, kind: string, key: string): JsonObject {
+  const entry = loadExtrasMap(userId)[`${kind}:${key}`]
+  return object(entry) ?? {}
+}
+
 export function writeSettingExtras(userId: string, kind: string, key: string, extras?: JsonObject): void {
   if (typeof localStorage === 'undefined') return
   try {
-    const all: unknown = JSON.parse(localStorage.getItem(extrasStoreKey(userId)) ?? '{}')
-    const map = isObject(all) ? { ...all } : {}
+    const map = { ...loadExtrasMap(userId) }
     if (extras && Object.keys(extras).length) map[`${kind}:${key}`] = extras
     else delete map[`${kind}:${key}`]
-    localStorage.setItem(extrasStoreKey(userId), JSON.stringify(map))
+    const raw = JSON.stringify(map)
+    const storeKey = extrasStoreKey(userId)
+    localStorage.setItem(storeKey, raw)
+    extrasCacheKey = storeKey
+    extrasCacheRaw = raw
+    extrasCacheMap = map
   } catch {
     /* 本机存储受限时只丢网页独有字段，合同字段仍已保存。 */
   }
@@ -160,7 +177,7 @@ function mcpToView(value: JsonObject, key: string, extras: JsonObject): JsonObje
   }
 }
 
-/** 从已保存的请求头提取 `Authorization: Bearer <token>`，并标记是否为同步加密信封。 */
+/** 从已保存的请求头提取 `Authorization: Bearer <token>`，兼容数组与对象格式并标记加密信封。 */
 export function extractMcpApiKey(headers: unknown): {
   apiKey: string
   hasEncryptedHeaders: boolean
@@ -168,16 +185,12 @@ export function extractMcpApiKey(headers: unknown): {
   if (isEnvelope(headers)) {
     return { apiKey: '', hasEncryptedHeaders: true }
   }
-  if (!Array.isArray(headers)) {
-    return { apiKey: '', hasEncryptedHeaders: false }
-  }
-  const auth = headers.find(
-    (entry): entry is [string, string] =>
-      Array.isArray(entry) &&
-      typeof entry[0] === 'string' &&
-      typeof entry[1] === 'string' &&
-      entry[0].toLowerCase() === 'authorization',
-  )
+  const entries: Array<[string, string]> = Array.isArray(headers)
+    ? headers.filter((entry): entry is [string, string] => Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string')
+    : isObject(headers)
+      ? Object.entries(headers).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+      : []
+  const auth = entries.find(entry => entry[0].toLowerCase() === 'authorization')
   if (!auth) return { apiKey: '', hasEncryptedHeaders: false }
   const rawVal = auth[1].trim()
   if (!/^bearer\s+/i.test(rawVal)) return { apiKey: '', hasEncryptedHeaders: false }
@@ -186,17 +199,14 @@ export function extractMcpApiKey(headers: unknown): {
 
 /** 合并独立 API Key 与原有非 Authorization 请求头，确保编辑时不会丢失历史头。 */
 export function mergeMcpApiKeyHeaders(apiKey: string, existingHeaders: unknown): [string, string][] {
-  const preserved: [string, string][] = Array.isArray(existingHeaders)
-    ? existingHeaders
-        .filter(
-          (entry): entry is [string, string] =>
-            Array.isArray(entry) &&
-            typeof entry[0] === 'string' &&
-            typeof entry[1] === 'string' &&
-            entry[0].toLowerCase() !== 'authorization',
-        )
-        .map(([k, v]) => [k, v])
-    : []
+  const rawEntries: Array<[string, string]> = Array.isArray(existingHeaders)
+    ? existingHeaders.filter((entry): entry is [string, string] => Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string')
+    : isObject(existingHeaders) && !isEnvelope(existingHeaders)
+      ? Object.entries(existingHeaders).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+      : []
+  const preserved: [string, string][] = rawEntries
+    .filter(([k]) => k.toLowerCase() !== 'authorization')
+    .map(([k, v]) => [k, v])
   const trimmedKey = apiKey.trim()
   return trimmedKey ? [['Authorization', `Bearer ${trimmedKey}`], ...preserved] : preserved
 }
@@ -209,11 +219,13 @@ function mcpFromView(view: JsonObject, key: string): { value: JsonObject; extras
   // 显式数组（包括清空后的 []）优先；否则若有新 apiKey 则覆盖为 Bearer；无新密钥时保留原同步加密信封。
   const headers = Array.isArray(view.headers)
     ? view.headers
-    : apiKey
-      ? [['Authorization', `Bearer ${apiKey}`]]
-      : view.headers !== undefined
-        ? view.headers
-        : undefined
+    : isObject(view.headers) && !isEnvelope(view.headers)
+      ? Object.entries(view.headers).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+      : apiKey
+        ? [['Authorization', `Bearer ${apiKey}`]]
+        : view.headers !== undefined
+          ? view.headers
+          : undefined
   const value: JsonObject = {
     localId: text(view.id, text(view.localId, key)),
     name: text(view.name),

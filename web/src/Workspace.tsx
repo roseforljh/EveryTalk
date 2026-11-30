@@ -1,7 +1,7 @@
 /* eslint-disable @next/next/no-img-element */
 'use client'
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
   ArrowDown,
@@ -161,10 +161,16 @@ function ParticlesBackground({ forceWhite = false }: { forceWhite?: boolean }) {
     const observer = typeof ResizeObserver !== 'undefined' && canvas.parentElement ? new ResizeObserver(updateSize) : null
     if (observer && canvas.parentElement) observer.observe(canvas.parentElement)
     const startMs = performance.now()
+    let lastDrawMs = 0
 
     const renderFrame = (nowMs: number) => {
       if (paused) return
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      if (lastDrawMs && nowMs - lastDrawMs < 32) {
+        rafId = window.requestAnimationFrame(renderFrame)
+        return
+      }
+      lastDrawMs = nowMs
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
       const targetW = Math.max(1, Math.round(cssW * dpr))
       const targetH = Math.max(1, Math.round(cssH * dpr))
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -428,7 +434,9 @@ import {
   displayToolLabel,
   formatExecutionDuration,
   formatExecutionStepsSummary,
+  normalizeTokenUsage,
   resolveExecutionHeaderTitle,
+  serializeTraceToDisplaySegments,
   type ExecutionTimelineEntry,
   type ExecutionTraceEvent,
 } from './execution-process'
@@ -456,7 +464,7 @@ import { commandCloudAgent, createCloudAgent, watchCloudAgents, type CloudAgentA
 import { cloudAgentInput, cloudChatMode, skillAgentTools, sshAgentTools } from './cloud-agent-input'
 import { cloudflareAgentTools, cloudflareWorkspace } from './cloud-agent-cloudflare'
 import { freezeAgentSkills } from './cloud-agent-skills'
-import { enabledCloudMcpServers, freezeCloudMcp } from './cloud-agent-mcp'
+import { enabledCloudMcpServers, freezeCloudMcp, getMcpDiscoveryStatus } from './cloud-agent-mcp'
 
 const str = (value: unknown, fallback = ''): string => (typeof value === 'string' ? value : fallback)
 const valueOf = (record?: StoredRecord): JsonObject => (record && isObject(record.payload.value) ? record.payload.value : {})
@@ -650,6 +658,7 @@ function ExecutionToolGroupRow({
  * 整条回复的所有思考段、中间旁白与工具组统一收拢在一个顶部折叠标题下，流式未出正文前自动展开，正文开始后自动收起。
  */
 function ThinkingExecutionBlock({
+  messageId,
   reasoning,
   steps,
   trace,
@@ -659,9 +668,12 @@ function ThinkingExecutionBlock({
   activeStatus,
   durationMs,
   isError,
+  expandedOverride,
+  onExpandedChange,
   onOpenTimeline,
   onOpenFullscreen,
 }: {
+  messageId?: string
   reasoning: string
   steps: ExecutionStepItem[]
   trace?: ExecutionTraceEvent[]
@@ -671,14 +683,27 @@ function ThinkingExecutionBlock({
   activeStatus?: string
   durationMs?: number
   isError?: boolean
+  expandedOverride?: boolean
+  onExpandedChange?: (expanded: boolean) => void
   onOpenTimeline: () => void
   onOpenFullscreen?: (req: FullscreenCodeRequest) => void
 }) {
   const shouldAutoExpand = isStreaming && !hasMainText
-  const [manualExpanded, setManualExpanded] = useState<boolean | undefined>(undefined)
+  const [localExpanded, setLocalExpanded] = useState<boolean | undefined>(undefined)
+  const manualExpanded = onExpandedChange ? expandedOverride : localExpanded
+  const setManualExpanded = (next: boolean | undefined) => {
+    if (onExpandedChange) {
+      if (next !== undefined) onExpandedChange(next)
+    } else {
+      setLocalExpanded(next)
+    }
+  }
   useEffect(() => {
-    if (isStreaming && hasMainText) setManualExpanded(false)
-  }, [isStreaming, hasMainText])
+    if (isStreaming && hasMainText) {
+      setManualExpanded(false)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messageId, isStreaming, hasMainText])
 
   const sections = useMemo(
     () => buildExecutionProcessSections(reasoning, steps, trace ?? []),
@@ -716,7 +741,7 @@ function ThinkingExecutionBlock({
           className="et-exec-header"
           onClick={() => {
             if (!expandable) return
-            if (!shouldAutoExpand) setManualExpanded(prev => !(prev ?? false))
+            if (!shouldAutoExpand) setManualExpanded(!expanded)
           }}
         >
           <span className={isStreaming && !hasMainText ? 'et-shimmer-text' : ''}>{headerLabel}</span>
@@ -1146,6 +1171,180 @@ async function modelAttachments(files: File[], imageOnly = false): Promise<Model
   return result
 }
 
+/** 独立挂载实时输出秒表的辅助组件，避免 500ms 计时刷新触发整个 Workspace 与历史消息树重渲染。 */
+const LiveReplySection = memo(function LiveReplySection({
+  liveView,
+  isLiveStreaming,
+  liveId,
+  streamingStartedAt,
+  processFinishedAt,
+  imageMode,
+  expandedOverride,
+  onExpandedChange,
+  onOpenFullscreen,
+  onOpenTimeline,
+  renderFormattedMessageText,
+  activeCloudRun,
+  remoteShown,
+  agentCommandPending,
+  agentWaitingKey,
+  onControlCloudRun,
+  onOpenAgentDialog,
+}: {
+  liveView: ModelResult & { sessionId: string; startedAt: number; messageId?: string; processFinishedAt?: number }
+  isLiveStreaming: boolean
+  liveId: string
+  streamingStartedAt?: number
+  processFinishedAt?: number
+  imageMode: boolean
+  expandedOverride?: boolean
+  onExpandedChange: (expanded: boolean) => void
+  onOpenFullscreen: (req: FullscreenCodeRequest) => void
+  onOpenTimeline: (payload: {
+    key: string
+    reasoning: string
+    steps: ExecutionStepItem[]
+    trace?: ExecutionTraceEvent[]
+    searchResults: SearchResult[]
+    durationMs?: number
+    isStreaming?: boolean
+    activeStatus?: string
+  }) => void
+  renderFormattedMessageText: (
+    text: string,
+    attachments: StoredRecord[],
+    renderFile: (attachment: StoredRecord, label?: string) => React.ReactNode,
+    isStreamingMessage?: boolean
+  ) => React.ReactNode
+  activeCloudRun?: CloudAgentRun
+  remoteShown?: CloudAgentRun | LiveRemote
+  agentCommandPending: boolean
+  agentWaitingKey?: string
+  onControlCloudRun: (task: CloudAgentRun, action: CloudAgentAction) => void
+  onOpenAgentDialog: (key: string) => void
+}) {
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
+  useEffect(() => {
+    if (!streamingStartedAt) {
+      setElapsedSeconds(0)
+      return
+    }
+    const updateTimer = () => {
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - streamingStartedAt) / 1000)))
+    }
+    updateTimer()
+    const timer = window.setInterval(updateTimer, 500)
+    return () => window.clearInterval(timer)
+  }, [streamingStartedAt])
+
+  const liveExecution = buildAiMessageExecution(liveId, {
+    text: liveView.text,
+    reasoning: liveView.reasoning,
+    ...(liveView.executionSteps?.length ? { executionSteps: liveView.executionSteps as unknown as JsonObject[] } : {}),
+    ...(liveView.executionTrace?.length ? { executionTrace: liveView.executionTrace as unknown as JsonObject[] } : {}),
+    executionStartedAt: liveView.startedAt,
+    ...(!isLiveStreaming
+      ? { executionFinishedAt: Date.now() }
+      : processFinishedAt
+        ? { executionFinishedAt: processFinishedAt }
+        : {}),
+  })
+  const liveContentText = liveExecution.contentText || (!liveExecution.processEvents.length ? liveView.text : '')
+  const liveHasMainText = Boolean(liveContentText.trim())
+  const liveProcessDurationMs =
+    liveExecution.durationMs ??
+    (processFinishedAt ? Math.max(0, processFinishedAt - liveView.startedAt) : elapsedSeconds * 1000)
+  const liveTrace = liveView.executionTrace ?? []
+  const lastTraceIsContent = liveTrace[liveTrace.length - 1]?.type === 'content'
+  const showBottomStageWait =
+    isLiveStreaming &&
+    !imageMode &&
+    liveExecution.processEvents.length > 0 &&
+    liveHasMainText &&
+    lastTraceIsContent &&
+    Boolean(liveView.activeStatus?.trim())
+
+  return (
+    <article
+      key={`live-${liveId}`}
+      data-message-id={liveId}
+      className="et-message from-assistant is-streaming"
+      aria-live="polite"
+    >
+      <div className="et-assistant-body">
+        {imageMode && !liveHasMainText ? (
+          <LoadingStageIndicator
+            text={liveView.activeStatus || '正在生成图片'}
+            elapsedSeconds={elapsedSeconds}
+          />
+        ) : (!liveHasMainText || liveExecution.hasProcess) ? (
+          <ThinkingExecutionBlock
+            messageId={liveId}
+            reasoning={liveExecution.reasoningText || liveView.reasoning}
+            steps={liveExecution.steps}
+            trace={liveExecution.processEvents}
+            searchResults={[]}
+            isStreaming={isLiveStreaming}
+            hasMainText={liveHasMainText}
+            activeStatus={liveView.activeStatus || '等待首个响应'}
+            durationMs={liveProcessDurationMs}
+            expandedOverride={expandedOverride}
+            onExpandedChange={onExpandedChange}
+            onOpenFullscreen={onOpenFullscreen}
+            onOpenTimeline={() =>
+              onOpenTimeline({
+                key: `live:${liveId}:${elapsedSeconds}`,
+                reasoning: liveExecution.reasoningText || liveView.reasoning,
+                steps: liveExecution.steps,
+                trace: liveExecution.processEvents,
+                searchResults: [],
+                durationMs: liveProcessDurationMs,
+                isStreaming: isLiveStreaming,
+                activeStatus: liveView.activeStatus,
+              })
+            }
+          />
+        ) : null}
+        {liveContentText && (
+          <div className="et-message-text">
+            {renderFormattedMessageText(liveContentText, [], () => null, true)}
+          </div>
+        )}
+        {showBottomStageWait && (
+          <LoadingStageIndicator
+            text={liveView.activeStatus || '正在处理'}
+            elapsedSeconds={elapsedSeconds}
+          />
+        )}
+        {activeCloudRun?.running && remoteShown?.messageUuid === activeCloudRun.messageUuid && (
+          <>
+            {['QUEUED', 'RUNNING', 'PAUSED'].includes(activeCloudRun.status) && (
+              <button
+                type="button"
+                className="et-exec-group-btn"
+                disabled={agentCommandPending}
+                onClick={() => onControlCloudRun(activeCloudRun, { type: activeCloudRun.status === 'PAUSED' ? 'resume' : 'pause' })}
+              >
+                {activeCloudRun.status === 'PAUSED' ? '恢复云端任务' : '暂停云端任务'}
+              </button>
+            )}
+            {agentWaitingKey && (activeCloudRun.status === 'WAITING_APPROVAL' || activeCloudRun.waitingKind === 'secret') && (
+              <button
+                type="button"
+                className="et-exec-group-btn"
+                disabled={agentCommandPending}
+                onClick={() => onOpenAgentDialog(agentWaitingKey)}
+              >
+                {activeCloudRun.waitingKind === 'secret' ? '提交凭据' : '查看审批请求'}
+              </button>
+            )}
+          </>
+        )}
+      </div>
+    </article>
+  )
+})
+
 /**
  * 聊天主工作区组件。
  * 完整对齐 EveryTalk 安卓端的顶栏胶囊、分组抽屉、AI 思考与工具时间线、代码块卡片、网页来源弹窗、生图比例弹窗、语音大屏与账号应用中心。
@@ -1355,7 +1554,10 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
 
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
-  const [streaming, setStreaming] = useState<ModelResult & { sessionId: string; startedAt: number }>()
+  const [streaming, setStreaming] = useState<
+    ModelResult & { sessionId: string; startedAt: number; messageId?: string; processFinishedAt?: number }
+  >()
+  const [expandedExecByMessage, setExpandedExecByMessage] = useState<Record<string, boolean>>({})
   // 同账号其他设备正在生成的回复，key 是会话 ID。
   const [deviceRuns, setRemoteRuns] = useState<Record<string, LiveRemote>>({})
   const [cloudRuns, setCloudRuns] = useState<Record<string, CloudAgentRun>>({})
@@ -1366,7 +1568,6 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const remoteRuns = useMemo(() => ({ ...deviceRuns, ...cloudRuns,
     ...Object.fromEntries(Object.entries(deviceRuns).filter(([id, task]) => task.running && !cloudRuns[id]?.running)),
   }), [cloudRuns, deviceRuns])
-  const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [listening, setListening] = useState(false)
   const [speakingMessage, setSpeakingMessage] = useState('')
   const [showScrollBottom, setShowScrollBottom] = useState(false)
@@ -1418,9 +1619,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const imageClient = runtime.current?.client
   const settingsRows = useMemo(() => records.filter(r => r.entity === 'user_settings' && !r.deleted), [records])
   const setting = (kind: string, key: string) => settingsRows.find(r => r.payload.kind === kind && r.payload.key === key)
-  const models = settingsRows.filter(r => r.payload.kind === 'api_configs')
-  const pinned = new Set(settingsRows.filter(r => r.payload.kind === 'pinned_items').map(r => str(r.payload.key)))
-  const memberships = settingsRows.filter(r => r.payload.kind === 'group_members')
+  const models = useMemo(() => settingsRows.filter(r => r.payload.kind === 'api_configs'), [settingsRows])
+  const pinned = useMemo(
+    () => new Set(settingsRows.filter(r => r.payload.kind === 'pinned_items').map(r => str(r.payload.key))),
+    [settingsRows]
+  )
+  const memberships = useMemo(() => settingsRows.filter(r => r.payload.kind === 'group_members'), [settingsRows])
   const groups = useMemo(
     () => [...new Set([...memberships.map(r => str(valueOf(r).groupName)).filter(Boolean), ...customGroups])],
     [memberships, customGroups]
@@ -1449,7 +1653,10 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     () => filterNonEmptySessions(allSessions, sessionIdsWithContent, activeStreamingIds),
     [allSessions, sessionIdsWithContent, activeStreamingIds]
   )
-  const sortedSessions = [...sessions].sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)))
+  const sortedSessions = useMemo(
+    () => [...sessions].sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id))),
+    [sessions, pinned]
+  )
   const activeId = draftMode ? undefined : selected && sessions.some(s => s.id === selected) ? selected : sessions[0]?.id
   const active = sessions.find(s => s.id === activeId)
   const messages = useMemo(
@@ -1459,6 +1666,21 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         .sort((a, b) => Number(a.payload.timestamp) - Number(b.payload.timestamp)),
     [records, activeId]
   )
+  // 预先按消息 ID 分组可见附件，避免流式输出期间每帧 O(M * R) 遍历全量同步记录。
+  const attachmentsByMessageId = useMemo(() => {
+    const map = new Map<string, StoredRecord[]>()
+    for (const r of records) {
+      if (r.entity !== 'attachments' || r.deleted) continue
+      if (!isUserVisibleAttachment(r)) continue
+      if (r.payload.chunkCount && r.payload.chunkIndex !== 0) continue
+      const msgId = str(r.payload.messageId)
+      if (!msgId) continue
+      const existing = map.get(msgId)
+      if (existing) existing.push(r)
+      else map.set(msgId, [r])
+    }
+    return map
+  }, [records])
   const conversation = setting('conversation_settings', activeId ?? '')
   const conversationOptions = activeId ? valueOf(conversation) : draftOptions
   const agentEnabled = conversationOptions.agentEnabled === true
@@ -1566,20 +1788,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       ? { ...remoteShown.result, ...(remoteShown.running ? {} : { activeStatus: undefined }), sessionId: activeId!, startedAt: remoteShown.startedAt }
       : undefined
 
-  // 实时更新思考与工具执行秒表（与安卓端 LoadingStageIndicator / ExecutionChainHeader 对齐）
   const streamingStartedAt = remoteRunning ? remoteShown?.startedAt : streaming?.startedAt
-  useEffect(() => {
-    if (!streamingStartedAt) {
-      setElapsedSeconds(0)
-      return
-    }
-    const updateTimer = () => {
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - streamingStartedAt) / 1000)))
-    }
-    updateTimer()
-    const timer = window.setInterval(updateTimer, 500)
-    return () => window.clearInterval(timer)
-  }, [streamingStartedAt])
 
   useEffect(
     () => () => {
@@ -1861,6 +2070,44 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     return () => { close(); cloudWatcher.current = undefined; setCloudRuns({}) }
   }, [ready, session.user.id, sessionRef, refreshSession, showCloudRun])
 
+  // 仅依据已启用 MCP 的配置签名预热工具发现，避免发送消息或无关同步变更中断探测请求。
+  const enabledMcpPrewarmKey = useMemo(
+    () =>
+      enabledCloudMcpServers(records)
+        .map(r => `${r.id}:${str(r.payload.key)}:${JSON.stringify(r.payload.value)}`)
+        .join('|'),
+    [records],
+  )
+  useEffect(() => {
+    const current = runtime.current
+    if (
+      !ready ||
+      !current?.alive ||
+      !enabledMcpPrewarmKey ||
+      session.user.id === 'local-preview-user' ||
+      snapshot.pausedEpoch !== undefined ||
+      snapshot.epoch === undefined ||
+      snapshot.secretsEpoch === undefined
+    ) return
+    const currentRecords = liveRecords.current
+    const abort = new AbortController()
+    const auth = { session: () => sessionRef.current, refresh: refreshSession }
+    const secretsEpoch = snapshot.secretsEpoch
+    let unlock: Promise<void> | undefined
+    void freezeCloudMcp(
+      auth,
+      session.user.id,
+      currentRecords,
+      abort.signal,
+      async (value, key) => {
+        await (unlock ??= current.crypto.unlock(current.client, sessionRef.current, secretsEpoch, refreshSession))
+        return current.crypto.decodeSettings(value, 'mcp_servers', key)
+      },
+      0,
+    ).catch(() => undefined)
+    return () => abort.abort()
+  }, [ready, enabledMcpPrewarmKey, session.user.id, snapshot.epoch, snapshot.pausedEpoch, snapshot.secretsEpoch, sessionRef, refreshSession, runtime])
+
   // 其他设备的运行快照、结束和云端变更：变更立即同步，结束后保留最后画面直到定稿消息到达。
   useEffect(() => {
     if (!ready || session.user.id === 'local-preview-user') return
@@ -2108,8 +2355,9 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       // 删除只发墓碑；网页视图里的本地字段（apiKey/workspaces 等）不能进入服务端扫描。
       value = {}
     }
+    const NON_SECRET_KINDS = new Set(['selected_models', 'conversation_settings', 'pinned_items', 'group_members', 'account_profile'])
     const current = currentRuntime()
-    if (!deleted) {
+    if (!deleted && !NON_SECRET_KINDS.has(targetKind)) {
       await current.crypto.unlock(current.client, sessionRef.current, snapshot.secretsEpoch ?? 0, refreshSession)
       const encoded = await current.crypto.encodeSettings(value, targetKind, targetKey)
       if (!isObject(encoded)) throw new Error('配置格式无效')
@@ -2289,7 +2537,13 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     setSelected(undefined)
   }
 
-  const reply = async (chat: StoredRecord, context: StoredRecord[], filesForModel?: File[], newChatOptions?: JsonObject): Promise<void> => {
+  const reply = async (
+    chat: StoredRecord,
+    context: StoredRecord[],
+    filesForModel?: File[],
+    newChatOptions?: JsonObject,
+    fastState?: { records: StoredRecord[]; cursor: number; epoch?: number; pausedEpoch?: number; secretsEpoch?: number },
+  ): Promise<void> => {
     const current = currentRuntime()
     const chosen = selectedModel
     if (!chosen) {
@@ -2298,7 +2552,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       throw new Error('消息已保存。请添加或同步模型后，点击「继续生成」')
     }
     if (!navigator.onLine) throw new Error('消息已离线保存，联网后可继续生成回复')
-    const state = await current.client.snapshot()
+    const state = fastState ?? (await current.client.snapshot())
     if (!isBuiltinModel(valueOf(chosen), str(chosen.payload.key))) await current.crypto.unlock(current.client, sessionRef.current, state.secretsEpoch ?? 0, refreshSession)
     let config = isBuiltinModel(valueOf(chosen), str(chosen.payload.key))
       ? builtinModels.find(model => model.model === valueOf(chosen).model)
@@ -2348,17 +2602,31 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     // 回复 ID 先定下来：实时快照和定稿消息用同一个 ID，其他设备才能无缝换成正式消息。
     const replyId = crypto.randomUUID()
     let live: ReturnType<typeof livePublisher> | undefined
-    setStreaming({ text: '', reasoning: '', sessionId: chat.id, startedAt })
+    setStreaming({
+      text: '',
+      reasoning: '',
+      activeStatus: imageOnly ? '正在生成图片' : '等待首个响应',
+      sessionId: chat.id,
+      startedAt,
+      messageId: replyId,
+    })
     try {
       const auth = { session: () => sessionRef.current, refresh: refreshSession }
       let mcp: Awaited<ReturnType<typeof freezeCloudMcp>> = { tools: [], guide: '' }
       const secretsEpoch = state.secretsEpoch
       if (!preview && !imageOnly && state.pausedEpoch === undefined && state.epoch !== undefined && secretsEpoch !== undefined && enabledCloudMcpServers(state.records).length) {
         let unlock: Promise<void> | undefined
-        mcp = await freezeCloudMcp(auth, session.user.id, state.records, abort.signal, async (value, key) => {
-          await (unlock ??= current.crypto.unlock(current.client, sessionRef.current, secretsEpoch, refreshSession))
-          return current.crypto.decodeSettings(value, 'mcp_servers', key)
-        })
+        mcp = await freezeCloudMcp(
+          auth,
+          session.user.id,
+          state.records,
+          abort.signal,
+          async (value, key) => {
+            await (unlock ??= current.crypto.unlock(current.client, sessionRef.current, secretsEpoch, refreshSession))
+            return current.crypto.decodeSettings(value, 'mcp_servers', key)
+          },
+          4_000,
+        )
       }
       abort.signal.throwIfAborted()
       if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return
@@ -2566,23 +2834,75 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         return
       }
       const request = modelRequest(config, context, system, attachments)
-      const result = await generate(
-        sessionRef.current,
-        nativeSearch ? withNativeWebSearch(request, config) : request,
-        abort.signal,
-        partial => {
-          live?.update(partial)
-          if (current.alive) setStreaming({ ...partial, sessionId: chat.id, startedAt })
-        },
-        refreshSession,
-        tools
-      )
+      let pendingPartial: ModelResult | undefined
+      let rafHandle = 0
+      let processFinishedAt: number | undefined
+      const flushDelta = () => {
+        rafHandle = 0
+        if (!pendingPartial || !current.alive) return
+        const nextPartial = pendingPartial
+        pendingPartial = undefined
+        const execView = buildAiMessageExecution(replyId, {
+          text: nextPartial.text,
+          reasoning: nextPartial.reasoning,
+          ...(nextPartial.executionSteps?.length ? { executionSteps: nextPartial.executionSteps as unknown as JsonObject[] } : {}),
+          ...(nextPartial.executionTrace?.length ? { executionTrace: nextPartial.executionTrace as unknown as JsonObject[] } : {}),
+        })
+        if (execView.contentText.trim() && processFinishedAt === undefined) {
+          processFinishedAt = Date.now()
+        } else if (!execView.contentText.trim() && nextPartial.executionSteps?.some(step => !step.completed)) {
+          processFinishedAt = undefined
+        }
+        setStreaming({
+          ...nextPartial,
+          sessionId: chat.id,
+          startedAt,
+          messageId: replyId,
+          ...(processFinishedAt !== undefined ? { processFinishedAt } : {}),
+        })
+      }
+      const result = await (async () => {
+        try {
+          return await generate(
+            sessionRef.current,
+            nativeSearch ? withNativeWebSearch(request, config) : request,
+            abort.signal,
+            partial => {
+              live?.update(partial)
+              if (!current.alive) return
+              const prevSteps = pendingPartial?.executionSteps?.length ?? 0
+              const nextSteps = partial.executionSteps?.length ?? 0
+              const isImmediate = !pendingPartial && !partial.text && !partial.reasoning
+              pendingPartial = partial
+              if (isImmediate || partial.activeStatus || nextSteps !== prevSteps) {
+                if (rafHandle) {
+                  window.cancelAnimationFrame(rafHandle)
+                  rafHandle = 0
+                }
+                flushDelta()
+              } else if (!rafHandle) {
+                rafHandle = window.requestAnimationFrame(flushDelta)
+              }
+            },
+            refreshSession,
+            tools
+          )
+        } finally {
+          if (rafHandle) {
+            window.cancelAnimationFrame(rafHandle)
+            rafHandle = 0
+          }
+          flushDelta()
+        }
+      })()
       if (!current.alive || abort.signal.aborted) return
       const fresh = await current.client.snapshot()
       const storedChat = fresh.records.find(r => r.entity === 'sessions' && r.id === chat.id)
       if (storedChat?.deleted || context.some(m => fresh.records.some(r => r.id === m.id && r.entity === 'messages' && r.deleted))) throw new Error('这段对话已在另一端删除，回复未保存')
       const now = updated(storedChat ?? chat),
         id = replyId
+      const displaySegments = result.executionTrace?.length ? serializeTraceToDisplaySegments(result.executionTrace) : undefined
+      const tokenUsage = normalizeTokenUsage(result.usage)
       await current.client.saveRecords([
         recordOf('messages', id, {
           sessionId: chat.id,
@@ -2595,10 +2915,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           providerName: str(config.provider),
           ...(result.reasoning ? { reasoning: result.reasoning } : {}),
           ...(result.executionSteps?.length ? { executionSteps: result.executionSteps as unknown as JsonObject[] } : {}),
+          ...(displaySegments?.length ? { displaySegments } : {}),
+          ...(tokenUsage ? { tokenUsage } : {}),
           ...(webSearchResults.length ? { webSearchResults } : {}),
           executionStartedAt: startedAt,
           executionFinishedAt: now,
-          executionDurationMs: Math.max(0, now - startedAt),
+          executionDurationMs: Math.max(0, (processFinishedAt ?? now) - startedAt),
         }),
         recordOf('sessions', chat.id, { ...(storedChat ?? chat).payload, clientModifiedAt: now, lastModifiedTimestamp: now }),
       ])
@@ -2708,7 +3030,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       }
       setDraft('')
       setFiles([])
-      // 用户消息落盘后立即展示等待态指示器，消除连接模型/MCP 发现前的空白空窗期。
+      // 用户消息落盘后立即展示等待态指示器，并后台触发变更同步，不让快照等待拖慢首字发出。
       setStreaming({
         text: '',
         reasoning: '',
@@ -2716,11 +3038,23 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         sessionId: chat.id,
         startedAt: Date.now(),
       })
-      await changed()
-      const context = liveRecords.current
+      void changed()
+      const mergedRecords = [
+        ...liveRecords.current.filter(r => r.id !== user.id && r.id !== chat.id && !resources.some(res => res.id === r.id)),
+        user,
+        chat,
+        ...resources,
+      ]
+      const context = mergedRecords
         .filter(r => r.entity === 'messages' && !r.deleted && r.payload.sessionId === chat.id && r.id !== id)
         .sort((a, b) => Number(a.payload.timestamp) - Number(b.payload.timestamp))
-      await reply(chat, [...context, user], pendingFiles, newChatOptions)
+      await reply(chat, [...context, user], pendingFiles, newChatOptions, {
+        records: mergedRecords,
+        cursor: snapshot.cursor,
+        epoch: snapshot.epoch,
+        pausedEpoch: snapshot.pausedEpoch,
+        secretsEpoch: snapshot.secretsEpoch,
+      })
     } catch (value) {
       setStreaming(undefined)
       if (runtime.current?.alive && !(value instanceof DOMException && value.name === 'AbortError')) {
@@ -2880,26 +3214,38 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     closeAllMenus()
   }
 
-  const groupedSessionIds = new Set(memberships.map(m => str(valueOf(m).conversationId)).filter(Boolean))
-  const pinnedSessions = sortedSessions.filter(item => pinned.has(item.id) && !groupedSessionIds.has(item.id))
-  const ungroupedSessions = sortedSessions.filter(item => !pinned.has(item.id) && !groupedSessionIds.has(item.id))
+  const groupedSessionIds = useMemo(
+    () => new Set(memberships.map(m => str(valueOf(m).conversationId)).filter(Boolean)),
+    [memberships]
+  )
+  const pinnedSessions = useMemo(
+    () => sortedSessions.filter(item => pinned.has(item.id) && !groupedSessionIds.has(item.id)),
+    [sortedSessions, pinned, groupedSessionIds]
+  )
+  const ungroupedSessions = useMemo(
+    () => sortedSessions.filter(item => !pinned.has(item.id) && !groupedSessionIds.has(item.id)),
+    [sortedSessions, pinned, groupedSessionIds]
+  )
 
   /**
    * 渲染含完整 Markdown、语法高亮代码块、数学公式与文件引用的消息正文。
    */
-  const renderFormattedMessageText = (
-    text: string,
-    attachments: StoredRecord[],
-    renderFile: (attachment: StoredRecord, label?: string) => React.ReactNode,
-    isStreamingMessage = false
-  ) => (
-    <MarkdownContent
-      text={text}
-      attachments={attachments}
-      renderFile={renderFile}
-      isStreaming={isStreamingMessage}
-      onOpenFullscreen={item => setFullscreenCode(item)}
-    />
+  const renderFormattedMessageText = useCallback(
+    (
+      text: string,
+      attachments: StoredRecord[],
+      renderFile: (attachment: StoredRecord, label?: string) => React.ReactNode,
+      isStreamingMessage = false
+    ) => (
+      <MarkdownContent
+        text={text}
+        attachments={attachments}
+        renderFile={renderFile}
+        isStreaming={isStreamingMessage}
+        onOpenFullscreen={item => setFullscreenCode(item)}
+      />
+    ),
+    []
   )
 
   /**
@@ -2987,6 +3333,565 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       </div>
     )
   }
+
+  const testMcpServer = useCallback(async (record: StoredRecord) => {
+    const current = runtime.current
+    if (!current?.ready || !current.alive) throw new Error('工作区尚未准备好')
+    if (session.user.id === 'local-preview-user') {
+      return { ok: false, tools: [], error: '本地免登录预览模式无法连接远端 MCP 代理' }
+    }
+    const rawKey = str(record.payload.key)
+    const contractKey = isCanonicalUuid(rawKey) ? rawKey.toLowerCase() : await canonicalSettingKey('mcp_servers', rawKey)
+    const contractRecord = liveRecords.current.find(
+      r => r.entity === 'user_settings' && !r.deleted && r.payload.kind === 'mcp_servers' && str(r.payload.key) === contractKey
+    )
+    if (!contractRecord) {
+      return { ok: false, tools: [], error: '配置尚未写入同步存储，请稍后再试' }
+    }
+    const auth = { session: () => sessionRef.current, refresh: refreshSession }
+    const secretsEpoch = snapshot.secretsEpoch ?? 0
+    let unlock: Promise<void> | undefined
+    const abort = new AbortController()
+    const { tools } = await freezeCloudMcp(
+      auth,
+      session.user.id,
+      [contractRecord],
+      abort.signal,
+      async (value, key) => {
+        await (unlock ??= current.crypto.unlock(current.client, sessionRef.current, secretsEpoch, refreshSession))
+        return current.crypto.decodeSettings(value, 'mcp_servers', key)
+      },
+      12_000,
+    )
+    const localId = str(valueOf(contractRecord).localId, contractKey)
+    const status = getMcpDiscoveryStatus(session.user.id, localId) ?? getMcpDiscoveryStatus(session.user.id, rawKey)
+    const discoveredList =
+      status?.tools ??
+      tools
+        .filter(t => t.binding.kind === 'mcp')
+        .map(t => ({ name: String(t.binding.remoteName ?? t.name), description: t.description }))
+    if (discoveredList.length > 0) {
+      const val = valueOf(record)
+      writeSettingExtras(session.user.id, 'mcp_servers', contractKey, {
+        preset: str(val.preset, 'CUSTOM'),
+        description: str(val.description, str(val.url)),
+        tools: discoveredList,
+      })
+      await changed()
+      return { ok: true, tools: discoveredList }
+    }
+    return { ok: false, tools: [], error: status?.error || '未发现可用工具，请检查端点地址、协议或授权状态' }
+  }, [runtime, session.user.id, snapshot.secretsEpoch, sessionRef, refreshSession, changed])
+
+  const messageActionsRef = useRef({
+    run,
+    previewAttachment,
+    download,
+    shareFile,
+    regenerateFromMessage,
+    readAloud,
+    exportMessageMarkdown,
+  })
+  messageActionsRef.current = {
+    run,
+    previewAttachment,
+    download,
+    shareFile,
+    regenerateFromMessage,
+    readAloud,
+    exportMessageMarkdown,
+  }
+
+  const renderedMessages = useMemo(
+    () =>
+      messages.map(message => {
+              const isUser = message.payload.sender === 'User'
+              const attachments = attachmentsByMessageId.get(message.id) ?? []
+              const archived = archiveViews[message.id]
+              const searchResults = readSearchResults(archived?.rawMessage?.webSearchResults ?? message.payload.webSearchResults)
+              const execution = !isUser
+                ? buildAiMessageExecution(message.id, message.payload, archived?.rawMessage)
+                : undefined
+              const body = isUser ? bodySegments(message.payload) : undefined
+              const messageText = isUser
+                ? archived?.text || (body ? body.map(part => part.type === 'text' ? part.text : '').join('') : str(message.payload.text))
+                : execution?.contentText || archived?.text || str(message.payload.text)
+              const reasoningText = execution?.reasoningText || archived?.reasoning || str(message.payload.reasoning)
+              const steps = execution?.steps ?? []
+              const messageIsError = message.payload.isError === true || archived?.rawMessage?.isError === true
+              const messageExecutionStatus = str(message.payload.executionStatus) || str(archived?.rawMessage?.executionStatus)
+
+              const fileParts = messageFileParts(messageText, attachments)
+              const referencedIds = new Set(fileParts.flatMap(part => (part.attachment ? [part.attachment.id] : [])))
+              const remainingAttachments = attachments.filter(attachment => !referencedIds.has(attachment.id))
+              const renderFile = (attachment: StoredRecord, label?: string) => (
+                <MessageFileLink
+                  attachment={attachment}
+                  label={label}
+                  savedPath={downloads.savedPaths[attachmentDownloadKey(attachment)]}
+                  onOpen={() => messageActionsRef.current.run(() => messageActionsRef.current.previewAttachment(attachment))}
+                  onSave={() => messageActionsRef.current.download(attachment)}
+                  onShare={fileSharing ? () => messageActionsRef.current.shareFile(attachment) : undefined}
+                />
+              )
+              const renderAttachmentList = (isUserSide = false) => {
+                if (remainingAttachments.length === 0) return null
+                const imageItems = remainingAttachments.filter(att => str(att.payload.kind) === 'image' && imageClient)
+                const fileItems = remainingAttachments.filter(att => !(str(att.payload.kind) === 'image' && imageClient))
+                return (
+                  <div className={`et-attachments${isUserSide ? ' is-user-side' : ''}`}>
+                    {imageItems.length > 0 && (
+                      <div className={isUserSide ? 'et-user-image-strip' : 'et-ai-image-stack'}>
+                        {imageItems.map(attachment => (
+                          <div key={attachment.id} className={isUserSide ? 'et-user-image-thumb' : 'et-image-preview'}>
+                            <SyncedImage
+                              attachment={attachment}
+                              records={records}
+                              client={imageClient!}
+                              session={sessionRef.current}
+                              refreshSession={refreshSession}
+                              onOpenLightbox={info => setImageLightbox(info)}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {fileItems.length > 0 && (
+                      <div className="et-attachment-files">
+                        {fileItems.map(attachment => (
+                          <div key={attachment.id} className="et-attachment-item">
+                            {renderFile(attachment)}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )
+              }
+
+              const isUserExpanded = expandedUserMessages[message.id] === true
+              const hasUserTextContent = Boolean(messageText.trim()) || Boolean(body?.some(part => part.type === 'skill'))
+              const messageModelName = str(message.payload.modelName, modelLabel)
+              const rawUsage = isObject(message.payload.tokenUsage) ? (message.payload.tokenUsage as Record<string, unknown>) : undefined
+              const rawSnapshot = isObject(message.payload.contextUsageSnapshot)
+                ? (message.payload.contextUsageSnapshot as Record<string, unknown>)
+                : undefined
+              const rawModelParams = valueOf(selectedModel).modelParameters
+              const selectedModelParams = isObject(rawModelParams) ? (rawModelParams as Record<string, unknown>) : undefined
+              const modelMaxCtx = Number(
+                rawSnapshot?.contextWindowTokens ??
+                  selectedModelParams?.maxContextTokens ??
+                  selectedModelParams?.contextLimit ??
+                  128000
+              )
+              const contextWindowTokens = Number.isFinite(modelMaxCtx) && modelMaxCtx > 0 ? modelMaxCtx : 128000
+              const hasUsageData = Boolean(rawUsage || rawSnapshot)
+              const estOutput = Math.max(1, Math.round((messageText.length + reasoningText.length) * 0.65))
+              const inputTokens = Number(rawUsage?.inputTokens ?? rawSnapshot?.measuredInputTokens ?? rawSnapshot?.estimatedInputTokens ?? 0)
+              const outputTokens = Number(rawUsage?.outputTokens ?? rawSnapshot?.measuredOutputTokens ?? estOutput)
+              const totalTokens = Number(rawUsage?.totalTokens ?? inputTokens + outputTokens)
+              const conversationTotalTokens = Number(rawSnapshot?.conversationLifetimeTokens ?? totalTokens)
+              const isMeasuredUsage = Boolean(rawUsage || rawSnapshot?.dataSource === 'MEASURED')
+              const currentContextTokens = Number(rawSnapshot?.activeContextTokensOverride ?? (inputTokens > 0 ? inputTokens : totalTokens))
+              const usageFraction = Math.min(1, Math.max(0, currentContextTokens / contextWindowTokens))
+              const usageColor = resolveContextUsageColor(usageFraction)
+              const isAiMenuOpen = aiMenuMessageId === message.id
+              const isContextPopupOpen = contextPopupMessageId === message.id
+              const isIncompleteMessage = message.payload.isIncomplete === true
+
+              return (
+                <article
+                  key={message.id}
+                  data-message-id={message.id}
+                  className={`et-message ${isUser ? 'from-user' : 'from-assistant'} ${highlightedMessageId === message.id ? 'is-highlighted' : ''}`}
+                >
+                  {isUser ? (
+                    <div className="et-user-column">
+                      {renderAttachmentList(true)}
+                      {hasUserTextContent && (
+                        <div className="et-user-bubble">
+                          <UserBubbleClamp
+                            expanded={isUserExpanded}
+                            onToggle={() => setExpandedUserMessages(prev => ({ ...prev, [message.id]: !isUserExpanded }))}
+                          >
+                            {body ? (
+                              <span className="et-body-segments">
+                                {body.map((part, index) => part.type === 'skill' ? (
+                                  <span key={index} className="et-skill-file-chip">
+                                    {part.displayName || part.skillId}
+                                  </span>
+                                ) : part.text ? (
+                                  <MessageFileText key={index} parts={messageFileParts(part.text, attachments)} renderFile={renderFile} />
+                                ) : null)}
+                              </span>
+                            ) : (
+                              <MessageFileText parts={fileParts} renderFile={renderFile} />
+                            )}
+                          </UserBubbleClamp>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="et-assistant-body">
+                      {(execution?.hasProcess || searchResults.length > 0 || messageIsError) && (
+                        <ThinkingExecutionBlock
+                          messageId={message.id}
+                          reasoning={reasoningText}
+                          steps={steps}
+                          trace={execution?.processEvents}
+                          searchResults={searchResults}
+                          isStreaming={false}
+                          hasMainText={Boolean(messageText.trim())}
+                          activeStatus={messageExecutionStatus || undefined}
+                          durationMs={execution?.durationMs}
+                          isError={messageIsError}
+                          expandedOverride={expandedExecByMessage[message.id]}
+                          onExpandedChange={next =>
+                            setExpandedExecByMessage(prev => ({ ...prev, [message.id]: next }))
+                          }
+                          onOpenFullscreen={item => setFullscreenCode(item)}
+                          onOpenTimeline={() =>
+                            setTimelineModal({
+                              key: `${message.id}:${steps.length}:${execution?.processEvents.length ?? 0}`,
+                              reasoning: reasoningText,
+                              steps,
+                              trace: execution?.processEvents,
+                              searchResults,
+                              durationMs: execution?.durationMs,
+                              isStreaming: false,
+                              isError: messageIsError,
+                              activeStatus: messageExecutionStatus || undefined,
+                            })
+                          }
+                        />
+                      )}
+
+                      {isIncompleteMessage && (
+                        <div className="et-incomplete-badge">回复未完整结束</div>
+                      )}
+
+                      {/* 网页来源胶囊按钮（对齐安卓端 ChatAiMessageComponents.kt：置于思考过程下方、AI 正文上方） */}
+                      {searchResults.length > 0 && (
+                        <button
+                          type="button"
+                          className="et-sources-pill"
+                          onClick={() => setSourcesDialog(searchResults)}
+                        >
+                          <span className="et-sources-icon-stack">
+                            {searchResults.slice(0, 3).map(item => (
+                              <span key={item.url} className="et-sources-favicon">
+                                <img src={siteFaviconUrl(item.url)} alt="" loading="lazy" />
+                              </span>
+                            ))}
+                          </span>
+                          <span>{searchResults.length} 个网页来源</span>
+                        </button>
+                      )}
+
+                      {Boolean(messageText) && (
+                        <div className="et-message-text">
+                          {renderFormattedMessageText(messageText, attachments, renderFile)}
+                        </div>
+                      )}
+
+                      {renderAttachmentList(false)}
+                    </div>
+                  )}
+
+                  {/* 消息底部操作栏（对齐安卓端 AiMessageFooterItem / AiMessagePopupMenu 与 User MessageContextMenu） */}
+                  <div className="et-message-tools" onClick={e => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      className={`et-msg-circle-btn ${isUser ? 'is-user-btn' : ''}`}
+                      aria-label="复制消息"
+                      title="复制全文"
+                      onClick={() =>
+                        void messageActionsRef.current.run(async () => {
+                          await navigator.clipboard.writeText(messageText)
+                          setCopied(message.id)
+                          window.setTimeout(() => setCopied(''), 1500)
+                        })
+                      }
+                    >
+                      {copied === message.id ? <Check size={17} /> : <Copy size={17} />}
+                    </button>
+
+                    {isUser ? (
+                      <>
+                        <button
+                          type="button"
+                          className="et-msg-circle-btn is-user-btn"
+                          aria-label="编辑并重发"
+                          title="编辑消息内容"
+                          onClick={() => {
+                            setDraft(messageText)
+                            input.current?.focus()
+                          }}
+                        >
+                          <Edit3 size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          className="et-msg-circle-btn is-user-btn"
+                          aria-label="重新生成回复"
+                          title="基于此条消息重新生成回复"
+                          disabled={busy}
+                          onClick={() => void messageActionsRef.current.regenerateFromMessage(message)}
+                        >
+                          <RefreshCw size={16} />
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="et-msg-circle-btn"
+                          aria-label="分享回复"
+                          title="分享或复制内容"
+                          onClick={() => {
+                            if (typeof navigator !== 'undefined' && navigator.share) {
+                              void navigator.share({ text: messageText }).catch(() => null)
+                            } else {
+                              void navigator.clipboard.writeText(messageText)
+                              setCopied(message.id)
+                              window.setTimeout(() => setCopied(''), 1500)
+                            }
+                          }}
+                        >
+                          <Share2 size={17} />
+                        </button>
+
+                        <button
+                          type="button"
+                          className="et-msg-circle-btn"
+                          aria-label={speakingMessage === message.id ? '停止朗读' : '朗读回复'}
+                          title={speakingMessage === message.id ? '停止朗读' : '朗读回复'}
+                          onClick={() => void messageActionsRef.current.readAloud(message.id, messageText)}
+                        >
+                          {speakingMessage === message.id ? <VolumeX size={17} /> : <Volume2 size={17} />}
+                        </button>
+
+                        {/* 上下文用量圆环按钮（完全对齐安卓端 AiContextUsageButton & AiContextUsagePopupContent） */}
+                        <div className="et-menu-anchor">
+                          <button
+                            type="button"
+                            className="et-context-ring-btn"
+                            data-menu-trigger="true"
+                            aria-label="查看上下文用量"
+                            title={`上下文用量 · ${totalTokens.toLocaleString()} tokens (${Math.round(usageFraction * 100)}%)`}
+                            onClick={() => {
+                              setContextPopupMessageId(isContextPopupOpen ? undefined : message.id)
+                              setAiMenuMessageId(undefined)
+                            }}
+                          >
+                            <ContextUsageRing fraction={usageFraction} hasData={hasUsageData || totalTokens > 0} />
+                          </button>
+
+                          {isContextPopupOpen && (
+                            <div className="et-floating-card align-bottom-left et-context-stats-card" role="dialog" aria-label="上下文统计">
+                              <div className="et-context-card-head">
+                                <strong>上下文用量</strong>
+                                <span className={`et-context-source-badge ${isMeasuredUsage ? 'is-measured' : ''}`}>
+                                  {isMeasuredUsage ? '实测' : '估算'}
+                                </span>
+                              </div>
+
+                              <div className="et-context-section-label">本次请求</div>
+                              <div className="et-context-dir-grid">
+                                <div className="et-context-dir-item">
+                                  <span className="et-context-dir-icon is-input"><ArrowUp size={14} /></span>
+                                  <div className="et-context-dir-text">
+                                    <small>输入</small>
+                                    <strong style={{ color: '#10A37F' }}>{inputTokens.toLocaleString()}</strong>
+                                  </div>
+                                </div>
+                                <div className="et-context-dir-item">
+                                  <span className="et-context-dir-icon is-output"><ArrowDown size={14} /></span>
+                                  <div className="et-context-dir-text">
+                                    <small>输出</small>
+                                    <strong style={{ color: '#6D5BD0' }}>{outputTokens.toLocaleString()}</strong>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="et-context-divider" />
+
+                              <div className="et-context-stat-row">
+                                <span>会话累计</span>
+                                <strong className="et-context-compact-total">{formatCompactUsageTokens(conversationTotalTokens)}</strong>
+                              </div>
+
+                              <div className="et-context-window-grid">
+                                <div className="et-context-metric">
+                                  <small>当前上下文</small>
+                                  <strong style={{ color: usageColor }}>{currentContextTokens.toLocaleString()}</strong>
+                                </div>
+                                <div className="et-context-metric">
+                                  <small>上下文窗口</small>
+                                  <strong>{contextWindowTokens.toLocaleString()}</strong>
+                                </div>
+                              </div>
+
+                              <div className="et-context-progress-track" aria-hidden="true">
+                                <span
+                                  className="et-context-progress-fill"
+                                  style={{ width: `${Math.round(usageFraction * 100)}%`, background: usageColor }}
+                                />
+                              </div>
+
+                              <div className="et-context-meta-foot">
+                                <span>{messageModelName || '默认模型'}</span>
+                                {formatExecutionDuration(execution?.durationMs) && (
+                                  <span>{`耗时 ${formatExecutionDuration(execution?.durationMs)}`}</span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* 更多操作悬浮卡片（对齐安卓端 AiMessagePopupMenu：重新生成、切换模型重答、导出文本、举报不当内容） */}
+                        <div className="et-menu-anchor">
+                          <button
+                            type="button"
+                            className="et-msg-circle-btn"
+                            data-menu-trigger="true"
+                            aria-label="更多消息操作"
+                            title="更多操作"
+                            onClick={() => {
+                              setAiMenuMessageId(isAiMenuOpen ? undefined : message.id)
+                              setAiMenuPickerMode(false)
+                              setContextPopupMessageId(undefined)
+                            }}
+                          >
+                            <MoreHorizontal size={18} />
+                          </button>
+
+                          {isAiMenuOpen && (
+                            <div
+                              className={`et-floating-card align-bottom-left${aiMenuPickerMode ? ' et-model-dropdown' : ''}`}
+                              role="menu"
+                            >
+                              {!aiMenuPickerMode ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="et-floating-item"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setAiMenuMessageId(undefined)
+                                      void messageActionsRef.current.regenerateFromMessage(message)
+                                    }}
+                                  >
+                                    <RefreshCw size={16} />
+                                    <span className="et-floating-item-label">重新生成</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="et-floating-item"
+                                    disabled={busy}
+                                    onClick={() => setAiMenuPickerMode(true)}
+                                  >
+                                    <Sparkles size={16} />
+                                    <span className="et-floating-item-label">{messageModelName || '切换模型'}</span>
+                                    <ChevronRight size={15} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="et-floating-item"
+                                    onClick={() => {
+                                      setAiMenuMessageId(undefined)
+                                      messageActionsRef.current.exportMessageMarkdown(message)
+                                    }}
+                                  >
+                                    <FileDown size={16} />
+                                    <span className="et-floating-item-label">导出文本 (.md)</span>
+                                  </button>
+                                  <div className="et-floating-divider" />
+                                  <button
+                                    type="button"
+                                    className="et-floating-item et-danger"
+                                    disabled={reported.includes(message.id)}
+                                    onClick={() => {
+                                      setAiMenuMessageId(undefined)
+                                      setReport({ message, category: 'OTHER', details: '', sending: false })
+                                    }}
+                                  >
+                                    <Flag size={16} />
+                                    <span className="et-floating-item-label">
+                                      {reported.includes(message.id) ? '已举报该内容' : '举报不当内容'}
+                                    </span>
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="et-floating-item"
+                                    onClick={() => setAiMenuPickerMode(false)}
+                                  >
+                                    <span className="et-floating-item-label" style={{ color: 'var(--muted)', fontSize: 12 }}>
+                                      ← 选择模型重答
+                                    </span>
+                                  </button>
+                                  <div className="et-floating-divider" />
+                                  <div className="et-floating-list">
+                                    {models.map(m => {
+                                      const key = str(m.payload.key)
+                                      const label = str(valueOf(m).name, str(valueOf(m).model))
+                                      return (
+                                        <button
+                                          key={m.id}
+                                          type="button"
+                                          className="et-floating-item"
+                                          onClick={() => {
+                                            setAiMenuMessageId(undefined)
+                                            setAiMenuPickerMode(false)
+                                            setConfirmRegenerate({ message, modelKey: key, modelLabel: label })
+                                          }}
+                                        >
+                                          <ModelIcon model={str(valueOf(m).model)} />
+                                          <span className="et-floating-item-label">{label}</span>
+                                        </button>
+                                      )
+                                    })}
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </article>
+              )
+            }),
+    [
+      messages,
+      attachmentsByMessageId,
+      archiveViews,
+      downloads.savedPaths,
+      fileSharing,
+      imageClient,
+      records,
+      sessionRef,
+      refreshSession,
+      expandedUserMessages,
+      modelLabel,
+      selectedModel,
+      aiMenuMessageId,
+      aiMenuPickerMode,
+      contextPopupMessageId,
+      highlightedMessageId,
+      expandedExecByMessage,
+      renderFormattedMessageText,
+      copied,
+      busy,
+      speakingMessage,
+      reported,
+      models,
+    ],
+  )
 
   return (
     <main
@@ -3683,527 +4588,35 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               )
             )}
 
-            {messages.map(message => {
-              const isUser = message.payload.sender === 'User'
-              const attachments = records.filter(
-                r =>
-                  r.entity === 'attachments' &&
-                  !r.deleted &&
-                  r.payload.messageId === message.id &&
-                  isUserVisibleAttachment(r) &&
-                  (!r.payload.chunkCount || r.payload.chunkIndex === 0)
-              )
-              const archived = archiveViews[message.id]
-              const searchResults = readSearchResults(archived?.rawMessage?.webSearchResults ?? message.payload.webSearchResults)
-              const execution = !isUser
-                ? buildAiMessageExecution(message.id, message.payload, archived?.rawMessage)
-                : undefined
-              const body = isUser ? bodySegments(message.payload) : undefined
-              const messageText = isUser
-                ? archived?.text || (body ? body.map(part => part.type === 'text' ? part.text : '').join('') : str(message.payload.text))
-                : execution?.contentText || archived?.text || str(message.payload.text)
-              const reasoningText = execution?.reasoningText || archived?.reasoning || str(message.payload.reasoning)
-              const steps = execution?.steps ?? []
-              const messageIsError = message.payload.isError === true || archived?.rawMessage?.isError === true
-              const messageExecutionStatus = str(message.payload.executionStatus) || str(archived?.rawMessage?.executionStatus)
+            {renderedMessages}
 
-              const fileParts = messageFileParts(messageText, attachments)
-              const referencedIds = new Set(fileParts.flatMap(part => (part.attachment ? [part.attachment.id] : [])))
-              const remainingAttachments = attachments.filter(attachment => !referencedIds.has(attachment.id))
-              const renderFile = (attachment: StoredRecord, label?: string) => (
-                <MessageFileLink
-                  attachment={attachment}
-                  label={label}
-                  savedPath={downloads.savedPaths[attachmentDownloadKey(attachment)]}
-                  onOpen={() => run(() => previewAttachment(attachment))}
-                  onSave={() => download(attachment)}
-                  onShare={fileSharing ? () => shareFile(attachment) : undefined}
+            {liveView && (() => {
+              const liveId = streaming?.sessionId === activeId
+                ? streaming?.messageId ?? 'live'
+                : remoteShown?.messageUuid ?? 'live'
+              const isLiveStreaming = liveView === streaming || remoteRunning
+              return (
+                <LiveReplySection
+                  liveView={liveView}
+                  isLiveStreaming={isLiveStreaming}
+                  liveId={liveId}
+                  streamingStartedAt={streamingStartedAt}
+                  processFinishedAt={streaming?.processFinishedAt}
+                  imageMode={imageMode}
+                  expandedOverride={expandedExecByMessage[liveId]}
+                  onExpandedChange={next => setExpandedExecByMessage(prev => ({ ...prev, [liveId]: next }))}
+                  onOpenFullscreen={item => setFullscreenCode(item)}
+                  onOpenTimeline={payload => setTimelineModal(payload)}
+                  renderFormattedMessageText={renderFormattedMessageText}
+                  activeCloudRun={activeCloudRun}
+                  remoteShown={remoteShown}
+                  agentCommandPending={agentCommandPending}
+                  agentWaitingKey={agentWaitingKey}
+                  onControlCloudRun={(task, action) => void controlCloudRun(task, action)}
+                  onOpenAgentDialog={key => setAgentDialog(key)}
                 />
               )
-              const renderAttachmentList = (isUserSide = false) => {
-                if (remainingAttachments.length === 0) return null
-                const imageItems = remainingAttachments.filter(att => str(att.payload.kind) === 'image' && imageClient)
-                const fileItems = remainingAttachments.filter(att => !(str(att.payload.kind) === 'image' && imageClient))
-                return (
-                  <div className={`et-attachments${isUserSide ? ' is-user-side' : ''}`}>
-                    {imageItems.length > 0 && (
-                      <div className={isUserSide ? 'et-user-image-strip' : 'et-ai-image-stack'}>
-                        {imageItems.map(attachment => (
-                          <div key={attachment.id} className={isUserSide ? 'et-user-image-thumb' : 'et-image-preview'}>
-                            <SyncedImage
-                              attachment={attachment}
-                              records={records}
-                              client={imageClient!}
-                              session={sessionRef.current}
-                              refreshSession={refreshSession}
-                              onOpenLightbox={info => setImageLightbox(info)}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {fileItems.length > 0 && (
-                      <div className="et-attachment-files">
-                        {fileItems.map(attachment => (
-                          <div key={attachment.id} className="et-attachment-item">
-                            {renderFile(attachment)}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )
-              }
-
-              const isUserExpanded = expandedUserMessages[message.id] === true
-              const hasUserTextContent = Boolean(messageText.trim()) || Boolean(body?.some(part => part.type === 'skill'))
-              const messageModelName = str(message.payload.modelName, modelLabel)
-              const rawUsage = isObject(message.payload.tokenUsage) ? (message.payload.tokenUsage as Record<string, unknown>) : undefined
-              const rawSnapshot = isObject(message.payload.contextUsageSnapshot)
-                ? (message.payload.contextUsageSnapshot as Record<string, unknown>)
-                : undefined
-              const rawModelParams = valueOf(selectedModel).modelParameters
-              const selectedModelParams = isObject(rawModelParams) ? (rawModelParams as Record<string, unknown>) : undefined
-              const modelMaxCtx = Number(
-                rawSnapshot?.contextWindowTokens ??
-                  selectedModelParams?.maxContextTokens ??
-                  selectedModelParams?.contextLimit ??
-                  128000
-              )
-              const contextWindowTokens = Number.isFinite(modelMaxCtx) && modelMaxCtx > 0 ? modelMaxCtx : 128000
-              const hasUsageData = Boolean(rawUsage || rawSnapshot)
-              const estOutput = Math.max(1, Math.round((messageText.length + reasoningText.length) * 0.65))
-              const inputTokens = Number(rawUsage?.inputTokens ?? rawSnapshot?.measuredInputTokens ?? rawSnapshot?.estimatedInputTokens ?? 0)
-              const outputTokens = Number(rawUsage?.outputTokens ?? rawSnapshot?.measuredOutputTokens ?? estOutput)
-              const totalTokens = Number(rawUsage?.totalTokens ?? inputTokens + outputTokens)
-              const conversationTotalTokens = Number(rawSnapshot?.conversationLifetimeTokens ?? totalTokens)
-              const isMeasuredUsage = Boolean(rawUsage || rawSnapshot?.dataSource === 'MEASURED')
-              const currentContextTokens = Number(rawSnapshot?.activeContextTokensOverride ?? (inputTokens > 0 ? inputTokens : totalTokens))
-              const usageFraction = Math.min(1, Math.max(0, currentContextTokens / contextWindowTokens))
-              const usageColor = resolveContextUsageColor(usageFraction)
-              const isAiMenuOpen = aiMenuMessageId === message.id
-              const isContextPopupOpen = contextPopupMessageId === message.id
-              const isIncompleteMessage = message.payload.isIncomplete === true
-
-              return (
-                <article
-                  key={message.id}
-                  data-message-id={message.id}
-                  className={`et-message ${isUser ? 'from-user' : 'from-assistant'} ${highlightedMessageId === message.id ? 'is-highlighted' : ''}`}
-                >
-                  {isUser ? (
-                    <div className="et-user-column">
-                      {renderAttachmentList(true)}
-                      {hasUserTextContent && (
-                        <div className="et-user-bubble">
-                          <UserBubbleClamp
-                            expanded={isUserExpanded}
-                            onToggle={() => setExpandedUserMessages(prev => ({ ...prev, [message.id]: !isUserExpanded }))}
-                          >
-                            {body ? (
-                              <span className="et-body-segments">
-                                {body.map((part, index) => part.type === 'skill' ? (
-                                  <span key={index} className="et-skill-file-chip">
-                                    {part.displayName || part.skillId}
-                                  </span>
-                                ) : part.text ? (
-                                  <MessageFileText key={index} parts={messageFileParts(part.text, attachments)} renderFile={renderFile} />
-                                ) : null)}
-                              </span>
-                            ) : (
-                              <MessageFileText parts={fileParts} renderFile={renderFile} />
-                            )}
-                          </UserBubbleClamp>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="et-assistant-body">
-                      {(execution?.hasProcess || searchResults.length > 0 || messageIsError) && (
-                        <ThinkingExecutionBlock
-                          reasoning={reasoningText}
-                          steps={steps}
-                          trace={execution?.processEvents}
-                          searchResults={searchResults}
-                          isStreaming={false}
-                          hasMainText={Boolean(messageText.trim())}
-                          activeStatus={messageExecutionStatus || undefined}
-                          durationMs={execution?.durationMs}
-                          isError={messageIsError}
-                          onOpenFullscreen={item => setFullscreenCode(item)}
-                          onOpenTimeline={() =>
-                            setTimelineModal({
-                              key: `${message.id}:${steps.length}:${execution?.processEvents.length ?? 0}`,
-                              reasoning: reasoningText,
-                              steps,
-                              trace: execution?.processEvents,
-                              searchResults,
-                              durationMs: execution?.durationMs,
-                              isStreaming: false,
-                              isError: messageIsError,
-                              activeStatus: messageExecutionStatus || undefined,
-                            })
-                          }
-                        />
-                      )}
-
-                      {isIncompleteMessage && (
-                        <div className="et-incomplete-badge">回复未完整结束</div>
-                      )}
-
-                      {/* 网页来源胶囊按钮（对齐安卓端 ChatAiMessageComponents.kt：置于思考过程下方、AI 正文上方） */}
-                      {searchResults.length > 0 && (
-                        <button
-                          type="button"
-                          className="et-sources-pill"
-                          onClick={() => setSourcesDialog(searchResults)}
-                        >
-                          <span className="et-sources-icon-stack">
-                            {searchResults.slice(0, 3).map(item => (
-                              <span key={item.url} className="et-sources-favicon">
-                                <img src={siteFaviconUrl(item.url)} alt="" loading="lazy" />
-                              </span>
-                            ))}
-                          </span>
-                          <span>{searchResults.length} 个网页来源</span>
-                        </button>
-                      )}
-
-                      {Boolean(messageText) && (
-                        <div className="et-message-text">
-                          {renderFormattedMessageText(messageText, attachments, renderFile)}
-                        </div>
-                      )}
-
-                      {renderAttachmentList(false)}
-                    </div>
-                  )}
-
-                  {/* 消息底部操作栏（对齐安卓端 AiMessageFooterItem / AiMessagePopupMenu 与 User MessageContextMenu） */}
-                  <div className="et-message-tools" onClick={e => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      className={`et-msg-circle-btn ${isUser ? 'is-user-btn' : ''}`}
-                      aria-label="复制消息"
-                      title="复制全文"
-                      onClick={() =>
-                        void run(async () => {
-                          await navigator.clipboard.writeText(messageText)
-                          setCopied(message.id)
-                          window.setTimeout(() => setCopied(''), 1500)
-                        })
-                      }
-                    >
-                      {copied === message.id ? <Check size={17} /> : <Copy size={17} />}
-                    </button>
-
-                    {isUser ? (
-                      <>
-                        <button
-                          type="button"
-                          className="et-msg-circle-btn is-user-btn"
-                          aria-label="编辑并重发"
-                          title="编辑消息内容"
-                          onClick={() => {
-                            setDraft(messageText)
-                            input.current?.focus()
-                          }}
-                        >
-                          <Edit3 size={16} />
-                        </button>
-                        <button
-                          type="button"
-                          className="et-msg-circle-btn is-user-btn"
-                          aria-label="重新生成回复"
-                          title="基于此条消息重新生成回复"
-                          disabled={busy}
-                          onClick={() => void regenerateFromMessage(message)}
-                        >
-                          <RefreshCw size={16} />
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className="et-msg-circle-btn"
-                          aria-label="分享回复"
-                          title="分享或复制内容"
-                          onClick={() => {
-                            if (typeof navigator !== 'undefined' && navigator.share) {
-                              void navigator.share({ text: messageText }).catch(() => null)
-                            } else {
-                              void navigator.clipboard.writeText(messageText)
-                              setCopied(message.id)
-                              window.setTimeout(() => setCopied(''), 1500)
-                            }
-                          }}
-                        >
-                          <Share2 size={17} />
-                        </button>
-
-                        <button
-                          type="button"
-                          className="et-msg-circle-btn"
-                          aria-label={speakingMessage === message.id ? '停止朗读' : '朗读回复'}
-                          title={speakingMessage === message.id ? '停止朗读' : '朗读回复'}
-                          onClick={() => void readAloud(message.id, messageText)}
-                        >
-                          {speakingMessage === message.id ? <VolumeX size={17} /> : <Volume2 size={17} />}
-                        </button>
-
-                        {/* 上下文用量圆环按钮（完全对齐安卓端 AiContextUsageButton & AiContextUsagePopupContent） */}
-                        <div className="et-menu-anchor">
-                          <button
-                            type="button"
-                            className="et-context-ring-btn"
-                            data-menu-trigger="true"
-                            aria-label="查看上下文用量"
-                            title={`上下文用量 · ${totalTokens.toLocaleString()} tokens (${Math.round(usageFraction * 100)}%)`}
-                            onClick={() => {
-                              setContextPopupMessageId(isContextPopupOpen ? undefined : message.id)
-                              setAiMenuMessageId(undefined)
-                            }}
-                          >
-                            <ContextUsageRing fraction={usageFraction} hasData={hasUsageData || totalTokens > 0} />
-                          </button>
-
-                          {isContextPopupOpen && (
-                            <div className="et-floating-card align-bottom-left et-context-stats-card" role="dialog" aria-label="上下文统计">
-                              <div className="et-context-card-head">
-                                <strong>上下文用量</strong>
-                                <span className={`et-context-source-badge ${isMeasuredUsage ? 'is-measured' : ''}`}>
-                                  {isMeasuredUsage ? '实测' : '估算'}
-                                </span>
-                              </div>
-
-                              <div className="et-context-section-label">本次请求</div>
-                              <div className="et-context-dir-grid">
-                                <div className="et-context-dir-item">
-                                  <span className="et-context-dir-icon is-input"><ArrowUp size={14} /></span>
-                                  <div className="et-context-dir-text">
-                                    <small>输入</small>
-                                    <strong style={{ color: '#10A37F' }}>{inputTokens.toLocaleString()}</strong>
-                                  </div>
-                                </div>
-                                <div className="et-context-dir-item">
-                                  <span className="et-context-dir-icon is-output"><ArrowDown size={14} /></span>
-                                  <div className="et-context-dir-text">
-                                    <small>输出</small>
-                                    <strong style={{ color: '#6D5BD0' }}>{outputTokens.toLocaleString()}</strong>
-                                  </div>
-                                </div>
-                              </div>
-
-                              <div className="et-context-divider" />
-
-                              <div className="et-context-stat-row">
-                                <span>会话累计</span>
-                                <strong className="et-context-compact-total">{formatCompactUsageTokens(conversationTotalTokens)}</strong>
-                              </div>
-
-                              <div className="et-context-window-grid">
-                                <div className="et-context-metric">
-                                  <small>当前上下文</small>
-                                  <strong style={{ color: usageColor }}>{currentContextTokens.toLocaleString()}</strong>
-                                </div>
-                                <div className="et-context-metric">
-                                  <small>上下文窗口</small>
-                                  <strong>{contextWindowTokens.toLocaleString()}</strong>
-                                </div>
-                              </div>
-
-                              <div className="et-context-progress-track" aria-hidden="true">
-                                <span
-                                  className="et-context-progress-fill"
-                                  style={{ width: `${Math.round(usageFraction * 100)}%`, background: usageColor }}
-                                />
-                              </div>
-
-                              <div className="et-context-meta-foot">
-                                <span>{messageModelName || '默认模型'}</span>
-                                {formatExecutionDuration(execution?.durationMs) && (
-                                  <span>{`耗时 ${formatExecutionDuration(execution?.durationMs)}`}</span>
-                                )}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* 更多操作悬浮卡片（对齐安卓端 AiMessagePopupMenu：重新生成、切换模型重答、导出文本、举报不当内容） */}
-                        <div className="et-menu-anchor">
-                          <button
-                            type="button"
-                            className="et-msg-circle-btn"
-                            data-menu-trigger="true"
-                            aria-label="更多消息操作"
-                            title="更多操作"
-                            onClick={() => {
-                              setAiMenuMessageId(isAiMenuOpen ? undefined : message.id)
-                              setAiMenuPickerMode(false)
-                              setContextPopupMessageId(undefined)
-                            }}
-                          >
-                            <MoreHorizontal size={18} />
-                          </button>
-
-                          {isAiMenuOpen && (
-                            <div
-                              className={`et-floating-card align-bottom-left${aiMenuPickerMode ? ' et-model-dropdown' : ''}`}
-                              role="menu"
-                            >
-                              {!aiMenuPickerMode ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    className="et-floating-item"
-                                    disabled={busy}
-                                    onClick={() => {
-                                      setAiMenuMessageId(undefined)
-                                      void regenerateFromMessage(message)
-                                    }}
-                                  >
-                                    <RefreshCw size={16} />
-                                    <span className="et-floating-item-label">重新生成</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="et-floating-item"
-                                    disabled={busy}
-                                    onClick={() => setAiMenuPickerMode(true)}
-                                  >
-                                    <Sparkles size={16} />
-                                    <span className="et-floating-item-label">{messageModelName || '切换模型'}</span>
-                                    <ChevronRight size={15} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="et-floating-item"
-                                    onClick={() => {
-                                      setAiMenuMessageId(undefined)
-                                      exportMessageMarkdown(message)
-                                    }}
-                                  >
-                                    <FileDown size={16} />
-                                    <span className="et-floating-item-label">导出文本 (.md)</span>
-                                  </button>
-                                  <div className="et-floating-divider" />
-                                  <button
-                                    type="button"
-                                    className="et-floating-item et-danger"
-                                    disabled={reported.includes(message.id)}
-                                    onClick={() => {
-                                      setAiMenuMessageId(undefined)
-                                      setReport({ message, category: 'OTHER', details: '', sending: false })
-                                    }}
-                                  >
-                                    <Flag size={16} />
-                                    <span className="et-floating-item-label">
-                                      {reported.includes(message.id) ? '已举报该内容' : '举报不当内容'}
-                                    </span>
-                                  </button>
-                                </>
-                              ) : (
-                                <>
-                                  <button
-                                    type="button"
-                                    className="et-floating-item"
-                                    onClick={() => setAiMenuPickerMode(false)}
-                                  >
-                                    <span className="et-floating-item-label" style={{ color: 'var(--muted)', fontSize: 12 }}>
-                                      ← 选择模型重答
-                                    </span>
-                                  </button>
-                                  <div className="et-floating-divider" />
-                                  <div className="et-floating-list">
-                                    {models.map(m => {
-                                      const key = str(m.payload.key)
-                                      const label = str(valueOf(m).name, str(valueOf(m).model))
-                                      return (
-                                        <button
-                                          key={m.id}
-                                          type="button"
-                                          className="et-floating-item"
-                                          onClick={() => {
-                                            setAiMenuMessageId(undefined)
-                                            setAiMenuPickerMode(false)
-                                            setConfirmRegenerate({ message, modelKey: key, modelLabel: label })
-                                          }}
-                                        >
-                                          <ModelIcon model={str(valueOf(m).model)} />
-                                          <span className="et-floating-item-label">{label}</span>
-                                        </button>
-                                      )
-                                    })}
-                                  </div>
-                                </>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                </article>
-              )
-            })}
-
-            {liveView && (
-              <article className="et-message from-assistant is-streaming" aria-live="polite">
-                <div className="et-assistant-body">
-                  {Boolean(liveView.reasoning) || Boolean(liveView.executionSteps?.length) ? (
-                    <ThinkingExecutionBlock
-                      reasoning={liveView.reasoning}
-                      steps={liveView.executionSteps ?? []}
-                      searchResults={[]}
-                      isStreaming={liveView === streaming || remoteRunning}
-                      hasMainText={Boolean(liveView.text.trim())}
-                      activeStatus={liveView.activeStatus}
-                      durationMs={elapsedSeconds * 1000}
-                      onOpenFullscreen={item => setFullscreenCode(item)}
-                      onOpenTimeline={() =>
-                        setTimelineModal({
-                          key: `live:${elapsedSeconds}`,
-                          reasoning: liveView.reasoning,
-                          steps: liveView.executionSteps ?? [],
-                          searchResults: [],
-                          durationMs: elapsedSeconds * 1000,
-                          isStreaming: true,
-                          activeStatus: liveView.activeStatus,
-                        })
-                      }
-                    />
-                  ) : (
-                    !liveView.text && (
-                      <LoadingStageIndicator
-                        text={imageMode ? '正在生成图片' : liveView.activeStatus || '等待首个响应'}
-                        elapsedSeconds={elapsedSeconds}
-                      />
-                    )
-                  )}
-                  {liveView.text && (
-                    <div className="et-message-text">
-                      {renderFormattedMessageText(liveView.text, [], () => null, true)}
-                    </div>
-                  )}
-                  {activeCloudRun?.running && remoteShown?.messageUuid === activeCloudRun.messageUuid && (
-                    <>
-                      {['QUEUED', 'RUNNING', 'PAUSED'].includes(activeCloudRun.status) && (
-                        <button type="button" className="et-exec-group-btn" disabled={agentCommandPending}
-                          onClick={() => void controlCloudRun(activeCloudRun, { type: activeCloudRun.status === 'PAUSED' ? 'resume' : 'pause' })}>
-                          {activeCloudRun.status === 'PAUSED' ? '恢复云端任务' : '暂停云端任务'}
-                        </button>
-                      )}
-                      {agentWaitingKey && (activeCloudRun.status === 'WAITING_APPROVAL' || activeCloudRun.waitingKind === 'secret') && (
-                        <button type="button" className="et-exec-group-btn" disabled={agentCommandPending} onClick={() => setAgentDialog(agentWaitingKey)}>
-                          {activeCloudRun.waitingKind === 'secret' ? '提交凭据' : '查看审批请求'}
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
-              </article>
-            )}
+            })()}
 
             {topAnchorReservePx > 0 && (
               <div className="et-top-anchor-reserve" style={{ minHeight: topAnchorReservePx }} aria-hidden="true" />
@@ -4384,6 +4797,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           accountEmail={session.user.email ?? ''}
           accountAvatarUrl={avatarUrl}
           navFilter={settingsFromAppInfo ? ['account', 'data', 'memory'] : ['models', 'voice', 'mcp', 'skills', 'servers', 'data']}
+          onTestMcpServer={testMcpServer}
           onBack={
             settingsFromAppInfo
               ? () => {

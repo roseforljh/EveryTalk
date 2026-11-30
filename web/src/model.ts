@@ -22,11 +22,20 @@ export interface ExecutionStepItem {
   reasoningBefore?: string
 }
 
+/**
+ * 模型执行轨迹事件，结构与 execution-process.ts 中的 ExecutionTraceEvent 保持一致。
+ */
+export type ModelTraceEvent =
+  | { type: 'reasoning'; text: string; startedAtMillis?: number; finishedAtMillis?: number }
+  | { type: 'content'; text: string; startedAtMillis?: number; finishedAtMillis?: number }
+  | { type: 'tool'; step: ExecutionStepItem; startedAtMillis?: number; finishedAtMillis?: number }
+
 export interface ModelResult {
   text: string
   reasoning: string
   usage?: JsonObject
   executionSteps?: ExecutionStepItem[]
+  executionTrace?: ModelTraceEvent[]
   activeStatus?: string
 }
 export type ModelProtocol = 'openai' | 'responses' | 'anthropic' | 'gemini'
@@ -376,17 +385,111 @@ export async function generateImage(session: AuthSession, request: ReturnType<ty
 }
 
 /**
+ * 流式分离正文开头的 <think>/<thinking> 标签，与安卓端 ThinkTagStreamRouter.kt 对齐。
+ * 确保仅将前置标签包裹的内容路由为思考过程，普通文本与行内提及不被误判。
+ */
+class ThinkTagStreamRouter {
+  private state: 'INITIAL' | 'INSIDE_THINK' | 'AFTER_THINK' | 'PASSTHROUGH' = 'INITIAL'
+  private pending = ''
+  private readonly openTags = ['<think>', '<thinking>']
+  private readonly closeTags = ['</think>', '</thinking>']
+  private readonly maxDetectLen = 14
+
+  feed(text: string): Array<{ text: string; isReasoning: boolean }> {
+    if (!text) return []
+    const out: Array<{ text: string; isReasoning: boolean }> = []
+    if (this.state === 'PASSTHROUGH' || this.state === 'AFTER_THINK') {
+      out.push({ text, isReasoning: false })
+      return out
+    }
+    this.pending += text
+    if (this.state === 'INSIDE_THINK') {
+      this.extractCloseTag(out)
+      return out
+    }
+    const trimmed = this.pending.trimStart()
+    const openTag = this.openTags.find(tag => trimmed.toLowerCase().startsWith(tag))
+    if (openTag) {
+      const afterTag = trimmed.slice(openTag.length)
+      const afterSpace = afterTag.replace(/^[ \t]+/, '')
+      if (!afterTag) return out
+      if (afterSpace.startsWith('\n') || afterSpace.startsWith('\r')) {
+        this.state = 'INSIDE_THINK'
+        this.pending = afterSpace.replace(/^[\r\n]+/, '')
+        this.extractCloseTag(out)
+        return out
+      }
+      this.state = 'PASSTHROUGH'
+      out.push({ text: this.pending, isReasoning: false })
+      this.pending = ''
+      return out
+    }
+    if (this.openTags.some(tag => tag.startsWith(trimmed.toLowerCase())) || !trimmed) {
+      if (this.pending.length >= this.maxDetectLen) {
+        this.state = 'PASSTHROUGH'
+        out.push({ text: this.pending, isReasoning: false })
+        this.pending = ''
+      }
+      return out
+    }
+    this.state = 'PASSTHROUGH'
+    out.push({ text: this.pending, isReasoning: false })
+    this.pending = ''
+    return out
+  }
+
+  flush(): Array<{ text: string; isReasoning: boolean }> {
+    const remaining = this.pending
+    this.pending = ''
+    if (!remaining) return []
+    if (this.state === 'INSIDE_THINK') return [{ text: remaining, isReasoning: true }]
+    return [{ text: remaining, isReasoning: false }]
+  }
+
+  private extractCloseTag(out: Array<{ text: string; isReasoning: boolean }>): void {
+    const lower = this.pending.toLowerCase()
+    let bestIndex = -1
+    let closeLen = 0
+    for (const tag of this.closeTags) {
+      const idx = lower.indexOf(tag)
+      if (idx >= 0 && (bestIndex < 0 || idx < bestIndex)) {
+        bestIndex = idx
+        closeLen = tag.length
+      }
+    }
+    if (bestIndex >= 0) {
+      const reasoningPart = this.pending.slice(0, bestIndex).replace(/[\r\n]+$/, '')
+      if (reasoningPart) out.push({ text: reasoningPart, isReasoning: true })
+      const contentPart = this.pending.slice(bestIndex + closeLen).replace(/^[ \t]*[\r\n]+/, '')
+      this.pending = ''
+      this.state = 'AFTER_THINK'
+      if (contentPart) out.push({ text: contentPart, isReasoning: false })
+      return
+    }
+    const maxHold = 11
+    if (this.pending.length > maxHold) {
+      const safeEnd = this.pending.length - maxHold
+      out.push({ text: this.pending.slice(0, safeEnd), isReasoning: true })
+      this.pending = this.pending.slice(safeEnd)
+    }
+  }
+}
+
+/**
  * 将工具调用解析为与安卓端 ThinkingUI.kt / ThinkingExecutionTimeline.kt 一致的展示步骤。
  */
 function createExecutionStep(call: ModelToolCall): ExecutionStepItem {
   const args = call.arguments
+  const detail = Object.keys(args).length ? JSON.stringify(args) : undefined
   if (call.name === 'web_search') {
     const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : '网页信息'
     return {
       id: call.id || crypto.randomUUID(),
       type: 'search',
-      title: `搜索网页 · ${query}`,
+      toolName: call.name,
+      title: '搜索网页',
       labels: [query],
+      ...(detail ? { detail } : {}),
       completed: false,
     }
   }
@@ -401,15 +504,17 @@ function createExecutionStep(call: ModelToolCall): ExecutionStepItem {
     return {
       id: call.id || crypto.randomUUID(),
       type: 'web',
+      toolName: call.name,
       title: `读取网页 · ${host}`,
       labels: [rawUrl || host],
+      ...(detail ? { detail } : {}),
       completed: false,
     }
   }
   const friendlyName =
     call.name === 'get_current_datetime'
       ? '获取当前时间'
-      : call.name === 'memory_search'
+      : call.name === 'memory_search' || call.name === 'memory'
         ? '检索记忆'
         : call.name === 'memory_save'
           ? '保存记忆'
@@ -417,10 +522,30 @@ function createExecutionStep(call: ModelToolCall): ExecutionStepItem {
   return {
     id: call.id || crypto.randomUUID(),
     type: 'tool',
+    toolName: call.name,
     title: `调用工具 · ${friendlyName}`,
     labels: [friendlyName],
+    ...(detail ? { detail } : {}),
     completed: false,
   }
+}
+
+/** 增量追加或合并同类轨迹事件（reasoning / content）。 */
+function appendTextTrace(
+  trace: ModelTraceEvent[],
+  type: 'reasoning' | 'content',
+  chunk: string,
+  nowMillis: number,
+): ModelTraceEvent[] {
+  if (!chunk) return trace
+  const last = trace[trace.length - 1]
+  if (last && last.type === type) {
+    return [
+      ...trace.slice(0, -1),
+      { ...last, text: last.text + chunk, finishedAtMillis: nowMillis },
+    ]
+  }
+  return [...trace, { type, text: chunk, startedAtMillis: nowMillis, finishedAtMillis: nowMillis }]
 }
 
 /** 有界的原生工具循环：仅开启记忆或联网工具时注册工具，历史片段和调用轨迹始终留在本轮内存。 */
@@ -429,27 +554,45 @@ export async function generate(session: AuthSession, request: ReturnType<typeof 
   let reasoning = ''
   // 工具轮次之间模型已经输出的正文也要保留；安卓端同样把各轮 Content 事件按顺序拼接。
   let text = ''
+  let executionTrace: ModelTraceEvent[] = []
   const executionSteps: ExecutionStepItem[] = []
   for (let round = 0; round < 8; round++) {
     signal.throwIfAborted()
     await tools?.validate()
     const turn = new ModelToolTurn(request.protocol)
     const roundStatus = executionSteps.length > 0 ? '分析工具结果' : undefined
+    let syncedTurnTextLen = 0
+    let syncedTurnReasoningLen = 0
+    const syncTurnTrace = (turnResult: ModelResult) => {
+      const now = Date.now()
+      if (turnResult.reasoning.length > syncedTurnReasoningLen) {
+        executionTrace = appendTextTrace(executionTrace, 'reasoning', turnResult.reasoning.slice(syncedTurnReasoningLen), now)
+        syncedTurnReasoningLen = turnResult.reasoning.length
+      }
+      if (turnResult.text.length > syncedTurnTextLen) {
+        executionTrace = appendTextTrace(executionTrace, 'content', turnResult.text.slice(syncedTurnTextLen), now)
+        syncedTurnTextLen = turnResult.text.length
+      }
+    }
     const result = await generateTurn(
       session,
       { ...request, body },
       signal,
-      partial =>
+      partial => {
+        syncTurnTrace(partial)
         onDelta({
           ...partial,
           text: text + partial.text,
           reasoning: reasoning + partial.reasoning,
           ...(executionSteps.length ? { executionSteps: executionSteps.map(s => ({ ...s })) } : {}),
+          ...(executionTrace.length ? { executionTrace: [...executionTrace] } : {}),
           ...(roundStatus && !partial.text ? { activeStatus: roundStatus } : {}),
-        }),
+        })
+      },
       refreshSession,
       turn
     )
+    syncTurnTrace(result)
     signal.throwIfAborted()
     await tools?.validate()
     const calls = turn.calls()
@@ -459,6 +602,7 @@ export async function generate(session: AuthSession, request: ReturnType<typeof 
         text: text + result.text,
         reasoning: reasoning + result.reasoning,
         ...(executionSteps.length ? { executionSteps: executionSteps.map(s => ({ ...s })) } : {}),
+        ...(executionTrace.length ? { executionTrace: [...executionTrace] } : {}),
       }
     }
     if (!tools) throw new Error('本轮没有授权使用模型工具')
@@ -468,23 +612,35 @@ export async function generate(session: AuthSession, request: ReturnType<typeof 
     const outputs: JsonObject[] = []
     for (const call of calls) {
       signal.throwIfAborted()
+      const stepStartedAt = Date.now()
       const step = createExecutionStep(call)
+      if (result.reasoning) step.reasoningBefore = result.reasoning
       executionSteps.push(step)
+      executionTrace = [...executionTrace, { type: 'tool', step: { ...step }, startedAtMillis: stepStartedAt }]
       onDelta({
         text,
         reasoning,
         executionSteps: executionSteps.map(s => ({ ...s })),
+        executionTrace: [...executionTrace],
         activeStatus: step.title,
       })
       const output = await tools.execute(call)
+      const stepFinishedAt = Date.now()
       step.completed = true
       step.isError = Boolean(output.error)
+      step.durationMs = Math.max(0, stepFinishedAt - stepStartedAt)
       step.resultPreview = typeof output.error === 'string' ? output.error : JSON.stringify(output).slice(0, 180)
+      executionTrace = executionTrace.map(event =>
+        event.type === 'tool' && event.step.id === step.id
+          ? { type: 'tool', step: { ...step }, startedAtMillis: stepStartedAt, finishedAtMillis: stepFinishedAt }
+          : event
+      )
       outputs.push(output)
       onDelta({
         text,
         reasoning,
         executionSteps: executionSteps.map(s => ({ ...s })),
+        executionTrace: [...executionTrace],
         activeStatus: '分析工具结果',
       })
     }
@@ -497,13 +653,20 @@ export async function generate(session: AuthSession, request: ReturnType<typeof 
 async function generateTurn(session: AuthSession, request: ReturnType<typeof modelRequest>, signal: AbortSignal, onDelta: (result: ModelResult) => void, refreshSession: (() => Promise<AuthSession>) | undefined, toolTurn: ModelToolTurn): Promise<ModelResult> {
   const { contentType, bytes } = await openModelTurn(session, JSON.stringify(request), signal, refreshSession)
   const result: ModelResult = { text: '', reasoning: '' }
+  const thinkRouter = new ThinkTagStreamRouter()
+  const appendContentWithThinkTags = (chunk: string) => {
+    for (const routed of thinkRouter.feed(chunk)) {
+      if (routed.isReasoning) result.reasoning += routed.text
+      else result.text += routed.text
+    }
+  }
   let ended = false
   function accept(value: unknown): void {
     if (!isObject(value)) return
     if (value.error || value.type === 'error') throw new Error('模型服务返回错误，本次草稿没有同步')
     if (value.stop_reason === 'max_tokens' || value.stop_reason === 'refusal') throw new Error('模型回复未完整结束，本轮工具未执行')
     toolTurn.accept(value)
-    if (value.type === 'response.output_text.delta' && typeof value.delta === 'string') result.text += value.delta
+    if (value.type === 'response.output_text.delta' && typeof value.delta === 'string') appendContentWithThinkTags(value.delta)
     if (value.type === 'response.reasoning_summary_text.delta' && typeof value.delta === 'string') result.reasoning += value.delta
     if (value.type === 'response.failed' || value.type === 'response.incomplete' || value.status === 'incomplete' || value.status === 'failed') throw new Error('模型回复未完成，本次草稿没有同步')
     if (Array.isArray(value.choices)) {
@@ -511,29 +674,30 @@ async function generateTurn(session: AuthSession, request: ReturnType<typeof mod
         if (choice.finish_reason === 'length' || choice.finish_reason === 'content_filter') throw new Error('模型回复未完整结束，本轮工具未执行')
         if (choice.finish_reason === 'stop' || choice.finish_reason === 'tool_calls') ended = true
         const delta = isObject(choice.delta) ? choice.delta : isObject(choice.message) ? choice.message : {}
-        if (typeof delta.content === 'string') result.text += delta.content
+        if (typeof delta.content === 'string') appendContentWithThinkTags(delta.content)
         if (typeof delta.reasoning_content === 'string') result.reasoning += delta.reasoning_content
+        else if (typeof delta.reasoning === 'string') result.reasoning += delta.reasoning
       }
     }
     if (isObject(value.delta)) {
       if (value.delta.stop_reason === 'max_tokens' || value.delta.stop_reason === 'refusal') throw new Error('模型回复未完整结束，本轮工具未执行')
-      if (typeof value.delta.text === 'string') result.text += value.delta.text
+      if (typeof value.delta.text === 'string') appendContentWithThinkTags(value.delta.text)
       if (typeof value.delta.thinking === 'string') result.reasoning += value.delta.thinking
     }
     if (value.type === 'content_block_start' && isObject(value.content_block)) {
-      if (typeof value.content_block.text === 'string') result.text += value.content_block.text
+      if (typeof value.content_block.text === 'string') appendContentWithThinkTags(value.content_block.text)
       if (typeof value.content_block.thinking === 'string') result.reasoning += value.content_block.thinking
     }
-    if (Array.isArray(value.content)) for (const part of value.content) if (isObject(part) && typeof part.text === 'string') result.text += part.text
+    if (Array.isArray(value.content)) for (const part of value.content) if (isObject(part) && typeof part.text === 'string') appendContentWithThinkTags(part.text)
     if (Array.isArray(value.candidates)) for (const candidate of value.candidates.slice(0, 1)) if (isObject(candidate)) {
       if (candidate.finishReason && candidate.finishReason !== 'STOP') throw new Error('模型回复未完整结束，本轮工具未执行')
       if (!isObject(candidate.content) || !Array.isArray(candidate.content.parts)) continue
-      for (const part of candidate.content.parts) if (isObject(part) && typeof part.text === 'string') { if (part.thought) result.reasoning += part.text; else result.text += part.text }
+      for (const part of candidate.content.parts) if (isObject(part) && typeof part.text === 'string') { if (part.thought) result.reasoning += part.text; else appendContentWithThinkTags(part.text) }
     }
     // Responses 既可能返回 SSE，也可能由兼容服务返回完整 JSON；完整 output 只作为没有增量时的补充。
     const output = Array.isArray(value.output) ? value.output : isObject(value.response) && Array.isArray(value.response.output) ? value.response.output : []
     if (!result.text) for (const item of output) if (isObject(item) && item.type === 'message' && Array.isArray(item.content)) {
-      for (const part of item.content) if (isObject(part) && part.type === 'output_text' && typeof part.text === 'string') result.text += part.text
+      for (const part of item.content) if (isObject(part) && part.type === 'output_text' && typeof part.text === 'string') appendContentWithThinkTags(part.text)
     }
     if (isObject(value.usage)) result.usage = value.usage
     onDelta({ ...result })
@@ -564,6 +728,10 @@ async function generateTurn(session: AuthSession, request: ReturnType<typeof mod
     if (buffer.trim()) frame(buffer)
     if (!ended) throw new Error('模型连接提前中断，未将不完整回复上传')
   } else accept(JSON.parse(buffer))
+  for (const flushed of thinkRouter.flush()) {
+    if (flushed.isReasoning) result.reasoning += flushed.text
+    else result.text += flushed.text
+  }
   signal.throwIfAborted()
   if (!result.text.trim() && !toolTurn.calls().length) throw new Error('模型没有返回正文')
   return result

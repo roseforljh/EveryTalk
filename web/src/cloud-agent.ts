@@ -1,5 +1,7 @@
 import { apiBaseUrl, authenticatedFetch, SessionExpiredError } from './auth'
+import { normalizeExecutionStep } from './execution-process'
 import type { LiveAuth, LiveRemote } from './live'
+import type { ExecutionStepItem, ModelTraceEvent } from './model'
 import { isObject } from './sync-core'
 import type { JsonObject } from './types'
 
@@ -32,15 +34,52 @@ export function parseCloudAgentRun(value: unknown): CloudAgentRun | undefined {
   const waiting = isObject(snapshot.waiting) ? snapshot.waiting : undefined
   const waitingKind = text(waiting?.kind)
   const question = waitingKind === 'question' && isObject(waiting?.arguments) ? text(waiting.arguments.question) : ''
-  const executionSteps = (Array.isArray(snapshot.trace) ? snapshot.trace : []).flatMap(item => isObject(item) && item.kind === 'tool' && text(item.id) && text(item.name) ? [{
-    id: text(item.id), title: text(item.name), type: 'tool' as const, labels: [], completed: typeof item.finishedAt === 'number', isError: item.isError === true,
-  }] : [])
+  const rawTrace = Array.isArray(snapshot.trace) ? snapshot.trace : []
+  const executionTrace: ModelTraceEvent[] = []
+  const executionSteps: ExecutionStepItem[] = []
+  rawTrace.forEach((item, index) => {
+    if (!isObject(item)) return
+    const startedAtMillis = typeof item.startedAt === 'number' ? item.startedAt : undefined
+    const finishedAtMillis = typeof item.finishedAt === 'number' ? item.finishedAt : undefined
+    if (item.kind === 'reasoning' && text(item.text).trim()) {
+      executionTrace.push({ type: 'reasoning', text: text(item.text), startedAtMillis, finishedAtMillis })
+      return
+    }
+    if (item.kind === 'content' && text(item.text).trim()) {
+      executionTrace.push({ type: 'content', text: text(item.text), startedAtMillis, finishedAtMillis })
+      return
+    }
+    if (item.kind === 'tool' && text(item.id) && text(item.name)) {
+      const step = normalizeExecutionStep(
+        {
+          id: text(item.id),
+          toolName: text(item.name),
+          title: text(item.title) || text(item.name),
+          detail: item.arguments ?? item.detail,
+          resultPreview: text(item.resultPreview) || text(item.error),
+          completed: typeof item.finishedAt === 'number',
+          isError: item.isError === true,
+          startedAt: startedAtMillis,
+          finishedAt: finishedAtMillis,
+        },
+        `cloud:${index}`,
+      )
+      executionSteps.push(step)
+      executionTrace.push({ type: 'tool', step, startedAtMillis, finishedAtMillis })
+    }
+  })
   return { id: text(value.id), sessionId: text(value.sessionUuid), messageUuid: text(value.assistantMessageUuid),
     generation: Number(value.generation), cursor: Number(value.cursor), status, running, startedAt: Number(snapshot.startedAt) || Date.now(),
     toolCallId: text(waiting?.toolCallId) || undefined, waitingKind: waitingKind || undefined,
     toolName: text(waiting?.toolName) || undefined, toolArguments: isObject(waiting?.arguments) ? waiting.arguments : undefined,
-    result: { text: [text(snapshot.text) || (!running ? text(snapshot.error) : ''), question].filter(Boolean).join('\n\n'), reasoning: text(snapshot.reasoning), executionSteps,
-      activeStatus: waitingKind === 'secret' ? '等待安全提交凭据' : status === 'RUNNING' ? text(snapshot.executionStatus) || statusLabels.RUNNING : statusLabels[status] },
+    result: {
+      text: [text(snapshot.text) || (!running ? text(snapshot.error) : ''), question].filter(Boolean).join('\n\n'),
+      reasoning: text(snapshot.reasoning),
+      executionSteps,
+      ...(executionTrace.length ? { executionTrace } : {}),
+      ...(isObject(snapshot.usage) ? { usage: snapshot.usage } : {}),
+      activeStatus: waitingKind === 'secret' ? '等待安全提交凭据' : status === 'RUNNING' ? text(snapshot.executionStatus) || statusLabels.RUNNING : statusLabels[status],
+    },
   }
 }
 

@@ -192,22 +192,21 @@ export function ChatComposer({
   const hasDraftContent = Boolean(draft.trim()) || files.length > 0
   const expanded = multiline || files.length > 0 || hasActiveTags
 
-  // 只在输入变化时决定单行/多行；展开会加宽输入框，不能用展开后的宽度再次决定是否收起。
+  // 单次 layoutEffect 合并单多行判断与高度测量，避免每次按键触发两次同步回流。
   useLayoutEffect(() => {
     const el = inputRef.current
     if (!el) return
+    if (!draft) {
+      el.style.height = '38px'
+      if (multiline) setMultiline(false)
+      return
+    }
     el.style.height = '38px'
     const scrollHeight = el.scrollHeight
-    setMultiline(previous => Boolean(draft) && (draft.includes('\n') || scrollHeight > 44 || (previous && (scrollHeight > 38 || draft.length >= 24))))
-  }, [draft, inputRef])
-
-  // 输入和布局变化都要重新测高度，但这里只改高度，不再反过来切换布局。
-  useLayoutEffect(() => {
-    const el = inputRef.current
-    if (!el) return
-    el.style.height = '38px'
-    el.style.height = `${Math.min(Math.max(el.scrollHeight, 38), 160)}px`
-  }, [draft, expanded, inputRef])
+    const nextMultiline = draft.includes('\n') || scrollHeight > 44 || (multiline && (scrollHeight > 38 || draft.length >= 24))
+    if (nextMultiline !== multiline) setMultiline(nextMultiline)
+    el.style.height = `${Math.min(Math.max(scrollHeight, 38), 160)}px`
+  }, [draft, multiline, inputRef])
 
   return (
     <div

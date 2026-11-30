@@ -1,5 +1,5 @@
 import { apiBaseUrl } from "./auth";
-import type { ExecutionStepItem, ModelResult } from "./model";
+import type { ExecutionStepItem, ModelResult, ModelTraceEvent } from "./model";
 import type { AuthSession, JsonObject } from "./types";
 
 /**
@@ -53,10 +53,23 @@ export function fromAndroidMessage(message: JsonObject): ModelResult {
     });
   }
   const join = (name: string) => trace.filter(event => kind(event) === name).map(event => text(event.text)).join("");
+  const executionTrace: ModelTraceEvent[] = trace.flatMap((event): ModelTraceEvent[] => {
+    const k = kind(event);
+    const startedAtMillis = typeof event.startedAtMillis === "number" ? event.startedAtMillis : undefined;
+    const finishedAtMillis = typeof event.finishedAtMillis === "number" ? event.finishedAtMillis : undefined;
+    if (k === "Reasoning" && text(event.text)) return [{ type: "reasoning", text: text(event.text), startedAtMillis, finishedAtMillis }];
+    if (k === "Content" && text(event.text)) return [{ type: "content", text: text(event.text), startedAtMillis, finishedAtMillis }];
+    if (k === "Tool" && isObj(event.step)) {
+      const s = steps.get(text(event.step.id));
+      if (s) return [{ type: "tool", step: s, startedAtMillis, finishedAtMillis }];
+    }
+    return [];
+  });
   return {
     text: text(message.text) || join("Content"),
     reasoning: text(message.reasoning) || join("Reasoning"),
     executionSteps: [...steps.values()],
+    ...(executionTrace.length ? { executionTrace } : {}),
     ...(text(message.executionStatus) ? { activeStatus: text(message.executionStatus) } : {}),
   };
 }
@@ -64,12 +77,41 @@ export function fromAndroidMessage(message: JsonObject): ModelResult {
 /** 网页流式结构 → 安卓 Message JSON（安卓按同一个数据类解码）。 */
 export function toAndroidMessage(messageUuid: string, result: ModelResult): JsonObject {
   const types = { search: "Search", web: "Web", tool: "Tool", agent: "Agent" } as const;
+  const executionTrace = (result.executionTrace ?? []).map(event => {
+    if (event.type === "tool") {
+      return {
+        type: "com.android.everytalk.data.DataClass.ExecutionTraceEvent.Tool",
+        ...(event.startedAtMillis !== undefined ? { startedAtMillis: event.startedAtMillis } : {}),
+        ...(event.finishedAtMillis !== undefined ? { finishedAtMillis: event.finishedAtMillis } : {}),
+        step: {
+          id: event.step.id,
+          type: types[event.step.type],
+          title: event.step.title,
+          labels: event.step.labels,
+          completed: event.step.completed,
+          started: true,
+          isError: event.step.isError === true,
+          ...(event.step.detail ? { detail: event.step.detail } : {}),
+          ...(event.step.resultPreview ? { resultPreview: event.step.resultPreview } : {}),
+        },
+      };
+    }
+    return {
+      type: event.type === "reasoning"
+        ? "com.android.everytalk.data.DataClass.ExecutionTraceEvent.Reasoning"
+        : "com.android.everytalk.data.DataClass.ExecutionTraceEvent.Content",
+      text: event.text,
+      ...(event.startedAtMillis !== undefined ? { startedAtMillis: event.startedAtMillis } : {}),
+      ...(event.finishedAtMillis !== undefined ? { finishedAtMillis: event.finishedAtMillis } : {}),
+    };
+  });
   return {
     messageUuid,
     message: {
       id: messageUuid, text: result.text, sender: "AI", contentStarted: Boolean(result.text),
       ...(result.reasoning ? { reasoning: result.reasoning } : {}),
       ...(result.activeStatus ? { executionStatus: result.activeStatus } : {}),
+      ...(executionTrace.length ? { executionTrace } : {}),
       executionSteps: (result.executionSteps ?? []).map(step => ({
         id: step.id, type: types[step.type], title: step.title, labels: step.labels, completed: step.completed,
         started: true, isError: step.isError === true, ...(step.detail ? { detail: step.detail } : {}),
