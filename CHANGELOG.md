@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.33.0](https://github.com/roseforljh/EveryTalk/compare/v1.32.1...v1.33.0) (2026-11-30)
+
+
+### Features
+
+* **web:** MCP 状态可见并对齐模型与执行时间线 ([a2cd8a9](https://github.com/roseforljh/EveryTalk/commit/a2cd8a9957ba1f99f9ea80088a4ab620065ce275))
+* **web:** 对齐安卓端消息区与输入区细节 ([ac83c97](https://github.com/roseforljh/EveryTalk/commit/ac83c97aad9c3b0ab12b1019e7235a112e80c56d))
+* **web:** 补齐与安卓端的工具链、同步和登录页对齐 ([56abb50](https://github.com/roseforljh/EveryTalk/commit/56abb50730de956839bc320ec7f2c4bad8cd4653))
+
+
+### Bug Fixes
+
+* **web:** MCP 发现不再阻塞模型请求 ([ffeebeb](https://github.com/roseforljh/EveryTalk/commit/ffeebeba88883aa8a8140fd24cd86aefc9db0ef2))
+* **web:** Skill 文件按版本缓存并并行下载，消除每次发送前一分钟等待 ([c858b44](https://github.com/roseforljh/EveryTalk/commit/c858b44c86cae59ee0e1d7fee8b0c338956a9cc1))
+* **web:** 对齐消息发送后的置顶滚动 ([bacf171](https://github.com/roseforljh/EveryTalk/commit/bacf171794807d4a740f1ffc51fc948d9951669f))
+* 已登录启动不再等联网校验，Agent 缺少电脑时提示，记忆写入不再要求固定句式 ([00ac687](https://github.com/roseforljh/EveryTalk/commit/00ac687bd69c805008e0dbe26d521cfc6872b87c))
+
+
+### Performance Improvements
+
+* **web:** 同步空轮不再全表重读、快照结构共享；发送新会话不再闪现其他会话；去掉暂停云端任务按钮 ([709838c](https://github.com/roseforljh/EveryTalk/commit/709838c7d9f20bce5922fd08dd73b8b5cfd4fc70))
+
 ## [1.32.1](https://github.com/roseforljh/EveryTalk/compare/v1.32.0...v1.32.1) (2026-11-23)
 
 
