@@ -119,9 +119,10 @@ export class SyncClient {
 
   private async runOnce(session: AuthSession, refreshSession?: () => Promise<AuthSession>): Promise<{ snapshot: SyncSnapshot; status: SyncStatus }> {
     if (!this.baseUrl) return { snapshot: await this.snapshot(), status: "disabled" };
-    const initial = await this.snapshot();
-    if (initial.pausedEpoch !== undefined) return { snapshot: initial, status: "paused" };
-    if (initial.retryAt && initial.retryAt > Date.now()) return { snapshot: initial, status: "deferred" };
+    // 只需判断暂停与退避，读状态行即可；全量快照留到最后读一次。
+    const initial = await this.requireStore().state();
+    if (initial.pausedEpoch !== undefined) return { snapshot: await this.snapshot(), status: "paused" };
+    if (initial.retryAt && initial.retryAt > Date.now()) return { snapshot: await this.snapshot(), status: "deferred" };
     let current = session;
     let refreshed = false;
     for (;;) {
@@ -129,8 +130,7 @@ export class SyncClient {
         let status = await this.pull(current);
         if (status !== "ok") return { snapshot: await this.snapshot(), status };
         for (let count = 0; count < 20; count++) {
-          const { pending } = await this.requireStore().snapshot();
-          const eligible = pending.filter((item) => !item.failed);
+          const eligible = (await this.requireStore().pending()).filter((item) => !item.failed);
           if (eligible.length === 0) break;
           const batch: PendingChange[] = [];
           let bytes = 20;

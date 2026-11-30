@@ -126,3 +126,18 @@ describe('同步网络闭环', () => {
     expect(calls).toBe(4)
   })
 })
+
+test('快照结构共享：内容不变沿用原数组，变化的记录才换新对象', async () => {
+  const { shareRecords } = await import('../src/use-workspace-sync')
+  const row = (id: string, seq?: number, title = 'a', pending = false) => ({ entity: 'sessions' as const, id, key: `sessions:${id}`, deleted: false, server_seq: seq, pending, payload: { title } })
+  const previous = [row('1', 1), row('2', 2), row('3', undefined, 'x', true)]
+  // 每次从 IndexedDB 读出的都是新对象：内容一致时整个数组原样沿用。
+  expect(shareRecords(previous, previous.map(r => ({ ...r, payload: { ...r.payload } })))).toBe(previous)
+  // 服务端序号变化或本地待传内容变化才产生新对象，其余对象保持引用不变。
+  const next = shareRecords(previous, [row('1', 1), row('2', 3), row('3', undefined, 'y', true), row('4', 4)])
+  expect(next).not.toBe(previous)
+  expect(next[0]).toBe(previous[0])
+  expect(next[1]).not.toBe(previous[1])
+  expect(next[2].payload.title).toBe('y')
+  expect(next).toHaveLength(4)
+})

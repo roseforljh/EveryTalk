@@ -16,6 +16,35 @@ export interface WorkspaceRuntime {
 }
 const empty: SyncSnapshot = { records: [], cursor: 0, rejected: 0, retryableRejected: 0, pendingCount: 0 }
 
+/** 判断两次读取的同一条记录是否等价。已确认的记录由 server_seq 唯一确定版本；本地待传或没有序号的少量记录才比较内容。 */
+function sameRecord(a: StoredRecord, b: StoredRecord): boolean {
+  if (a.key !== b.key || a.deleted !== b.deleted || Boolean(a.pending) !== Boolean(b.pending) || a.server_seq !== b.server_seq) return false
+  return (!a.pending && a.server_seq !== undefined) || JSON.stringify(a.payload) === JSON.stringify(b.payload)
+}
+
+/**
+ * 结构共享：未变化的记录沿用上一次的对象，全部未变时沿用整个数组。
+ * IndexedDB 每次读取都会生成全新对象；不共享的话，每 20 秒一次的空同步也会让会话列表、
+ * 消息列表和图片缩略图全部重算、重载，这是页面操作发滞的主要来源。
+ */
+export function shareRecords(previous: StoredRecord[], next: StoredRecord[]): StoredRecord[] {
+  const old = new Map(previous.map(record => [record.key, record]))
+  let changed = previous.length !== next.length
+  const merged = next.map((record, index) => {
+    const prior = old.get(record.key)
+    if (prior && sameRecord(prior, record)) {
+      if (previous[index] !== prior) changed = true
+      return prior
+    }
+    changed = true
+    return record
+  })
+  return changed ? merged : previous
+}
+
+/** 新快照沿用上一份未变化的记录对象。 */
+const shareSnapshot = (previous: SyncSnapshot, next: SyncSnapshot): SyncSnapshot => ({ ...next, records: shareRecords(previous.records, next.records) })
+
 /**
  * 本地免登录预览会话：用于在未登录云端账号时直接进入完整工作区，体验所有交互组件、对话框、AI 执行时间线与设置卡片。
  */
@@ -944,7 +973,9 @@ export function useWorkspaceSync(session: AuthSession, onExpired: () => void) {
   const expiredRef = useRef(onExpired)
   expiredRef.current = onExpired
   const runtime = useRef<WorkspaceRuntime | undefined>(undefined)
-  const [snapshot, setSnapshot] = useState<SyncSnapshot>(empty)
+  const [snapshot, setRawSnapshot] = useState<SyncSnapshot>(empty)
+  // 所有读取结果都经过结构共享再交给界面，内容没变就不触发重算。
+  const setSnapshot = useCallback((next: SyncSnapshot) => setRawSnapshot(previous => next === empty ? empty : shareSnapshot(previous, next)), [])
   const [status, setStatus] = useState('正在打开')
   const [error, setError] = useState('')
   const [ready, setReady] = useState(false)
@@ -1005,7 +1036,26 @@ export function useWorkspaceSync(session: AuthSession, onExpired: () => void) {
     })
     // 本轮被本地写入超越：用一次新同步把远端变化补上，而不是回滚到旧界面。
     if (superseded && current.alive) void refresh()
-  }, [isLocalPreview])
+  }, [isLocalPreview, setSnapshot])
+
+  /**
+   * 已写入 IndexedDB 的记录先直接合进界面快照，不等全表重读。
+   * 发送新会话时若等快照，会话列表里暂时没有新会话，当前选择会回退到最近的另一个会话而闪现其内容。
+   * 调用方仍需随后调用 changed()，用数据库的权威结果校正。
+   */
+  const applyLocal = useCallback((records: StoredRecord[]): void => {
+    ++writeSeq.current
+    const written = records.map(record => ({ ...record, pending: true }))
+    setRawSnapshot(previous => {
+      const byKey = new Map(written.map(record => [record.key, record]))
+      const next = previous.records.map(record => {
+        const replacement = byKey.get(record.key)
+        byKey.delete(record.key)
+        return replacement ?? record
+      })
+      return { ...previous, records: [...next, ...byKey.values()] }
+    })
+  }, [])
 
   const changed = useCallback(async (): Promise<void> => {
     const current = runtime.current
@@ -1017,7 +1067,7 @@ export function useWorkspaceSync(session: AuthSession, onExpired: () => void) {
     if (writeSeq.current === seq) setSnapshot(local)
     current.channel?.postMessage('changed')
     void refresh()
-  }, [refresh])
+  }, [refresh, setSnapshot])
 
   useEffect(() => {
     const current: WorkspaceRuntime = {
@@ -1080,6 +1130,6 @@ export function useWorkspaceSync(session: AuthSession, onExpired: () => void) {
       refreshing.current = undefined
       if (runtime.current === current) runtime.current = undefined
     }
-  }, [session.user.id, isLocalPreview, refresh])
-  return { runtime, sessionRef, snapshot, status, error, setError, ready, refresh, changed }
+  }, [session.user.id, isLocalPreview, refresh, setSnapshot])
+  return { runtime, sessionRef, snapshot, status, error, setError, ready, refresh, changed, applyLocal }
 }

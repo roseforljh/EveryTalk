@@ -1114,16 +1114,22 @@ function SyncedImage({
   const [source, setSource] = useState('')
   const [loadedFile, setLoadedFile] = useState<File>()
   const [failed, setFailed] = useState(false)
+  // 会话与全量记录只在读取时取最新值；不作为依赖，否则每次同步、刷新令牌都会重读并重建所有缩略图。
+  const latest = useRef({ records, session, refreshSession })
+  latest.current = { records, session, refreshSession }
+  // 读取失败（常见于分块尚未同步完）时才随记录变化重试。
+  const retryKey = failed ? records : undefined
   useEffect(() => {
     let cancelled = false
     let objectUrl = ''
-    setFailed(false)
-    void receiveFileForPreview(client, session, records, attachment, refreshSession)
+    const { records: rows, session: owner, refreshSession: refresh } = latest.current
+    void receiveFileForPreview(client, owner, rows, attachment, refresh)
       .then(file => {
         if (cancelled) return
         objectUrl = URL.createObjectURL(file)
         setSource(objectUrl)
         setLoadedFile(file)
+        setFailed(false)
       })
       .catch(() => {
         if (!cancelled) setFailed(true)
@@ -1132,7 +1138,7 @@ function SyncedImage({
       cancelled = true
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [attachment, client, records, session, refreshSession])
+  }, [attachment, client, retryKey])
   return source ? (
     <img
       src={source}
@@ -1318,14 +1324,14 @@ const LiveReplySection = memo(function LiveReplySection({
         )}
         {activeCloudRun?.running && remoteShown?.messageUuid === activeCloudRun.messageUuid && (
           <>
-            {['QUEUED', 'RUNNING', 'PAUSED'].includes(activeCloudRun.status) && (
+            {activeCloudRun.status === 'PAUSED' && (
               <button
                 type="button"
                 className="et-exec-group-btn"
                 disabled={agentCommandPending}
-                onClick={() => onControlCloudRun(activeCloudRun, { type: activeCloudRun.status === 'PAUSED' ? 'resume' : 'pause' })}
+                onClick={() => onControlCloudRun(activeCloudRun, { type: 'resume' })}
               >
-                {activeCloudRun.status === 'PAUSED' ? '恢复云端任务' : '暂停云端任务'}
+                恢复云端任务
               </button>
             )}
             {agentWaitingKey && (activeCloudRun.status === 'WAITING_APPROVAL' || activeCloudRun.waitingKind === 'secret') && (
@@ -1353,7 +1359,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const sync = useWorkspaceSync(session, () => {
     void onSignOut()
   })
-  const { snapshot, ready, runtime, sessionRef, changed, refresh, setError } = sync
+  const { snapshot, ready, runtime, sessionRef, changed, refresh, setError, applyLocal } = sync
   const [selected, setSelected] = useState<string>()
   // 未发送内容前保持纯内存草稿态，不创建任何持久化会话条目。
   const [draftMode, setDraftMode] = useState(false)
@@ -3020,6 +3026,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         outputType: 'general',
       })
       await current.client.saveRecords([user, chat, ...resources])
+      // 先把会话和用户消息合进界面，再切换选中会话；否则新会话尚未出现在列表里，会短暂显示最近的另一个会话。
+      applyLocal([user, chat, ...resources])
       pendingAnchorMessageIdRef.current = id
       autoFollowRef.current = true
       if (!active) {

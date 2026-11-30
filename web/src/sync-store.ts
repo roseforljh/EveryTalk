@@ -57,6 +57,11 @@ export class SyncStore {
     });
   }
 
+  /** 只读待上传队列；推送循环不需要为判断“还有没有要传的”去全表读取上万条 records。 */
+  async pending(): Promise<PendingChange[]> {
+    return this.transaction("readonly", async (tx) => await read(tx.objectStore("pending").getAll()) as PendingChange[]);
+  }
+
   /** 轻量读取同步状态，避免在每次网络请求里全表扫描 records。 */
   async state(): Promise<SyncState> {
     return this.transaction("readonly", async (tx) => {
@@ -187,6 +192,11 @@ export class SyncStore {
         for (const item of items) if (encrypted(item.payload)) queue.put({ ...item, failed: "SECRETS_EPOCH_CHANGED" });
         meta.put({ key: "state", value: { ...state, cursor: 0, secretsEpoch: page.secrets_epoch } });
         return "reset-secrets";
+      }
+      // 空页（每 20 秒的例行拉取几乎都是）只推进游标，不必全表读取 records 和 pending。
+      if (page.changes.length === 0) {
+        meta.put({ key: "state", value: { ...state, cursor: page.next_cursor, epoch: page.epoch, secretsEpoch: page.secrets_epoch } });
+        return "applied";
       }
       const table = tx.objectStore("records"), queue = tx.objectStore("pending");
       const [records, pending] = await Promise.all([
