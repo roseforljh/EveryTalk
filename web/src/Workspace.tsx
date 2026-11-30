@@ -2812,8 +2812,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         const cloudflareTools = cloudflareAgentTools(computers.filter(({ value }) => value.provider === 'CLOUDFLARE'), chat.id)
         const sshTools = sshTargets.length ? sshAgentTools(sshTargets) : []
         const workspaces = cloudflareTools.length ? { [chat.id]: cloudflareWorkspace(attachments) } : undefined
+        // 不随本轮取消中止：同版本的下载会被后续发送复用，让它在后台跑完填充缓存。
         const skills = await freezeAgentSkills(state.records, lastUserText, part => {
-          abort.signal.throwIfAborted()
           if (!current.alive || sessionRef.current.user.id !== session.user.id) throw new Error('当前账号工作区已关闭')
           return downloadPart(current.client, sessionRef.current, part, refreshSession)
         })

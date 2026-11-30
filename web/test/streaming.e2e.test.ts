@@ -372,9 +372,13 @@ test('手动 Skill 只在明确选择时下载，文件和版本都符合 Androi
     expect(tools.map(tool => tool.name)).toEqual(['load_skill', 'read_skill_file', 'request_skill_secret', 'local_bash', 'export_workspace_file'])
     expect(tools.find(tool => tool.name === 'local_bash')?.binding).toMatchObject({ kind: 'bash', files: { [`skills/${contentHash}/scripts/report.sh`]: 'echo hello' } })
     expect(tools.at(-1)).toMatchObject({ approval: 'always', replay: 'never', binding: { kind: 'workspace_export' } })
-    expect(requested).toEqual([`/files/${manifestId}`, `/files/${fileId}`, `/files/${scriptId}`])
+    expect(requested.toSorted()).toEqual([`/files/${manifestId}`, `/files/${fileId}`, `/files/${scriptId}`].toSorted())
+    // 同一版本再次发送直接用已校验的缓存，不再逐个重下文件。
+    expect((await freezeAgentSkills([record], '/示例 Skill', download)).versions).toEqual(frozen.versions)
+    expect(requested).toHaveLength(3)
     tamper = true
-    await expect(freezeAgentSkills([record], '/示例 Skill', download)).rejects.toThrow('文件校验失败')
+    const other = { ...record, payload: { ...record.payload, key: 'other-skill' } }
+    await expect(freezeAgentSkills([other], '/示例 Skill', download)).rejects.toThrow('文件校验失败')
   })
 })
 
