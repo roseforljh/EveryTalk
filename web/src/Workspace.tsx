@@ -52,6 +52,7 @@ import {
   resolveIsLightTheme,
 } from './theme-config'
 import { cleanConversationTitle, filterNonEmptySessions, resolveTopBarModelDisplayInfo } from './conversation-title'
+import { computeTopAnchorScrollPlan } from './top-anchor'
 import {
   buildCodePreviewSrcDoc,
   isPreviewableCode,
@@ -1609,8 +1610,11 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const conversationScrollRef = useRef<HTMLDivElement>(null)
   // 对齐安卓端 TopAnchor 与自动跟随：手动上滑后不强制拽回底部，发送新消息时置顶本轮用户气泡并预留底部展开空间。
   const autoFollowRef = useRef(true)
-  const pendingAnchorMessageIdRef = useRef<string | undefined>(undefined)
+  const pendingAnchorRef = useRef<{ messageId: string; sessionId: string } | undefined>(undefined)
+  const activeAnchorRef = useRef<{ messageId: string; sessionId: string } | undefined>(undefined)
+  const topAnchorLockRef = useRef(false)
   const [topAnchorReservePx, setTopAnchorReservePx] = useState(0)
+  const [hasTopFade, setHasTopFade] = useState(false)
   const messagesEnd = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -1813,28 +1817,99 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     setFileSharing(typeof navigator.share === 'function' && typeof navigator.canShare === 'function')
   }, [])
 
-  // 发送新消息后将本轮用户气泡对齐至视口顶部附近，并预留底部空间供加载指示器、思考区与正文向下自然生长。
-  useLayoutEffect(() => {
-    const anchorId = pendingAnchorMessageIdRef.current
-    const scrollEl = conversationScrollRef.current
-    if (!anchorId || !scrollEl) return
-    const targetEl = scrollEl.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`)
-    if (!targetEl) return
-    pendingAnchorMessageIdRef.current = undefined
-    const reserve = Math.max(0, Math.round(scrollEl.clientHeight - targetEl.offsetHeight - 210))
-    setTopAnchorReservePx(reserve)
-    window.requestAnimationFrame(() => {
-      const container = conversationScrollRef.current
-      const el = container?.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`)
-      if (!container || !el) return
-      container.scrollTo({ top: Math.max(0, el.offsetTop - 76), behavior: 'smooth' })
-    })
-  }, [messages.length, activeId])
+  // 读取消息容器当前顶部留白（桌面端 84px / 移动端 74px），作为置顶气泡对齐基准，避免贴进顶栏按钮下方。
+  const resolveTopAnchorTargetY = (scrollEl: HTMLElement): number => {
+    const listEl = scrollEl.querySelector<HTMLElement>('.et-messages')
+    const parsed = listEl ? Number.parseFloat(window.getComputedStyle(listEl).paddingTop) : Number.NaN
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+    return window.innerWidth <= 760 ? 74 : 84
+  }
 
-  // 仅在用户位于底部跟随态且未被置顶锚点锁定时自动滚到底部，手动上翻阅读时不再强行拽回。
+  const queueUserTopAnchor = (messageId: string, sessionId: string) => {
+    const target = { messageId, sessionId }
+    pendingAnchorRef.current = target
+    activeAnchorRef.current = target
+    topAnchorLockRef.current = true
+    autoFollowRef.current = true
+  }
+
+  // 发送或重答后将本轮用户气泡精确置顶到顶栏下方，并在流式扩高时按真实内容同步收回底部预留。
+  useLayoutEffect(() => {
+    const scrollEl = conversationScrollRef.current
+    if (!scrollEl || !activeId) return
+
+    const pending = pendingAnchorRef.current
+    if (pending && pending.sessionId === activeId) {
+      const targetEl = scrollEl.querySelector<HTMLElement>(`[data-message-id="${pending.messageId}"]`)
+      if (!targetEl) return
+      const scrollRect = scrollEl.getBoundingClientRect()
+      const targetRect = targetEl.getBoundingClientRect()
+      const plan = computeTopAnchorScrollPlan({
+        viewportHeight: scrollEl.clientHeight,
+        baseScrollHeight: Math.max(0, scrollEl.scrollHeight - topAnchorReservePx),
+        anchorTopInContent: targetRect.top - scrollRect.top + scrollEl.scrollTop,
+        anchorHeight: targetEl.offsetHeight,
+        targetTopPx: resolveTopAnchorTargetY(scrollEl),
+      })
+
+      // 先落盘新的预留空间并等待同步重排后再滚动，防止旧 scrollHeight 钳制滚动位置把气泡压进顶栏。
+      if (Math.abs(plan.reservePx - topAnchorReservePx) > 1) {
+        setTopAnchorReservePx(plan.reservePx)
+        return
+      }
+
+      pendingAnchorRef.current = undefined
+      topAnchorLockRef.current = plan.reservePx > 0 || plan.desiredScrollTop > 0
+      if (Math.abs(scrollEl.scrollTop - plan.desiredScrollTop) > 1) {
+        scrollEl.scrollTo({
+          top: plan.desiredScrollTop,
+          behavior: plan.desiredScrollTop <= 2 ? 'instant' : 'smooth',
+        })
+      }
+      setHasTopFade(plan.desiredScrollTop > 8)
+      return
+    }
+
+    const activeAnchor = activeAnchorRef.current
+    if (
+      !topAnchorLockRef.current ||
+      topAnchorReservePx <= 0 ||
+      !activeAnchor ||
+      activeAnchor.sessionId !== activeId
+    ) {
+      return
+    }
+
+    const targetEl = scrollEl.querySelector<HTMLElement>(`[data-message-id="${activeAnchor.messageId}"]`)
+    if (!targetEl) {
+      setTopAnchorReservePx(0)
+      topAnchorLockRef.current = false
+      activeAnchorRef.current = undefined
+      return
+    }
+
+    const scrollRect = scrollEl.getBoundingClientRect()
+    const targetRect = targetEl.getBoundingClientRect()
+    const plan = computeTopAnchorScrollPlan({
+      viewportHeight: scrollEl.clientHeight,
+      baseScrollHeight: Math.max(0, scrollEl.scrollHeight - topAnchorReservePx),
+      anchorTopInContent: targetRect.top - scrollRect.top + scrollEl.scrollTop,
+      anchorHeight: targetEl.offsetHeight,
+      targetTopPx: resolveTopAnchorTargetY(scrollEl),
+    })
+
+    if (plan.reservePx < topAnchorReservePx) {
+      setTopAnchorReservePx(plan.reservePx)
+      if (plan.reservePx === 0 && (streaming || remoteRunning)) {
+        // 回答内容已填满置顶预留空白，交还给自动跟随继续贴底输出。
+        topAnchorLockRef.current = false
+      }
+    }
+  }, [messages.length, activeId, topAnchorReservePx, streaming, remoteRunning])
+
+  // 仅在用户位于底部跟随态且未被置顶锚点锁定时自动滚到底部，手动上翻阅读或短回复保留置顶时不强行拽回。
   useEffect(() => {
-    if (pendingAnchorMessageIdRef.current || !autoFollowRef.current) return
-    if (topAnchorReservePx > 0 && (streaming || remoteRunning)) return
+    if (pendingAnchorRef.current || topAnchorLockRef.current || topAnchorReservePx > 0 || !autoFollowRef.current) return
     messagesEnd.current?.scrollIntoView({ block: 'end', behavior: 'instant' })
   }, [messages.length, streaming?.text, streaming?.reasoning, activeId, topAnchorReservePx, streaming, remoteRunning])
 
@@ -1958,24 +2033,40 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     setSessionMenu(undefined)
     setGroupMenu(undefined)
     setShowScrollBottom(false)
+    setHasTopFade(false)
     autoFollowRef.current = true
-    setTopAnchorReservePx(0)
+    if (activeAnchorRef.current?.sessionId !== activeId) {
+      pendingAnchorRef.current = undefined
+      activeAnchorRef.current = undefined
+      topAnchorLockRef.current = false
+      setTopAnchorReservePx(0)
+    }
   }, [activeId])
 
   const handleConversationScroll = () => {
     const el = conversationScrollRef.current
     if (!el) return
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    setHasTopFade(el.scrollTop > 8)
     autoFollowRef.current = distanceFromBottom <= 80
     setShowScrollBottom(distanceFromBottom > 160)
     // 回复结束后用户继续下滑触底时自然释放置顶预留空间。
     if (!streaming && !remoteRunning && topAnchorReservePx > 0 && distanceFromBottom < 40) {
+      topAnchorLockRef.current = false
+      activeAnchorRef.current = undefined
       setTopAnchorReservePx(0)
     }
   }
 
+  const releaseTopAnchorOnUserInput = () => {
+    topAnchorLockRef.current = false
+  }
+
   const scrollToBottom = () => {
     autoFollowRef.current = true
+    pendingAnchorRef.current = undefined
+    activeAnchorRef.current = undefined
+    topAnchorLockRef.current = false
     setTopAnchorReservePx(0)
     messagesEnd.current?.scrollIntoView({ block: 'end', behavior: 'smooth' })
     setShowScrollBottom(false)
@@ -3028,8 +3119,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       await current.client.saveRecords([user, chat, ...resources])
       // 先把会话和用户消息合进界面，再切换选中会话；否则新会话尚未出现在列表里，会短暂显示最近的另一个会话。
       applyLocal([user, chat, ...resources])
-      pendingAnchorMessageIdRef.current = id
-      autoFollowRef.current = true
+      queueUserTopAnchor(id, chat.id)
       if (!active) {
         setDraftMode(false)
         setDraftGroup(undefined)
@@ -3105,6 +3195,11 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         const idx = messages.findIndex(m => m.id === targetMessage.id)
         const sliceEnd = idx >= 0 ? (targetMessage.payload.sender === 'User' ? idx + 1 : idx) : messages.length
         const context = messages.slice(0, Math.max(1, sliceEnd))
+        const latestUserId = [...messages].reverse().find(m => m.payload.sender === 'User')?.id
+        const anchorUserId = [...context].reverse().find(m => m.payload.sender === 'User')?.id
+        if (anchorUserId && anchorUserId === latestUserId) {
+          queueUserTopAnchor(anchorUserId, active.id)
+        }
         await reply(active, context)
       })
     } finally {
@@ -4201,7 +4296,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         {!searchOpen && !messages.length && !streaming && <ParticlesBackground />}
 
         {/* 顶部悬浮栏（对齐安卓端 AppTopBar.kt 与 QoneAgent ThreadHeader） */}
-        <header className="et-topbar" onClick={e => e.stopPropagation()}>
+        <header className={`et-topbar${hasTopFade ? ' has-top-fade' : ''}`} onClick={e => e.stopPropagation()}>
           <div className="et-topbar-left">
             <button
               type="button"
@@ -4486,7 +4581,13 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         ) : (
           <>
             {/* 消息流与空对话页（对齐 EmptyChatView.kt、EmptyImageGenerationView.kt 与 BubbleContentTypes.kt） */}
-            <div ref={conversationScrollRef} className="et-conversation" onScroll={handleConversationScroll}>
+            <div
+              ref={conversationScrollRef}
+              className="et-conversation"
+              onScroll={handleConversationScroll}
+              onWheel={releaseTopAnchorOnUserInput}
+              onTouchMove={releaseTopAnchorOnUserInput}
+            >
           <div className="et-messages">
             {!messages.length && !streaming && (
               imageMode ? (

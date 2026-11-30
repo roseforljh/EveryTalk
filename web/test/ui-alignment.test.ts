@@ -307,4 +307,52 @@ describe('Web 与安卓 UI 对齐核心模块', () => {
     expect(file.type).toBe('image/svg+xml')
     expect(await file.text()).toBe(svg)
   })
+
+  it('computeTopAnchorScrollPlan 对齐安卓置顶几何与长气泡/渐隐保护规则', async () => {
+    const { computeTopAnchorScrollPlan } = await import('../src/top-anchor')
+
+    // 1. 首条短消息本身位于 paddingTop（74px），不应产生多余滚动与空白预留
+    expect(
+      computeTopAnchorScrollPlan({
+        viewportHeight: 900,
+        baseScrollHeight: 280,
+        anchorTopInContent: 74,
+        anchorHeight: 48,
+        targetTopPx: 74,
+      }),
+    ).toEqual({ desiredScrollTop: 0, reservePx: 0 })
+
+    // 2. 多轮对话中的常规气泡：精确停在 targetTopPx（如 74px），并补足刚好把气泡顶到该位置的底部空白
+    expect(
+      computeTopAnchorScrollPlan({
+        viewportHeight: 900,
+        baseScrollHeight: 1400,
+        anchorTopInContent: 1200,
+        anchorHeight: 80,
+        targetTopPx: 74,
+      }),
+    ).toEqual({ desiredScrollTop: 1126, reservePx: 626 })
+
+    // 3. 流式输出增长后（baseScrollHeight 变大），底部预留按真实增高同量收缩，填满视口后归零
+    expect(
+      computeTopAnchorScrollPlan({
+        viewportHeight: 900,
+        baseScrollHeight: 2100,
+        anchorTopInContent: 1200,
+        anchorHeight: 80,
+        targetTopPx: 74,
+      }),
+    ).toEqual({ desiredScrollTop: 1126, reservePx: 0 })
+
+    // 4. 超长用户气泡（大于收起阈值）：对齐气泡底部上方 96px 到顶栏下方，露出提问末尾与回复入口
+    expect(
+      computeTopAnchorScrollPlan({
+        viewportHeight: 900,
+        baseScrollHeight: 1600,
+        anchorTopInContent: 1000,
+        anchorHeight: 496,
+        targetTopPx: 74,
+      }),
+    ).toEqual({ desiredScrollTop: 1326, reservePx: 626 })
+  })
 })

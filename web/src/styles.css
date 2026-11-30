@@ -1321,17 +1321,21 @@
 .et-topbar::before {
   content: "";
   position: absolute;
-  inset: 0 0 -40px 0;
+  inset: 0 0 -14px 0;
   background: linear-gradient(
     to bottom,
     var(--bg) 0%,
-    var(--bg) 44px,
-    color-mix(in srgb, var(--bg) 88%, transparent) 64px,
-    color-mix(in srgb, var(--bg) 40%, transparent) 86px,
+    var(--bg) 38px,
+    color-mix(in srgb, var(--bg) 78%, transparent) 58px,
     transparent 100%
   );
+  opacity: 0;
+  transition: opacity 0.16s ease;
   pointer-events: none;
   z-index: -1;
+}
+.et-topbar.has-top-fade::before {
+  opacity: 1;
 }
 .et-topbar-left,
 .et-topbar-right {
@@ -4596,6 +4600,7 @@ span.et-capsule-label {
     border-radius: 0 !important;
   }
   .et-topbar { height: 60px; padding: 0 14px; }
+  .et-topbar::before { inset: 0 0 -12px 0; }
   .et-sync-status span { display: none; }
   .et-messages { padding: 74px 16px 124px; }
   .et-user-column { max-width: 85%; }
