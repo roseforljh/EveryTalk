@@ -43,6 +43,35 @@ function created(response: ServerResponse): void {
   response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ id: runPath.split('/').at(-1), status: 200, content_type: 'text/event-stream' }))
 }
 
+test('MCP 慢服务不挡发送：超过等待预算先跳过，后台完成后下一次直接用缓存', async () => {
+  const records: StoredRecord[] = [{ entity: 'user_settings', id: 'slow', key: 'user_settings:slow', deleted: false,
+    payload: { kind: 'mcp_servers', key: 'slow', value: { localId: 'slow', name: 'slow', enabled: true, endpoint: 'https://example.com/slow', transport: 'HTTP' } } }]
+  const held: ServerResponse[] = []
+  let calls = 0
+  await withHttp(async (req, response) => {
+    if (req.method !== 'POST' || req.url !== `${agentPath}/mcp-tools`) { response.writeHead(403).end(); return }
+    calls++
+    for await (const _chunk of req) { /* 消耗请求体 */ }
+    held.push(response)
+  }, async () => {
+    const signal = new AbortController().signal
+    const started = Date.now()
+    const first = await freezeCloudMcp(auth, session.user.id, records, signal, async value => value, 250)
+    expect(first).toEqual({ tools: [], guide: '' })
+    // 等待预算内没有工具也必须返回，不能把整条消息卡在发现上。
+    expect(Date.now() - started).toBeLessThan(2_000)
+    held[0]!.end(JSON.stringify({ tools: [{ name: 'read.note', description: '读取说明', inputSchema: { type: 'object' } }] }))
+    let warmed: Awaited<ReturnType<typeof freezeCloudMcp>> = { tools: [], guide: '' }
+    for (let i = 0; i < 20 && !warmed.tools.length; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+      warmed = await freezeCloudMcp(auth, session.user.id, records, signal, async value => value, 250)
+    }
+    expect(warmed.tools.map(tool => tool.binding.kind === 'mcp' && tool.binding.remoteName)).toEqual(['read.note'])
+    // 缓存修好了就不再重复发现。
+    expect(calls).toBe(1)
+  })
+})
+
 test('搜索能力声明不等于执行：模型不调用时不发搜索请求，Qwen 原生搜索不强制', async () => {
   const sends: string[] = []
   await withHttp(async (req, response) => {
