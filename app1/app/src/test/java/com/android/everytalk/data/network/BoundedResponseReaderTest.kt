@@ -119,6 +119,27 @@ class BoundedResponseReaderTest {
     }
 
     @Test
+    fun `sse mixed short lines and split utf8 survive buffer boundaries`() = runBlocking {
+        // 中文跨过第一个 8 KiB 缓冲区，长行后再读短行，检查复用时没有残留。
+        val longLine = "data:" + "x".repeat(8186) + "中文"
+        val bytes = ("$longLine\r\n\r\n" + "data:你好\n\n".repeat(10_000)).toByteArray()
+        val times = List(7) {
+            kotlin.system.measureNanoTime {
+                val reader = BoundedSseLineReader(ByteReadChannel(bytes))
+                assertEquals(longLine, reader.readLine())
+                assertEquals("", reader.readLine())
+                repeat(10_000) {
+                    assertEquals("data:你好", reader.readLine())
+                    assertEquals("", reader.readLine())
+                }
+                assertNull(reader.readLine())
+                assertEquals(bytes.size.toLong(), reader.totalBytesRead)
+            }
+        }
+        println("SSE 10000 events median ns=${times.sorted()[3]}")
+    }
+
+    @Test
     fun `sse line reader enforces utf8 byte limit before decoding`() = runBlocking {
         val reader = BoundedSseLineReader(
             ByteReadChannel("data:中文\n\n".toByteArray()),

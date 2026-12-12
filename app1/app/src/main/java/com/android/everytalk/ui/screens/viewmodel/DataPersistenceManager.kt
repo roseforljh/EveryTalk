@@ -554,8 +554,12 @@ class DataPersistenceManager(
             val selectedVoice = roomDataSource.loadSelectedVoiceConfigId()
             val models = roomDataSource.loadConversationApiConfigIds()
             val toggles = loadConversationFunctionToggleStates()
-            val conversationSettings = roomDataSource.loadConversationSettings().mapNotNull { (uuid, value) ->
-                roomDataSource.conversationIdForUuid(uuid)?.let { it to value }
+            val rawConversationSettings = roomDataSource.loadConversationSettings()
+            val uuidToLocalId = if (rawConversationSettings.isNotEmpty()) {
+                roomDataSource.loadSessionUuidToLocalIdMap()
+            } else emptyMap()
+            val conversationSettings = rawConversationSettings.mapNotNull { (uuid, value) ->
+                uuidToLocalId[uuid]?.let { it to value }
             }
             withContext(Dispatchers.Main.immediate) {
                 if (stateHolder._apiConfigs.value == textBefore) {

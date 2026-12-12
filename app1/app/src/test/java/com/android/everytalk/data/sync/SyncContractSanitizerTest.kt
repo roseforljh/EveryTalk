@@ -35,6 +35,23 @@ class SyncContractSanitizerTest {
         assertTrue(SyncContractSanitizer.isForbiddenFieldName("maxContextTokens"))
     }
 
+    @Test fun `配置保护和最终扫描都识别五类敏感值并允许长模型名`() {
+        val examples = listOf("SK-a1234567", "bEaReR\t12345678", "eyJabcdefgh.abcdefgh.abcdefgh",
+            "-----BEGIN PRIVATE KEY-----", "custom+ssh://name:pass@example.test")
+        for (example in examples) {
+            val value = kotlinx.serialization.json.JsonPrimitive("前缀 $example 后缀")
+            assertTrue(SyncContractSanitizer.containsSecret(value))
+            assertTrue(runCatching { SyncContractSanitizer.validate(value) }.isFailure)
+        }
+        // 许多连字符会给旧的 URL 正则制造大量可能的协议起点，但没有地址分隔符。
+        val ordinary = kotlinx.serialization.json.JsonPrimitive("model-".repeat(2048))
+        val elapsed = kotlin.system.measureNanoTime {
+            assertFalse(SyncContractSanitizer.containsSecret(ordinary))
+            SyncContractSanitizer.validate(ordinary)
+        }
+        println("scan12KiBUs=${elapsed / 1000}")
+    }
+
     @Test fun `本地限制字段只在传输层改名`() {
         assertEquals("outputLimit", SyncWireFieldNames.fromLocal("maxTokens"))
         assertEquals("contextLimit", SyncWireFieldNames.fromLocal("maxContextTokens"))

@@ -1077,8 +1077,15 @@ interface AgentDao {
     @androidx.room.Insert(onConflict = androidx.room.OnConflictStrategy.IGNORE)
     suspend fun insertSyncedCompaction(compaction: AgentCompactionEntryEntity)
 
-    @Query("SELECT c.* FROM agent_compactions c JOIN chat_sessions s ON s.id = c.sessionId WHERE c.status = 'COMPLETED' AND s.deleted = 0 AND s.isImageGeneration = 0 AND s.id NOT IN ('last_open_chat_v1','last_open_image_generation_v1') ORDER BY c.createdAt DESC")
-    suspend fun getSyncableCompactions(): List<AgentCompactionEntryEntity>
+    /** 已排队或已确认的摘要都有账号专属标记。只取缺标记的原文，失效引用清掉标记后可重新上传。 */
+    @Query("""
+        SELECT c.* FROM agent_compactions c JOIN chat_sessions s ON s.id = c.sessionId
+        WHERE c.status = 'COMPLETED' AND s.deleted = 0 AND s.isImageGeneration = 0
+          AND s.id NOT IN ('last_open_chat_v1','last_open_image_generation_v1')
+          AND NOT EXISTS (SELECT 1 FROM system_settings WHERE `key` = 'sync_compaction_uploaded:' || :accountId || ':' || c.id)
+        ORDER BY c.createdAt DESC
+    """)
+    suspend fun getPendingCompactions(accountId: String): List<AgentCompactionEntryEntity>
 
     @Query(
         """

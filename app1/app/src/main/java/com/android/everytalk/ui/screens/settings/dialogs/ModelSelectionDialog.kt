@@ -9,7 +9,10 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -86,7 +89,6 @@ fun ModelSelectionDialog(
     val borderColor = if (isDark) Color(0xFF414141) else Color(0xFFF3F3F3)
     val contentColor = if (isDark) Color.White else Color(0xFF0D0D0D)
     val subtextColor = if (isDark) Color.White.copy(alpha = 0.6f) else Color(0xFF0D0D0D).copy(alpha = 0.6f)
-    val selectedColor = if (isDark) Color(0xFF6EB5FF) else Color(0xFF3B82F6)
 
     var selectedModelsByTab by remember {
         mutableStateOf<Map<ModelCatalogTab, Set<String>>>(emptyMap())
@@ -109,6 +111,13 @@ fun ModelSelectionDialog(
         ModelCatalogTab.NEW -> groups.newModels
         ModelCatalogTab.ADDED -> groups.addedModels
         ModelCatalogTab.REMOVED -> groups.removedModels
+    }
+    // 已下架页选中表示待删除，和新增页的蓝色对勾区分开。
+    val isRemovalTab = selectedTab == ModelCatalogTab.REMOVED
+    val selectedColor = when {
+        isRemovalTab -> MaterialTheme.colorScheme.error
+        isDark -> Color(0xFF6EB5FF)
+        else -> Color(0xFF3B82F6)
     }
     val selectedModels = selectedModelsByTab[selectedTab].orEmpty()
     val selectedNewModels = selectedModelsByTab[ModelCatalogTab.NEW].orEmpty()
@@ -265,12 +274,21 @@ fun ModelSelectionDialog(
                                     horizontalArrangement = Arrangement.Center
                                 ) {
                                     if (canSelect && isSelected) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_check),
-                                            contentDescription = null,
-                                            tint = selectedColor,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                        if (isRemovalTab) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Remove,
+                                                contentDescription = stringResource(R.string.action_remove),
+                                                tint = Color.White,
+                                                modifier = Modifier.size(18.dp).background(selectedColor, CircleShape)
+                                            )
+                                        } else {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_check),
+                                                contentDescription = null,
+                                                tint = selectedColor,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                         Spacer(modifier = Modifier.width(8.dp))
                                     }
                                     Text(
@@ -279,7 +297,7 @@ fun ModelSelectionDialog(
                                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                         color = when {
                                             isSelected -> selectedColor
-                                            selectedTab == ModelCatalogTab.REMOVED -> subtextColor
+                                            isRemovalTab -> subtextColor
                                             else -> contentColor
                                         },
                                         maxLines = 1,

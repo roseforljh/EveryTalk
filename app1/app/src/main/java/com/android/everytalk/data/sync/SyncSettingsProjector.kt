@@ -3,10 +3,12 @@ package com.android.everytalk.data.sync
 import androidx.room.withTransaction
 import com.android.everytalk.data.database.AppDatabase
 import com.android.everytalk.data.database.entities.ApiConfigEntity
+import com.android.everytalk.data.database.entities.ChatSessionEntity
 import com.android.everytalk.data.database.entities.ComputerEntity
 import com.android.everytalk.data.database.entities.ComputerWorkspaceEntity
 import com.android.everytalk.data.database.entities.SkillInstallationEntity
 import com.android.everytalk.data.database.entities.SyncStatus
+import com.android.everytalk.data.database.entities.SystemSettingEntity
 import com.android.everytalk.data.database.entities.UserSettingEntity
 import com.android.everytalk.data.database.entities.localSyncUuid
 import com.android.everytalk.data.network.ExternalWebSearchProviderConfig
@@ -40,13 +42,14 @@ internal class SyncSettingsProjector(
     private val sessions = database.chatDao()
     private var currentKeyVersion: Long? = null
     private var existingValues: Map<Pair<String, String>, JsonObject> = emptyMap()
+    // 只在本次投影的写事务内使用，同一逻辑键第二次写入必须回库读取最新版本。
+    private var unreadRows = mutableMapOf<Pair<String, String>, UserSettingEntity>()
+    private var rejections: Map<String, String> = emptyMap()
     private var repairOnly = false
 
     /** 在用户删除时保留逐条墓碑；下次联网才发送，不依赖设备当时是否登录。 */
     suspend fun markDeleted(kind: String, key: String) {
-        // computers、MCP 和工作区的业务 ID 可能来自旧版本，不一定是 UUID。
-        // 同步层已经把这些记录统一映射到稳定 UUID；删除时也必须走同一映射，
-        // 否则会在原始 key 下生成一条永远不会匹配远端活动记录的墓碑。
+        // 删除沿用保存时的键。旧版 Cloudflare 的凭据和工作区都绑定原 ID，不能在删除时才换成哈希。
         val syncKey = when (kind) {
             "computers", "mcp_servers", "computer_workspaces" -> syncStableSettingKey(kind, key)
             else -> key
@@ -91,15 +94,24 @@ internal class SyncSettingsProjector(
         if (onlyRejected && settings.getByPrefix("sync_rejected:user_settings:").isEmpty()) return@withTransaction
         repairOnly = onlyRejected
         migrateLegacySettingKeys()
-        existingValues = settings.getSyncableUserSettings().mapNotNull { row ->
+        rejections = settings.getByPrefix("sync_rejected:user_settings:").associate { it.key to it.value }
+        unreadRows = settings.getAllUserSettings().associateByTo(mutableMapOf()) { it.kind to it.key }
+        existingValues = unreadRows.values.mapNotNull { row ->
+            if (row.deleted) return@mapNotNull null
             (runCatching { syncJson.parseToJsonElement(row.value) }.getOrNull() as? JsonObject)?.let { (row.kind to row.key) to it }
         }.toMap()
-        currentKeyVersion = settings.getUserSetting("crypto_keys", "default")?.let {
+        currentKeyVersion = unreadRows["crypto_keys" to "default"]?.let {
             runCatching { syncJson.decodeFromString<SyncCryptoKeysValue>(it.value).version }.getOrNull()
         } ?: userId?.let { secrets?.cachedKeyVersion(it, secretsEpoch) }
         database.apiConfigDao().getConfigs(false).forEach { upsert("api_configs", it.id, configValue(it)) }
         database.apiConfigDao().getConfigs(true).forEach { upsert("api_configs", it.id, configValue(it, image = true)) }
-        selectedModels(); webSearchConfigs(); memorySwitches(); memoryDocuments(); conversationSettings(); groupMembers(); pinnedItems()
+        selectedModels(); webSearchConfigs(); memorySwitches()
+        // 同一写事务里会话列表不会变化。分组仅识别文字会话的本机 ID，置顶仍包含生图会话。
+        val active = sessions.getAllSessions(null).associateBy { it.id }
+        memoryDocuments(active)
+        conversationSettings(active.values)
+        groupMembers(active)
+        pinnedItems(active)
         database.voiceConfigDao().getAll().forEach { voice ->
             upsert("voice_configs", voice.id, buildJsonObject {
                 put("name", voice.name); put("provider", voice.provider)
@@ -129,19 +141,22 @@ internal class SyncSettingsProjector(
             upsert("skills", it.skillId, JsonObject(value), it.updatedAt)
         }
         customVoiceModels(); voicePlatforms()
-        // 提示词、技能变量等可直接写同步表；同样必须经过通用保护，不能只处理业务表重建的配置。
-        for (row in settings.getAllUserSettings().filter { !it.deleted && it.kind in setOf("conversation_settings", "skill_variables") }) {
-            upsert(row.kind, row.key, syncJson.parseToJsonElement(row.value).jsonObject, row.updatedAt)
+        // upsert 会移除已处理的键。只补齐会话尚未到达的直写配置和技能变量，避免逐条回查并重复加密。
+        val direct = unreadRows.values.filter { !it.deleted && (it.kind == "conversation_settings" || it.kind == "skill_variables") }
+        for (row in direct) {
+            val value = existingValues[row.kind to row.key] ?: syncJson.parseToJsonElement(row.value).jsonObject
+            upsert(row.kind, row.key, value, row.updatedAt)
         }
         database.computerDao().getAllSnapshot().forEach {
             // 删除服务器分两步完成：先写同步墓碑，再删除业务行。同步刷新可能正好
             // 发生在两步之间；旧业务行不能把刚写入的墓碑重新投影成活动配置。
-            val tombstone = settings.getUserSetting("computers", it.id)
+            val tombstone = unreadRows["computers" to it.id]
             if (tombstone?.deleted == true && it.updatedAt <= tombstone.updatedAt) return@forEach
             upsert("computers", it.id, computerValue(it), it.updatedAt)
         }
         database.computerDao().getAllWorkspacesSnapshot().forEach { workspace ->
-            upsert("computer_workspaces", syncStableSettingKey("computer_workspaces", workspace.id), workspaceValue(workspace, sessions.getStoredSession(workspace.conversationId)?.uuid))
+            val session = active[workspace.conversationId] ?: sessions.getStoredSession(workspace.conversationId)
+            upsert("computer_workspaces", syncStableSettingKey("computer_workspaces", workspace.id), workspaceValue(workspace, session?.uuid))
         }
     }
 
@@ -150,10 +165,12 @@ internal class SyncSettingsProjector(
      * “已忘记”记录也同步，防止另一台设备再次生成。总览依赖本机会话 ID，每台设备各自整合。
      * 摘要被删除（会话已删除）时写墓碑；会话还没同步到本机的摘要沿用 cloud:<uuid> 的键，不当作删除。
      */
-    private suspend fun memoryDocuments() {
+    private suspend fun memoryDocuments(active: Map<String, ChatSessionEntity>) {
         val keys = HashSet<String>()
         database.memoryDao().getDocuments(com.android.everytalk.data.database.entities.MemoryDocumentEntity.KIND_CONVERSATION).forEach { doc ->
-            val uuid = sessions.getStoredSession(doc.id)?.uuid ?: doc.id.removePrefix("cloud:").takeIf { doc.id.startsWith("cloud:") }
+            // 活跃列表不含软删除会话；查不到时沿用原来的匹配方式，不能误删等待会话到达的摘要。
+            val session = active[doc.id] ?: sessions.getStoredSession(doc.id)
+            val uuid = session?.uuid ?: doc.id.removePrefix("cloud:").takeIf { doc.id.startsWith("cloud:") }
                 ?: return@forEach
             keys += uuid
             upsert("memory_documents", uuid, buildJsonObject {
@@ -169,7 +186,7 @@ internal class SyncSettingsProjector(
     private suspend fun selectedModels() {
         listOf("text" to "selected_api_config_id", "image" to "selected_image_gen_config_id", "voice" to "selected_voice_config_id", "web_search" to "selected_external_web_search_provider_id").forEach { (scope, localKey) ->
             val value = settings.getValue(localKey)
-            if (value == null && settings.getUserSetting("selected_models", scope) == null) return@forEach
+            if (value == null && ("selected_models" to scope) !in unreadRows) return@forEach
             upsert("selected_models", scope, buildJsonObject { put(if (scope == "web_search") "providerId" else "configId", value?.let(::JsonPrimitive) ?: JsonNull) })
         }
     }
@@ -193,19 +210,24 @@ internal class SyncSettingsProjector(
     }
 
     /** 每个文字会话一条记录；本地偏好中的设备状态字段不进入同步。 */
-    private suspend fun conversationSettings() {
+    private suspend fun conversationSettings(active: Collection<ChatSessionEntity>) {
         suspend fun mapping(key: String): JsonObject = settings.getValue(key)?.let {
             runCatching { syncJson.parseToJsonElement(it).jsonObject }.getOrNull()
         } ?: JsonObject(emptyMap())
         val toggles = mapping("conversation_function_toggle_states")
         val models = mapping("conversation_api_config_ids")
         val computerSelections = database.computerDao().getAllSelectionsSnapshot().associate { it.conversationId to it.selectedComputerId }
-        (sessions.getAllSessions(false) + sessions.getAllSessions(true)).filterNot { it.deleted }.forEach { session ->
+        // 显式清空也算已迁移。分批限制 SQL 参数个数，避免大量会话触及旧版 SQLite 的上限。
+        val prompts = active.filter { existingValues["conversation_settings" to it.uuid]?.containsKey("systemPrompt") != true }
+            .map { it.id }.chunked(500).flatMap { sessions.getLegacySystemPrompts(it) }.associate { it.id to it.prompt }
+        active.forEach { session ->
             val toggle = toggles[session.id]?.jsonObject
-            val old = settings.getUserSetting("conversation_settings", session.uuid)
-            val oldValue = old?.value?.let { runCatching { syncJson.parseToJsonElement(it).jsonObject }.getOrNull() }
+            val identity = "conversation_settings" to session.uuid
+            val oldValue = existingValues[identity] ?: unreadRows[identity]?.value?.let {
+                runCatching { syncJson.parseToJsonElement(it).jsonObject }.getOrNull()
+            }
             val computerId = computerSelections[session.id]
-            val legacyPrompt = if (oldValue?.containsKey("systemPrompt") != true) sessions.getLegacySystemPrompt(session.id) else null
+            val legacyPrompt = if (oldValue?.containsKey("systemPrompt") != true) prompts[session.id] else null
             if (toggle == null && models[session.id] == null && computerId == null && oldValue == null && legacyPrompt == null) return@forEach
             upsert("conversation_settings", session.uuid, buildJsonObject {
                 oldValue?.forEach { (name, element) -> put(name, element) }
@@ -224,9 +246,8 @@ internal class SyncSettingsProjector(
         }
     }
 
-    private suspend fun groupMembers() {
-        val sessionsById = sessions.getAllSessions(false).filterNot { it.deleted }.associateBy { it.id }
-        val legacySettings = settings.getAllUserSettings().filter { it.kind == "conversation_groups" && !it.deleted }
+    private suspend fun groupMembers(sessionsById: Map<String, ChatSessionEntity>) {
+        val legacySettings = unreadRows.values.filter { it.kind == "conversation_groups" && !it.deleted }
         val groups = buildList<Triple<String, List<String>, UserSettingEntity?>> {
             settings.getConversationGroups().forEach { add(Triple(it.groupName, it.conversationIds, null)) }
             legacySettings.filterNot { legacy -> any { it.first == legacy.key } }.forEach { legacy ->
@@ -237,9 +258,9 @@ internal class SyncSettingsProjector(
             }
         }
         groups.forEach { (groupName, localIds, legacy) -> localIds.forEach { rawId ->
-            val session = sessionsById[rawId] ?: sessions.getSessionByUuid(rawId) ?: return@forEach
+            val session = sessionsById[rawId]?.takeUnless { it.isImageGeneration } ?: sessions.getSessionByUuid(rawId) ?: return@forEach
             val key = Base64.getUrlEncoder().withoutPadding().encodeToString(groupName.toByteArray()) + "." + session.uuid
-            val legacySetting = legacy ?: settings.getUserSetting("conversation_groups", groupName)
+            val legacySetting = legacy ?: unreadRows["conversation_groups" to groupName]
             upsert(
                 "group_members", key,
                 buildJsonObject { put("groupName", groupName); put("conversationId", session.uuid) },
@@ -254,8 +275,7 @@ internal class SyncSettingsProjector(
         }
     }
 
-    private suspend fun pinnedItems() {
-        val sessionsById = (sessions.getAllSessions(false) + sessions.getAllSessions(true)).filterNot { it.deleted }.associateBy { it.id }
+    private suspend fun pinnedItems(sessionsById: Map<String, ChatSessionEntity>) {
         (settings.getPinnedIds(false) + settings.getPinnedIds(true)).distinct().forEach { localId -> sessionsById[localId]?.let {
             upsert("pinned_items", it.uuid, buildJsonObject { })
         } }
@@ -362,45 +382,52 @@ internal class SyncSettingsProjector(
         modifiedAt: Long? = null,
         syncStatus: String = SyncStatus.PENDING,
     ) {
-        val old = settings.getUserSetting(kind, key)
-        if (repairOnly && (old == null || settings.getValue("sync_rejected:user_settings:${old.uuid}") == null)) return
+        val identity = kind to key
+        val snapshot = unreadRows.remove(identity)
+        val old = snapshot ?: settings.getUserSetting(kind, key)
+        val marker = old?.let {
+            val markerKey = "sync_rejected:user_settings:${it.uuid}"
+            if (snapshot != null) rejections[markerKey] else settings.getValue(markerKey)
+        }
+        if (repairOnly && marker == null) return
         fun hasLegacyEnvelope(element: JsonElement): Boolean = when (element) {
             is JsonObject -> (syncLooksEncrypted(element) && !SyncContractSanitizer.isValidEnvelope(element)) || element.values.any(::hasLegacyEnvelope)
             is JsonArray -> element.any(::hasLegacyEnvelope)
             else -> false
         }
-        if (background && old?.syncStatus == SyncStatus.LOCAL_ONLY &&
-            settings.getValue("sync_rejected:user_settings:${old.uuid}") == null &&
-            !hasLegacyEnvelope(syncJson.parseToJsonElement(old.value))) return
-        // 新设备已拉到密文但业务表尚未恢复，旧业务快照不能被当作用户修改反推覆盖云端。
-        if (old?.syncStatus == SyncStatus.SYNCED && syncDecodeSettings(syncJson.parseToJsonElement(old.value), kind, key,
-                secrets, userId, secretsEpoch) == null) return
         // 后台投影不能复活墓碑；只有业务表自带的修改时间晚于删除，才说明用户确实重新创建过。
         if (background && old?.deleted == true && (modifiedAt ?: 0L) <= old.updatedAt) return
-        val marker = old?.let { settings.getValue("sync_rejected:user_settings:${it.uuid}") }
-        // 修复的是旧的“不被接受”事实，成功 ACK 前仍保留错误；损坏密文不在可重试范围。
-        val retryableProtection = marker in setOf("CONTAINS_SECRET", "FORBIDDEN_FIELD_NAME", "INVALID_ENVELOPE", "ACCOUNT_KEY_UNAVAILABLE")
-        if (old?.syncStatus == SyncStatus.LOCAL_ONLY && !retryableProtection && marker in setOf("CREDENTIAL_DECRYPTION_FAILED", "SETTING_PAYLOAD_TOO_LARGE")) return
-        val merged = preserveEncryptedLeaves(old?.value, value)
+        // 损坏密文和超限配置不自动重试。
+        if (old?.syncStatus == SyncStatus.LOCAL_ONLY && (marker == "CREDENTIAL_DECRYPTION_FAILED" || marker == "SETTING_PAYLOAD_TOO_LARGE")) return
+        // 同一行可能在本次事务内更新过。用刚读到的值解析一次，供解锁、密文保留和等价比较共用。
+        val oldMayHaveEnvelope = old != null && ("\"\$enc\"" in old.value || "\"keyVersion\"" in old.value)
+        val previous = old?.let {
+            val parsed = snapshot?.let { existingValues[identity] } ?: syncJson.parseToJsonElement(it.value)
+            if (background && it.syncStatus == SyncStatus.LOCAL_ONLY && marker == null && (!oldMayHaveEnvelope || !hasLegacyEnvelope(parsed))) return
+            // 新设备尚未解锁时，旧业务快照不能被当作用户修改反推覆盖云端。
+            if (it.syncStatus == SyncStatus.SYNCED && oldMayHaveEnvelope && !syncCanDecodeSettings(parsed, kind, key, secrets, userId, secretsEpoch)) return
+            parsed
+        }
+        val merged = if (oldMayHaveEnvelope) preserveEncryptedLeaves(previous as? JsonObject, value) else value
         // 所有配置共用同一保护出口；未解锁时保留本机记录，不能上传缺字段的“成功版本”。
         val protected = if (userId == null) merged else try {
-            syncProtectSettings(merged, old?.value?.let(syncJson::parseToJsonElement), kind, key, secrets, userId, secretsEpoch).jsonObject
+            syncProtectSettings(merged, previous, kind, key, secrets, userId, secretsEpoch).jsonObject
                 .also(SyncContractSanitizer::validate)
         } catch (error: SyncSettingProtectionException) {
             // 这里仍是本机数据；网络出口另做保护。先封存，防止首次 pull 用旧云端值覆盖本机。
             val local = old ?: UserSettingEntity(kind, key, merged.toString(), updatedAt = modifiedAt ?: 0L)
             settings.upsertUserSettings(listOf(local.copy(value = if (error.code == "ACCOUNT_KEY_UNAVAILABLE") merged.toString() else local.value, syncStatus = SyncStatus.LOCAL_ONLY)))
-            settings.insertSetting(com.android.everytalk.data.database.entities.SystemSettingEntity("sync_rejected:user_settings:${local.uuid}", error.code))
+            settings.insertSetting(SystemSettingEntity("sync_rejected:user_settings:${local.uuid}", error.code))
             return
         }
-        val raw = protected.toString()
-        val rejection = old?.let { settings.getValue("sync_rejected:user_settings:${it.uuid}") }
-        val fingerprint = "1:" + java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }
-        // 旧拒绝只在本版本首次修复时重排一次；成功后由 applyPush 清错误，再次失败则保留提示。
-        val repairRetryKey = if (userId != null && rejection in setOf("CONTAINS_SECRET", "FORBIDDEN_FIELD_NAME", "INVALID_ENVELOPE", "ACCOUNT_KEY_UNAVAILABLE")) {
-            old?.let { "sync_setting_protection_retry:${it.uuid}" }?.takeIf { settings.getValue(it) != fingerprint }
+        // 仅修复可重试的旧拒绝时计算指纹；保留原来的小写十六进制，升级后不重复排队。
+        val retryable = marker != null && (marker in setOf("CONTAINS_SECRET", "FORBIDDEN_FIELD_NAME", "INVALID_ENVELOPE", "ACCOUNT_KEY_UNAVAILABLE") ||
+            (marker == "INVALID_USER_SETTING" && isLegacyCloudflareKey(kind, key)))
+        val retry = if (retryable && userId != null) {
+            val retryKey = "sync_setting_protection_retry:${old.uuid}"
+            val fingerprint = "1:" + java.security.MessageDigest.getInstance("SHA-256").digest(protected.toString().toByteArray()).toHexString()
+            if (settings.getValue(retryKey) != fingerprint) SystemSettingEntity(retryKey, fingerprint) else null
         } else null
-        val repaired = repairRetryKey != null
         fun withToggleDefaults(element: JsonElement): JsonElement =
             if (kind == "conversation_settings" && element is JsonObject) JsonObject(
                 mapOf("webSearchEnabled" to JsonPrimitive(false), "codeExecutionEnabled" to JsonPrimitive(false),
@@ -408,15 +435,16 @@ internal class SyncSettingsProjector(
             ) else element
         // 服务端会排序 JSON 属性，并可能把 0.0 写成 0；这些变化不代表用户修改了配置。
         // 同样，旧云端缺省的 false 和显式 false 等价，不能在拉取后制造“本地修改”。
-        if (!repaired && old != null && !old.deleted && syncSettingValuesEqual(withToggleDefaults(syncJson.parseToJsonElement(old.value)), withToggleDefaults(protected))) return
-        if (repairRetryKey != null) settings.insertSetting(com.android.everytalk.data.database.entities.SystemSettingEntity(repairRetryKey, fingerprint))
+        if (retry == null && old?.deleted == false && previous != null && syncSettingValuesEqual(withToggleDefaults(previous), withToggleDefaults(protected))) return
+        if (retry != null) settings.insertSetting(retry)
+        val raw = protected.toString()
         settings.upsertUserSettings(listOf(UserSettingEntity(kind, key, raw, old?.uuid ?: localSyncUuid("user_settings", "$kind:$key"),
-            maxOf(modifiedAt ?: if (background) 0L else System.currentTimeMillis(), (old?.updatedAt ?: 0L) + 1), false, if (repaired || (old != null && raw != old.value)) SyncStatus.PENDING else syncStatus)))
+            maxOf(modifiedAt ?: if (background) 0L else System.currentTimeMillis(), (old?.updatedAt ?: 0L) + 1), false, if (retry != null || (old != null && raw != old.value)) SyncStatus.PENDING else syncStatus)))
     }
 
     /** 未解锁时保留已有密文，防止后台投影把已同步凭据清空。 */
-    private fun preserveEncryptedLeaves(oldRaw: String?, current: JsonObject): JsonObject {
-        val old = oldRaw?.let { runCatching { syncJson.parseToJsonElement(it) }.getOrNull() as? JsonObject } ?: return current
+    private fun preserveEncryptedLeaves(old: JsonObject?, current: JsonObject): JsonObject {
+        if (old == null) return current
         fun preserve(previous: JsonElement?, next: JsonElement): JsonElement = when {
             previous is JsonObject && next is JsonObject -> buildJsonObject {
                 next.forEach { (name, child) -> put(name, preserve(previous[name], child)) }
@@ -460,8 +488,8 @@ internal class SyncSettingsProjector(
      * 不能只清失败提示，否则 markAllLocalDataPending 会再次上传旧的非法 key。
      */
     private suspend fun migrateLegacySettingKeys() = database.withTransaction {
-        settings.getAllUserSettings().filter {
-            it.kind in setOf("mcp_servers", "computer_workspaces") && !isCanonicalUuid(it.key)
+        settings.getUserSettingsByKinds(listOf("mcp_servers", "computer_workspaces")).filter {
+            !isCanonicalUuid(it.key)
         }.forEach { legacy ->
             val key = syncStableSettingKey(legacy.kind, legacy.key)
             val current = settings.getUserSetting(legacy.kind, key)
@@ -486,9 +514,15 @@ internal class SyncSettingsProjector(
     }
 }
 
-/** 合同要求 UUID key；本地旧 ID 可能是 mcp-cloudflare、ws_xxx 等任意字符串。 */
-internal fun syncStableSettingKey(kind: String, localId: String): String =
-    if (isCanonicalUuid(localId)) localId.lowercase() else localSyncUuid(kind, localId)
+/** 仅兼容历史版本实际生成的格式，不把任意带前缀的字符串当成可同步的服务器 ID。 */
+private fun isLegacyCloudflareKey(kind: String, key: String): Boolean =
+    kind == "computers" && key.startsWith("cloudflare_") && isCanonicalUuid(key.removePrefix("cloudflare_"))
+
+internal fun syncStableSettingKey(kind: String, localId: String): String = when {
+    isCanonicalUuid(localId) -> localId.lowercase()
+    isLegacyCloudflareKey(kind, localId) -> localId
+    else -> localSyncUuid(kind, localId)
+}
 
 /** 远端目录实际保存 owner/repo，兼容安全 URL；不能把本机路径或带凭据的地址当来源。 */
 internal fun syncSafeSkillRepository(raw: String): String? =
@@ -528,6 +562,8 @@ internal fun syncSettingValuesEqual(left: JsonElement, right: JsonElement): Bool
     left is JsonArray && right is JsonArray -> left.size == right.size && left.indices.all {
         syncSettingValuesEqual(left[it], right[it])
     }
+    // 相同的开关、空值和数字不必尝试构造 BigDecimal；只对写法不同的数字做等价比较。
+    left is JsonPrimitive && left == right -> true
     left is JsonPrimitive && right is JsonPrimitive && !left.isString && !right.isString -> {
         val a = left.content.toBigDecimalOrNull()
         val b = right.content.toBigDecimalOrNull()

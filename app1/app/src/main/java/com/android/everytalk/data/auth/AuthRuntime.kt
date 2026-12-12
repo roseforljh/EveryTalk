@@ -2,6 +2,8 @@ package com.android.everytalk.data.auth
 
 import android.content.Context
 import com.android.everytalk.data.account.AccountManager
+import com.android.everytalk.data.database.AppDatabase
+import com.android.everytalk.data.sync.SyncStateStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,6 +19,13 @@ internal class AuthRuntime private constructor(context: Context) {
         com.android.everytalk.service.SyncScheduler.cancel(context)
     })
     val binding = DataStoreSyncAccountBindingStore(context)
+    private val configured = com.android.everytalk.data.sync.syncServerConfigured(com.android.everytalk.BuildConfig.EVERYTALK_SYNC_BASE_URL)
+    private val syncState by lazy { SyncStateStore(AppDatabase.getDatabase(context)) }
+
+    /** 续期与云端任务使用同一账号边界，网络往返前后都要重新核对绑定和暂停状态。 */
+    suspend fun cloudPermitted(accountId: String): Boolean =
+        configured && (auth.state.value as? AuthState.SignedIn)?.user?.id == accountId &&
+            !account.state.value.sessionExpired && binding.readBoundAccountId() == accountId && syncState.isEnabled()
 
     companion object {
         @Volatile private var instance: AuthRuntime? = null

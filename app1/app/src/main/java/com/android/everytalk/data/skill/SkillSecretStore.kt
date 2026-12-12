@@ -19,6 +19,7 @@ class SkillSecretStore(context: Context, private val recordSyncChanges: Boolean 
     private val credentials = ComputerCredentialStore(appContext, recordSyncChanges)
     private val preferences = appContext.getSharedPreferences("skill_secret_metadata", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
+    @Volatile private var cachedMetadata: Pair<String, List<SkillSecretMetadata>>? = null
 
     suspend fun list(skillId: String): List<SkillSecretMetadata> = withContext(Dispatchers.IO) {
         readMetadata().filter { it.skillId == skillId }.sortedBy(SkillSecretMetadata::name)
@@ -65,9 +66,13 @@ class SkillSecretStore(context: Context, private val recordSyncChanges: Boolean 
         }
     }
 
-    private fun readMetadata(): List<SkillSecretMetadata> = preferences.getString(METADATA_KEY, null)
-        ?.let { runCatching { json.decodeFromString(ListSerializer(SkillSecretMetadata.serializer()), it) }.getOrNull() }
-        .orEmpty()
+    private fun readMetadata(): List<SkillSecretMetadata> {
+        val raw = preferences.getString(METADATA_KEY, null) ?: return emptyList()
+        cachedMetadata?.takeIf { it.first == raw }?.let { return it.second }
+        val parsed = runCatching { json.decodeFromString(ListSerializer(SkillSecretMetadata.serializer()), raw) }.getOrNull().orEmpty()
+        cachedMetadata = raw to parsed
+        return parsed
+    }
 
     private fun writeMetadata(items: List<SkillSecretMetadata>) {
         check(preferences.edit().putString(METADATA_KEY, json.encodeToString(ListSerializer(SkillSecretMetadata.serializer()), items)).commit()) {

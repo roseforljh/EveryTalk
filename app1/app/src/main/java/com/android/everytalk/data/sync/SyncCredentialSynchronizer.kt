@@ -8,6 +8,7 @@ import com.android.everytalk.data.database.entities.*
 import com.android.everytalk.data.mcp.EncryptedMcpOAuthSecrets
 import com.android.everytalk.data.mcp.McpOAuthProvider
 import com.android.everytalk.data.mcp.McpMailProvider
+import com.android.everytalk.data.skill.SkillSecretMetadata
 import com.android.everytalk.data.skill.SkillSecretStore
 import kotlinx.serialization.json.*
 import kotlinx.coroutines.CancellationException
@@ -25,17 +26,29 @@ internal class SyncCredentialSynchronizer(
 ) {
     private val context = context.applicationContext
     private val settings = db.settingsDao()
+    private val store = RoomSyncStore(db, secrets, user)
     private val mutations = context.getSharedPreferences("sync_credential_mutations", Context.MODE_PRIVATE)
-    /** 本轮封存本机凭据的时间；其后的本机修改优先于云端，留给下一轮上传。 */
-    private var capturedAt = Long.MAX_VALUE
-    private fun editedSinceCapture(scope: String) = mutations.getLong(scope, 0) > capturedAt
+    // 每个 Worker 独立持有。只记读成功的同步行和修改序号，不保存解密结果。
+    private val checked = mutableSetOf<UserSettingEntity>()
+    private val checkedComputers = mutableMapOf<String, Pair<ComputerEntity, UserSettingEntity>>()
+    private var checkedEpoch = -1L
+    private var checkedMutations: Map<String, *> = emptyMap<String, Long>()
+    private var capturedMutations: Map<String, *> = emptyMap<String, Long>()
+    private var storageFailures: MutableSet<String>? = null
 
-    /** 联网前封存游客期间的凭据修改，不能先 pull 把它覆盖；没有旧密钥时等待账号恢复。 */
-    suspend fun captureLocal() {
+    // 比较实际修改序号，不用墙上时钟：同毫秒保存或系统调时也不能被恢复流程覆盖。
+    private fun editedSinceCapture(scope: String) = mutations.getLong(scope, 0) != (capturedMutations[scope] ?: 0L)
+
+    /** 只存密钥的 SHA-256 用来比较是否为服务器确认过的同一把，不保存密钥本身。 */
+    private fun keyFingerprint(key: ByteArray): String = java.security.MessageDigest.getInstance("SHA-256").digest(key).toHexString()
+    private val KEY_RECONFIRM_MILLIS = java.util.concurrent.TimeUnit.HOURS.toMillis(6)
+
+    /** 应用远端记录前封存游客期间的凭据修改，避免被云端覆盖；没有旧密钥时等待账号恢复。 */
+    suspend fun captureLocal(settingsPrepared: Boolean = false) {
         val epoch = SyncStateStore(db).readSecretsEpoch()
         if (epoch >= 0 && secrets.hasCachedDek(user, epoch + 1, epoch)) {
-            // 已有钥时先封存配置再拉取；首次无钥的记录由 Room 的待修复保护保留。
-            SyncSettingsProjector(db, secrets, user, epoch, background = true).refresh()
+            // 仅在 prepareForSync 刚完成时复用配置。网络返回后仍重新投影，防止覆盖用户刚修改的值。
+            if (!settingsPrepared) SyncSettingsProjector(db, secrets, user, epoch, background = true).refresh()
             capturePrivateFields(epoch)
         }
     }
@@ -43,42 +56,117 @@ internal class SyncCredentialSynchronizer(
     suspend fun recover() {
         val epoch = SyncStateStore(db).readSecretsEpoch().coerceAtLeast(0)
         val cached = secrets.readCachedDek(user, epoch + 1, epoch)
-        val existing = try { cached?.let { java.util.Base64.getEncoder().encodeToString(it) } } finally { cached?.fill(0) }
-        val recovered = api.recoverAccountKey(epoch, existing)
-        require(recovered.secretsEpoch == epoch)
-        secrets.acceptAccountKey(user, recovered)
+        val dekFingerprint: String
+        var dekChanged = false
+        try {
+            val confirmedKey = "sync_account_key_confirmed:$user"
+            val confirmed = settings.getValue(confirmedKey)?.split(':')
+            val now = System.currentTimeMillis()
+            val cachedFingerprint = cached?.let(::keyFingerprint)
+            // 同一账号、同一代次的服务端密钥不可变；本轮拉取已核对代次，变化时会清掉缓存。
+            // 只有服务器亲自确认过这把缓存密钥才跳过请求，且 6 小时重新确认一次；
+            // 本机自建的旧密码密钥仍必须上送，否则云端任务读不到凭据。
+            val skip = cachedFingerprint != null && confirmed?.size == 3 && confirmed[0] == epoch.toString() &&
+                confirmed[1] == cachedFingerprint && (now - (confirmed[2].toLongOrNull() ?: 0)) in 0 until KEY_RECONFIRM_MILLIS
+            dekFingerprint = if (!skip) {
+                val existing = cached?.let { java.util.Base64.getEncoder().encodeToString(it) }
+                val recovered = api.recoverAccountKey(epoch, existing)
+                require(recovered.secretsEpoch == epoch)
+                secrets.acceptAccountKey(user, recovered)
+                val accepted = SyncCrypto.decodeCanonicalBase64(recovered.dek)
+                try {
+                    val acceptedFingerprint = keyFingerprint(accepted)
+                    dekChanged = acceptedFingerprint != cachedFingerprint
+                    settings.insertSetting(SystemSettingEntity(confirmedKey, "$epoch:$acceptedFingerprint:$now"))
+                    acceptedFingerprint
+                } finally { accepted.fill(0) }
+            } else {
+                cachedFingerprint
+            }
+        } finally { cached?.fill(0) }
         // 先用账号钥封存待救的本机数据，再恢复远端业务投影，不能反过来覆盖它。
         SyncSettingsProjector(db, secrets, user, epoch, background = true).refresh(onlyRejected = true)
-        validateEncryptedFields(epoch)
+        validateEncryptedFields(epoch, dekFingerprint, dekChanged)
         // 封存之后用户仍可能改凭据（凭据写入不经同步锁）；此后发生的本机修改不能被云端旧版本覆盖。
-        capturedAt = System.currentTimeMillis()
+        capturedMutations = mutations.all
         capturePrivateFields(epoch)
-        // 已拉到的 API/语音/搜索 Key 和 headers 此刻自动恢复，不需要页面解锁。
-        RoomSyncStore(db, secrets, user).restoreUnlockedSettings()
-        restorePrivateFields(epoch)
-        capturePrivateFields(epoch)
-        // 授权写完以后再通知连接层，避免页面先看到配置、却永远沿用此前的未认证连接。
-        SyncLocalChanges.notifyChanged()
+        // 已拉到的 API/语音/搜索 Key 和 headers 此刻自动恢复；空轮且密钥与配置戳未变时跳过全表重放。
+        val restoreStampKey = "sync_unlocked_restore_stamp:$user"
+        val restoreStamp = "$epoch:$dekFingerprint:${settings.unlockedRestoreStamp()}"
+        val settingsRestored = if (!dekChanged && settings.getValue(restoreStampKey) == restoreStamp) {
+            false
+        } else {
+            val changed = store.restoreUnlockedSettings()
+            val afterStamp = "$epoch:$dekFingerprint:${settings.unlockedRestoreStamp()}"
+            settings.insertSetting(SystemSettingEntity(restoreStampKey, afterStamp))
+            changed
+        }
+        // 授权必须先落盘再通知连接层。空轮不再让所有会话、历史与 MCP 重读一遍。
+        val privateRestored = restorePrivateFields(epoch)
+        if (privateRestored) {
+            // 恢复写入不会登记为用户修改，下一次封存仍需检查落盘结果。
+            checked.clear()
+            checkedComputers.clear()
+            SyncLocalChanges.notifyChanged()
+        }
+        if (privateRestored || settingsRestored || mutations.all != checkedMutations) {
+            capturePrivateFields(epoch)
+        }
     }
 
     /** 损坏密文逐项提示，绝不记录值；保留本机 Key，并让其他项目继续恢复。 */
-    private suspend fun validateEncryptedFields(epoch: Long) {
-        for (row in settings.getAllUserSettings().filterNot { it.deleted || it.kind == "crypto_keys" }) {
+    private suspend fun validateEncryptedFields(epoch: Long, dekFingerprint: String?, dekChanged: Boolean) {
+        // 先取上轮解密失败的少量标记，正常记录无需再逐条查询。删除前复查，以免清掉新的失败原因。
+        val previousFailures = settings.getByPrefix("sync_rejected:user_settings:")
+            .filter { it.value == "CREDENTIAL_DECRYPTION_FAILED" }.mapTo(hashSetOf()) { it.key }
+        val stampKey = "sync_settings_validated_stamp:$user"
+        val stamp = dekFingerprint?.let { "$epoch:$it:${settings.userSettingsStamp()}" }
+        if (!dekChanged && previousFailures.isEmpty() && stamp != null && settings.getValue(stampKey) == stamp) return
+        var allValid = true
+        for (row in settings.getSyncableUserSettings().filterNot { it.kind == "crypto_keys" }) {
+            val marker = "sync_rejected:user_settings:${row.uuid}"
+            // 不含密文信封的配置无需解析整份 JSON；仅在存在历史失败标记时清理。
+            if ("\"\$enc\"" !in row.value) {
+                if (marker in previousFailures && settings.getValue(marker) == "CREDENTIAL_DECRYPTION_FAILED") settings.deleteSetting(marker)
+                continue
+            }
             fun valid(value: JsonElement, pointer: String): Boolean = when (value) {
                 is JsonObject -> if ("\$enc" in value) secrets.decryptField(user, row.kind, row.key, pointer, epoch, value) != null
                     else value.all { (name, child) -> valid(child, "$pointer/${name.replace("~", "~0").replace("/", "~1")}") }
                 is JsonArray -> value.withIndex().all { (index, child) -> valid(child, "$pointer/$index") }
                 else -> true
             }
-            val marker = "sync_rejected:user_settings:${row.uuid}"
-            if (!valid(syncJson.parseToJsonElement(row.value), "")) settings.insertSetting(SystemSettingEntity(marker, "CREDENTIAL_DECRYPTION_FAILED"))
-            else if (settings.getValue(marker) == "CREDENTIAL_DECRYPTION_FAILED") settings.deleteSetting(marker)
+            if (!valid(syncJson.parseToJsonElement(row.value), "")) {
+                allValid = false
+                settings.insertSetting(SystemSettingEntity(marker, "CREDENTIAL_DECRYPTION_FAILED"))
+            } else if (marker in previousFailures && settings.getValue(marker) == "CREDENTIAL_DECRYPTION_FAILED") {
+                settings.deleteSetting(marker)
+            }
+        }
+        if (allValid && stamp != null && "$epoch:$dekFingerprint:${settings.userSettingsStamp()}" == stamp) {
+            settings.insertSetting(SystemSettingEntity(stampKey, stamp))
         }
     }
 
     private suspend fun capturePrivateFields(epoch: Long) {
-        for (computer in db.computerDao().getAllSnapshot()) isolate("computers", computer.id) {
+        // 拉取前、解锁前后都要封存。仅同一轮内、同一代次、未发生本机修改且同步行完全相同时，
+        // 才复用已经成功的读取；失败、删除和待上传记录仍按原流程复查。
+        val versions = mutations.all
+        if (checkedEpoch != epoch || versions != checkedMutations) {
+            checked.clear()
+            checkedComputers.clear()
+        }
+        checkedEpoch = epoch
+        checkedMutations = versions
+        loadStorageFailures()
+        val rows = settings.getUserSettingsByKinds(listOf("computers", "mcp_servers"))
+        val computers = rows.filter { it.kind == "computers" && !it.deleted && it.syncStatus == SyncStatus.SYNCED }
+            .associateBy { it.key }
+        for (computer in db.computerDao().getAllSnapshot()) {
             val key = computer.id
+            val row = computers[key]
+            if (row != null && checkedComputers[key] == (computer to row)) continue
+            isolate("computers", key) {
             val cloudflare = db.computerDao().getCloudflareConfig(key)
             if (cloudflare != null) {
                 val auth = db.computerDao().getCloudflareAuthorization(cloudflare.authorizationId)
@@ -98,6 +186,8 @@ internal class SyncCredentialSynchronizer(
                 computer.hostKeyAlgorithm?.let { put("algorithm", it) }; put("blob", computer.hostKeyBlobBase64)
                 computer.hostKeyFingerprint?.let { put("fingerprint", it) }
             }, epoch, computer.updatedAt)
+            // 主机指纹来自业务表，必须先单独处理；下面三个凭据才由修改序号追踪。
+            if (row != null && row in checked && computer.updatedAt <= row.updatedAt) return@isolate
             // 读取失败不能当作用户清空，否则会把仍然有效的云端凭据覆盖成删除。
             val current = try { credentials.loadComputerCredential(key) }
                 catch (error: ComputerException) { if (error.code == ComputerErrorCodes.CREDENTIAL_MISSING) null else throw error }
@@ -120,34 +210,44 @@ internal class SyncCredentialSynchronizer(
                 finally { chars.fill('\u0000') }
             }
             if (sudo == null) clearRemoved("computers", key, "sudoPassword", "sudo-password:$key", epoch)
-        }
-        for (provider in McpOAuthProvider.entries) {
-            val row = settings.getAllUserSettings().firstOrNull { it.kind == "mcp_servers" && !it.deleted &&
-                ((RoomSyncStore(db, secrets, user).decodedSetting(it)?.get("localId") as? JsonPrimitive)?.contentOrNull == provider.serverId) } ?: continue
-            isolate(row.kind, row.key) {
-            val token = oauth.read("token:${provider.key}")
-            if (token != null) saveSecret("mcp_servers", row.key, "oauthCredential", JsonPrimitive(token), epoch, mutations.getLong("agent-authorization:mcp:token:${provider.key}", 0))
-            else clearRemoved("mcp_servers", row.key, "oauthCredential", "agent-authorization:mcp:token:${provider.key}", epoch)
+            if (row != null) {
+                checked.add(row)
+                checkedComputers[key] = computer to row
+            }
             }
         }
-        for (provider in McpMailProvider.entries) {
-            val row = settings.getAllUserSettings().firstOrNull { it.kind == "mcp_servers" && !it.deleted &&
-                ((RoomSyncStore(db, secrets, user).decodedSetting(it)?.get("localId") as? JsonPrimitive)?.contentOrNull == provider.serverId) } ?: continue
+        // 每轮只读取一次 MCP 配置。优先直读明文 localId，避免只为取索引而解密全部 headers 与 OAuth 授权。
+        val servers = mutableMapOf<String, UserSettingEntity>()
+        for (row in rows) {
+            if (row.kind != "mcp_servers" || row.deleted) continue
+            val parsed = runCatching { syncJson.parseToJsonElement(row.value) as? JsonObject }.getOrNull()
+            val id = (parsed?.get("localId") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: (store.decodedSetting(row)?.get("localId") as? JsonPrimitive)?.contentOrNull
+                ?: continue
+            servers.putIfAbsent(id, row)
+        }
+        suspend fun captureMcp(id: String, key: String, field: String) {
+            val row = servers[id] ?: return
+            if (row in checked) return
             isolate(row.kind, row.key) {
-            val token = oauth.read("mail:${provider.key}")
-            if (token != null) saveSecret("mcp_servers", row.key, "mailCredential", JsonPrimitive(token), epoch, mutations.getLong("agent-authorization:mcp:mail:${provider.key}", 0))
-            else clearRemoved("mcp_servers", row.key, "mailCredential", "agent-authorization:mcp:mail:${provider.key}", epoch)
+                val scope = "agent-authorization:mcp:$key"
+                val version = mutations.getLong(scope, 0)
+                val token = oauth.read(key)
+                // 读文件期间发生了登录或撤销，不能用新版本号标记旧内容。
+                if (mutations.getLong(scope, 0) != version) return@isolate
+                if (token != null || version > 0) saveSecret(row.kind, row.key, field, JsonPrimitive(token), epoch, version)
+                if (row.syncStatus == SyncStatus.SYNCED && version <= row.updatedAt &&
+                    field in syncJson.parseToJsonElement(row.value).jsonObject) checked.add(row)
             }
         }
+        for (provider in McpOAuthProvider.entries) captureMcp(provider.serverId, "token:${provider.key}", "oauthCredential")
+        for (provider in McpMailProvider.entries) captureMcp(provider.serverId, "mail:${provider.key}", "mailCredential")
         for (skill in db.skillDao().getAll()) for (entry in variables.list(skill.skillId)) {
             val key = variableKey(skill.skillId, entry.name)
             isolate("skill_variables", key) {
             val chars = variables.load(skill.skillId, entry.name) ?: return@isolate
             try {
-                val old = settings.getUserSetting("skill_variables", key)
-                if (old == null) settings.upsertUserSettings(listOf(UserSettingEntity("skill_variables", key,
-                    buildJsonObject { put("skillId", skill.skillId); put("name", entry.name) }.toString(), updatedAt = entry.updatedAt)))
-                saveSecret("skill_variables", key, "value", JsonPrimitive(chars.concatToString()), epoch, entry.updatedAt)
+                saveSecret("skill_variables", key, "value", JsonPrimitive(chars.concatToString()), epoch, entry.updatedAt, entry)
             } finally { chars.fill('\u0000') }
             }
         }
@@ -164,8 +264,21 @@ internal class SyncCredentialSynchronizer(
         if (modified > 0) saveSecret(kind, key, field, JsonNull, epoch, modified)
     }
 
-    private suspend fun saveSecret(kind: String, key: String, name: String, plaintext: JsonElement, epoch: Long, modifiedAt: Long = 0) = db.withTransaction {
-        val row = settings.getUserSetting(kind, key)?.takeUnless { it.deleted } ?: return@withTransaction
+    private suspend fun saveSecret(
+        kind: String, key: String, name: String, plaintext: JsonElement, epoch: Long,
+        modifiedAt: Long = 0, variable: SkillSecretMetadata? = null,
+    ) = db.withTransaction {
+        val old = settings.getUserSetting(kind, key)
+        // 变量可能是首次保存，也可能在删除后被重新设置。仅较新的保存能越过墓碑，保留服务端 UUID，
+        // 并在加密成功后才写整行，避免密钥暂不可用时先写出缺值的记录。
+        val row = when {
+            old != null && !old.deleted -> old
+            variable == null || (old != null && modifiedAt <= old.updatedAt) -> return@withTransaction
+            else -> {
+                val identity = buildJsonObject { put("skillId", variable.skillId); put("name", variable.name) }.toString()
+                old?.copy(value = identity, deleted = false) ?: UserSettingEntity(kind, key, identity, updatedAt = modifiedAt)
+            }
+        }
         val value = syncJson.parseToJsonElement(row.value).jsonObject
         val previous = value[name]
         if (row.syncStatus == SyncStatus.SYNCED && previous != null && modifiedAt <= row.updatedAt) return@withTransaction
@@ -179,15 +292,20 @@ internal class SyncCredentialSynchronizer(
             syncStatus = SyncStatus.PENDING)))
     }
 
-    private suspend fun restorePrivateFields(epoch: Long) {
-        for (row in settings.getAllUserSettings()) {
-            val value = RoomSyncStore(db, secrets, user).decodedSetting(row) ?: continue
-            fun plain(name: String): String? = (value[name] as? JsonPrimitive)?.contentOrNull
-            // 未上传的本机修改优先；远端密文有变化时才写 Keystore，避免每轮刷新覆盖本机新凭据。
+    private suspend fun restorePrivateFields(epoch: Long): Boolean {
+        loadStorageFailures()
+        // 回执只存密文指纹，批量读取避免每个服务器和技能变量单独查库。
+        val applied = settings.getByPrefix("sync_private_applied:").associate { it.key to it.value }
+        var changed = false
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        for (row in settings.getUserSettingsByKinds(listOf("computers", "mcp_servers", "skill_variables"))) {
             if (row.syncStatus != SyncStatus.SYNCED) continue
-            val fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(row.value.toByteArray()).joinToString("") { "%02x".format(it) }
+            // 删除和重新创建同一个变量时，不能复用上次写入的旧指纹，也不能每轮重复删除。
+            val fingerprint = if (row.deleted) "deleted:${row.updatedAt}" else digest.digest(row.value.toByteArray()).toHexString()
             val marker = "sync_private_applied:${row.uuid}"
-            if (settings.getValue(marker) == fingerprint) continue
+            if (applied[marker] == fingerprint) continue
+            val value = store.decodedSetting(row) ?: continue
+            fun plain(name: String): String? = (value[name] as? JsonPrimitive)?.contentOrNull
             if (row.deleted) {
                 if (row.kind == "skill_variables") {
                     val identity = runCatching {
@@ -196,7 +314,11 @@ internal class SyncCredentialSynchronizer(
                     }.getOrNull()
                     val skill = value["skillId"]?.jsonPrimitive?.contentOrNull ?: identity?.getOrNull(0)
                     val name = value["name"]?.jsonPrimitive?.contentOrNull ?: identity?.getOrNull(1)
-                    if (skill != null && name != null) variables.delete(skill, name)
+                    if (skill != null && name != null) isolate(row.kind, row.key) {
+                        variables.delete(skill, name)
+                        settings.insertSetting(SystemSettingEntity(marker, fingerprint))
+                        changed = true
+                    }
                 }
                 continue
             }
@@ -283,12 +405,17 @@ internal class SyncCredentialSynchronizer(
                 }
                 "mcp_servers" -> {
                     val localId = value["localId"]?.jsonPrimitive?.contentOrNull
+                    // 用户可能在解锁重放期间重新登录或撤销。保留新值交给末次封存，不写旧值的回执。
+                    suspend fun restoreMcp(key: String, field: String): Boolean {
+                        if (editedSinceCapture("agent-authorization:mcp:$key")) return false
+                        if (value[field] == JsonNull) oauth.remove(key)
+                        else plain(field)?.let { oauth.write(key, it) }
+                        return true
+                    }
                     val provider = McpOAuthProvider.entries.firstOrNull { it.serverId == localId }
-                    if (provider != null) plain("oauthCredential")?.let { oauth.write("token:${provider.key}", it) }
-                    if (provider != null && value["oauthCredential"] == JsonNull) oauth.remove("token:${provider.key}")
-                    val mailProvider = McpMailProvider.entries.firstOrNull { it.serverId == localId }
-                    if (mailProvider != null) plain("mailCredential")?.let { oauth.write("mail:${mailProvider.key}", it) }
-                    if (mailProvider != null && value["mailCredential"] == JsonNull) oauth.remove("mail:${mailProvider.key}")
+                    if (provider != null && !restoreMcp("token:${provider.key}", "oauthCredential")) return@isolate
+                    val mail = McpMailProvider.entries.firstOrNull { it.serverId == localId }
+                    if (mail != null && !restoreMcp("mail:${mail.key}", "mailCredential")) return@isolate
                 }
                 "skill_variables" -> {
                     val skillId = value["skillId"]?.jsonPrimitive?.contentOrNull
@@ -297,23 +424,37 @@ internal class SyncCredentialSynchronizer(
                 }
             }
             settings.insertSetting(SystemSettingEntity(marker, fingerprint))
+            changed = true
             }
         }
+        return changed
     }
+
+    private suspend fun loadStorageFailures(): MutableSet<String> = settings.getByPrefix("sync_rejected:user_settings:")
+        .filter { it.value == "CREDENTIAL_STORAGE_FAILED" }.mapTo(mutableSetOf()) { it.key }
+        .also { storageFailures = it }
 
     /** 单项本地存储损坏不能挡住整批恢复；只记录种类和逻辑标识，不记录异常正文或凭据。 */
     private suspend fun isolate(kind: String, key: String, block: suspend () -> Unit) {
         try {
             block()
-            settings.getUserSetting(kind, key)?.let { row ->
-                val marker = "sync_rejected:user_settings:${row.uuid}"
-                if (settings.getValue(marker) == "CREDENTIAL_STORAGE_FAILED") settings.deleteSetting(marker)
+            val failures = storageFailures
+            if (failures == null || failures.isNotEmpty()) {
+                settings.getUserSetting(kind, key)?.let { row ->
+                    val marker = "sync_rejected:user_settings:${row.uuid}"
+                    if ((failures == null || marker in failures) && settings.getValue(marker) == "CREDENTIAL_STORAGE_FAILED") {
+                        settings.deleteSetting(marker)
+                        failures?.remove(marker)
+                    }
+                }
             }
         }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
             settings.getUserSetting(kind, key)?.let { row ->
-                settings.insertSetting(SystemSettingEntity("sync_rejected:user_settings:${row.uuid}", "CREDENTIAL_STORAGE_FAILED"))
+                val marker = "sync_rejected:user_settings:${row.uuid}"
+                settings.insertSetting(SystemSettingEntity(marker, "CREDENTIAL_STORAGE_FAILED"))
+                storageFailures?.add(marker)
             }
         }
     }

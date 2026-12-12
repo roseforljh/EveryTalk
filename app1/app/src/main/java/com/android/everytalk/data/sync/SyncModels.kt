@@ -19,6 +19,9 @@ internal data class PushChange(
     val entity: String,
     val id: String,
     val deleted: Boolean,
+    // 删除也必须带空对象；不能让调用方的 encodeDefaults 选项改变上传合同。
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault
     val payload: JsonObject = JsonObject(emptyMap()),
 )
 

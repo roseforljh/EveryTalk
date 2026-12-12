@@ -18,6 +18,7 @@ import com.android.everytalk.data.network.TokenUsage
 import com.android.everytalk.data.DataClass.ModalityType
 import com.android.everytalk.data.DataClass.Sender
 import com.android.everytalk.data.database.AppDatabase
+import com.android.everytalk.data.database.Converters
 import com.android.everytalk.data.database.entities.*
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -55,16 +56,36 @@ internal class RoomSyncStore(
         "executionFinishedAt",
     )
     private val messageSupplementFields = optionalMessageFieldsForSize.toSet()
+    // JSON 转换器不持有消息状态，一轮同步复用同一套序列化配置。
+    private val converters = Converters()
     private val chat = database.chatDao()
     private val memory = database.memoryDao()
     private val settings = database.settingsDao()
     private val attachments = database.syncAttachmentDao()
     private val state = SyncStateStore(database)
+    // 同一轮同步内记录上次全量投影后的写入计数与解锁态；无新写库且解锁态未变时跳过重复投影。
+    private var lastProjectedChanges = -1L
+    private var lastProjectedEpoch = -1L
+    private var lastProjectedUnlocked = false
+
+    /** 仅当主连接写入计数、密钥代次或解锁状态变化时重投影配置并清理已删父消息的附件。 */
+    private suspend fun refreshSettingsIfDirty() = database.withTransaction {
+        val epoch = state.readSecretsEpoch().coerceAtLeast(0L)
+        val unlocked = userId != null && secrets?.hasCachedDek(userId, epoch + 1, epoch) == true
+        val before = settings.connectionChanges()
+        if (lastProjectedChanges == before && lastProjectedEpoch == epoch && lastProjectedUnlocked == unlocked) {
+            return@withTransaction
+        }
+        retireDeletedParentAttachments()
+        SyncSettingsProjector(database, secrets, userId, epoch, background = true).refresh()
+        lastProjectedChanges = settings.connectionChanges()
+        lastProjectedEpoch = epoch
+        lastProjectedUnlocked = unlocked
+    }
 
     /** 先封存本机设置变更再拉取，防止首个远端分页重建列表时抹掉游客的分组和置顶。 */
     override suspend fun prepareForSync() = database.withTransaction {
-        retireDeletedParentAttachments()
-        SyncSettingsProjector(database, secrets, userId, state.readSecretsEpoch().coerceAtLeast(0L), background = true).refresh()
+        state.migrateLegacyRepublish()
         if (settings.getValue("sync_projection_recovery_version") != "5") {
             // 仅重放远端快照，修复旧版漏应用的行。不能在没有服务器对账证据时
             // 把 LOCAL_ONLY 或所有配置强制改成待上传，否则会突破用户的数据保留决定。
@@ -76,6 +97,7 @@ internal class RoomSyncStore(
             chat.markImageMessagesPending()
         }
         repairTruncatedReplies()
+        refreshSettingsIfDirty()
     }
 
     /**
@@ -111,41 +133,115 @@ internal class RoomSyncStore(
     }
 
     private suspend fun preparePullPage() {
-        // 不能只在请求开始时投影一次：用户可能在网络请求期间修改服务器、密钥或会话设置。
-        // 这里先把最新业务表快照转成 PENDING，再进入应用远端页的 Room 事务。
-        SyncSettingsProjector(
-            database = database,
-            secrets = secrets,
-            userId = userId,
-            secretsEpoch = state.readSecretsEpoch().coerceAtLeast(0L),
-            background = true,
-        ).refresh()
+        // 请求期间若发生本地写入，connectionChanges 会推进，此处仍会先封存最新业务表快照再应用远端页。
+        refreshSettingsIfDirty()
     }
 
     /**
      * 同步密码输入成功后重新应用已经拉取的配置。
      * 这里只写入实际配置表，不修改 user_settings 的同步状态，因此不会产生回传。
      */
-    suspend fun restoreUnlockedSettings() = database.withTransaction {
-        settings.getAllUserSettings().filter { !it.deleted && it.syncStatus == SyncStatus.SYNCED }.forEach { restoreSetting(it) }
-        restoreSettingReferences()
-        projectSettings()
-        SyncLocalChanges.notifyChanged()
+    suspend fun restoreUnlockedSettings(): Boolean {
+        val changed = database.withTransaction {
+            // 只比较本事务的写入，既能识别首次解锁，也不会在空轮唤醒历史列表和连接层。
+            val before = settings.connectionChanges()
+            val epoch = state.readSecretsEpoch().coerceAtLeast(0L)
+            val sessions = chat.getAllSessions(null).associateBy { it.uuid }
+            val rows = settings.getSyncableUserSettings().filter { it.syncStatus == SyncStatus.SYNCED }
+            // 仅解锁重放需要整批比对摘要；正常拉取仍按单条记录处理，避免一条更新读取所有文档。
+            val documents = if (rows.any { it.kind == "memory_documents" })
+                memory.getDocuments(MemoryDocumentEntity.KIND_CONVERSATION).associateBy { it.id } else emptyMap()
+            for (row in rows) {
+                if (row.kind == "memory_documents") {
+                    val value = decodedSetting(row, epoch) ?: continue
+                    restoreMemoryDocument(row.key, value, sessions, documents)
+                } else restoreSetting(row, epoch)
+            }
+            restoreSettingReferences(epoch, sessions)
+            settings.connectionChanges() != before
+        }
+        if (changed) SyncLocalChanges.notifyChanged()
+        return changed
     }
 
-    /** 基础配置全部落库后再应用引用；页末和解锁后共用，避免遍历顺序丢失绑定。 */
-    private suspend fun restoreSettingReferences() {
-        settings.getSyncableUserSettings().filter { it.kind in setOf("conversation_settings", "computer_workspaces") }
-            .forEach { restoreSetting(it) }
+    /** 基础配置落库后再解析引用。模型和开关各是一整张 JSON 表，每页只合并一次，保留其他会话和本机字段。 */
+    private suspend fun restoreSettingReferences(epoch: Long, sessions: Map<String, ChatSessionEntity>) {
+        val models = mutableMapOf<String, JsonElement>()
+        val toggles = mutableMapOf<String, JsonElement>()
+        val toggleNames = setOf("webSearchEnabled", "codeExecutionEnabled", "mcpEnabled", "agentEnabled")
+        val rows = settings.getUserSettingsByKinds(listOf("conversation_settings", "computer_workspaces"))
+        // 同一页的置顶、分组、会话设置共用快照。每页重新读取，迟到的会话和服务器仍能补齐。
+        projectSettings(sessions, epoch)
+        val workspaces = if (rows.any { !it.deleted && it.kind == "computer_workspaces" })
+            database.computerDao().getAllWorkspacesSnapshot().associateByTo(mutableMapOf()) { it.computerId to it.conversationId }
+        else mutableMapOf()
+        val selections = database.computerDao().getAllSelectionsSnapshot().associateBy { it.conversationId }
+        val activeIds = database.computerDao().getAllSnapshot().mapTo(hashSetOf()) { it.id }
+        for (row in rows) {
+            if (row.deleted) continue
+            val value = decodedSetting(row, epoch) ?: continue
+            if (row.kind == "computer_workspaces") {
+                val computer = value["computerId"]?.jsonPrimitive?.contentOrNull ?: continue
+                if (computer !in activeIds) continue
+                val uuid = value["sessionId"]?.jsonPrimitive?.contentOrNull ?: continue
+                val session = sessions[uuid] ?: chat.getSessionByUuid(uuid) ?: continue
+                val key = computer to session.id
+                // 旧数据的多个工作区键可能指向同一对服务器和会话，后续行必须看到本页刚写入的值。
+                workspaces[key] = restoreWorkspace(row, value, computer, session.id, workspaces[key])
+                continue
+            }
+            val session = sessions[row.key] ?: continue
+            value["modelId"]?.let { models[session.id] = it }
+            val switches = value.filterKeys { it in toggleNames }
+            if (switches.isNotEmpty()) toggles[session.id] = JsonObject(switches)
+            // 缺字段保留原选择；显式清空或目标服务器尚未到达时停用旧绑定，避免操作旧目标。
+            if ("computerId" in value) {
+                val old = selections[session.id]
+                val id = value["computerId"]?.jsonPrimitive?.contentOrNull
+                if (id != null && id in activeIds) {
+                    val next = ConversationComputerSelectionEntity(session.id, id, row.updatedAt)
+                    if (next != old) database.computerDao().upsertSelection(next)
+                } else if (old != null) database.computerDao().clearSelection(session.id)
+            }
+        }
+        mergeConversationMap("conversation_api_config_ids", models)
+        mergeConversationMap("conversation_function_toggle_states", toggles)
+    }
+
+    private suspend fun mergeConversationMap(key: String, changes: Map<String, JsonElement>) {
+        if (changes.isEmpty()) return
+        val old = settings.getValue(key)?.let { runCatching { syncJson.parseToJsonElement(it).jsonObject }.getOrNull() }
+        val merged = old.orEmpty().toMutableMap()
+        for ((id, value) in changes) {
+            when (value) {
+                JsonNull -> merged.remove(id)
+                is JsonObject -> merged[id] = JsonObject((old?.get(id) as? JsonObject).orEmpty() + value)
+                else -> merged[id] = value
+            }
+        }
+        if (merged != old) settings.insertSetting(SystemSettingEntity(key, JsonObject(merged).toString()))
     }
 
     /** 原 wire 保留在同步表；任何字段未解锁时不把半行数据写入业务表。 */
     suspend fun decodedSetting(setting: UserSettingEntity): JsonObject? =
-        syncDecodeSettings(syncJson.parseToJsonElement(setting.value), setting.kind, setting.key, secrets, userId,
-            state.readSecretsEpoch().coerceAtLeast(0L)) as? JsonObject
+        decodedSetting(setting, state.readSecretsEpoch().coerceAtLeast(0L))
 
-    private suspend fun restoreSetting(setting: UserSettingEntity) {
-        val value = decodedSetting(setting) ?: return
+    private fun decodedSetting(setting: UserSettingEntity, epoch: Long): JsonObject? =
+        syncDecodeSettings(syncJson.parseToJsonElement(setting.value), setting.kind, setting.key, secrets, userId, epoch) as? JsonObject
+
+    /** 相同值不做 REPLACE，否则会唤醒 Room 观察者，触发新一轮本地待办检查。 */
+    private suspend fun restoreValue(key: String, value: String?) {
+        if (settings.getValue(key) == value) return
+        if (value == null) settings.deleteSetting(key) else settings.insertSetting(SystemSettingEntity(key, value))
+    }
+
+    private suspend fun restoreSetting(setting: UserSettingEntity, epoch: Long) {
+        // 引用类配置由事务末尾统一恢复，私密变量由凭据同步器处理，不在这里重复解析或解密。
+        when (setting.kind) {
+            "conversation_settings", "computer_workspaces", "group_members", "pinned_items",
+            "conversation_groups", "skill_variables", "crypto_keys" -> return
+        }
+        val value = decodedSetting(setting, epoch) ?: return
         when (setting.kind) {
             "selected_models" -> {
                 val localKey = when (setting.key) {
@@ -157,13 +253,11 @@ internal class RoomSyncStore(
                 }
                 val field = if (setting.key == "web_search") "providerId" else "configId"
                 if (field !in value) return
-                val selected = value[field]?.jsonPrimitive?.contentOrNull
-                if (selected == null) settings.deleteSetting(localKey)
-                else settings.insertSetting(SystemSettingEntity(localKey, selected))
+                restoreValue(localKey, value[field]?.jsonPrimitive?.contentOrNull)
             }
             "memory_switches" -> {
-                value["memoryEnabled"]?.jsonPrimitive?.contentOrNull?.let { settings.insertSetting(SystemSettingEntity("memory_enabled", it)) }
-                value["autoCaptureEnabled"]?.jsonPrimitive?.contentOrNull?.let { settings.insertSetting(SystemSettingEntity("memory_auto_capture_enabled", it)) }
+                value["memoryEnabled"]?.jsonPrimitive?.contentOrNull?.let { restoreValue("memory_enabled", it) }
+                value["autoCaptureEnabled"]?.jsonPrimitive?.contentOrNull?.let { restoreValue("memory_auto_capture_enabled", it) }
             }
             "web_search_configs" -> restoreWebSearch(setting, value)
             "api_configs" -> restoreApiConfig(setting, value)
@@ -171,55 +265,27 @@ internal class RoomSyncStore(
             "mcp_servers" -> restoreMcp(setting, value)
             "memory_documents" -> restoreMemoryDocument(setting.key, value)
             "skills" -> restoreSkill(setting, value)
-            "conversation_settings" -> restoreConversationSettings(setting, value)
             "voice_custom_models" -> {
                 val parts = setting.key.split(':', limit = 2)
                 if (parts.size == 2 && parts[0] in setOf("stt", "chat", "tts")) {
                     val models = value["models"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
-                    settings.insertSetting(SystemSettingEntity("custom_models_${parts[0]}_${parts[1]}", models.joinToString(",")))
+                    restoreValue("custom_models_${parts[0]}_${parts[1]}", models.joinToString(","))
                 }
             }
             "voice_llm_platforms" -> {
                 val platform = value["platform"]?.jsonPrimitive?.contentOrNull ?: setting.key
-                if (platform.isNotBlank()) settings.insertSetting(SystemSettingEntity("voice_llm_platform:$platform", "true"))
+                if (platform.isNotBlank()) restoreValue("voice_llm_platform:$platform", "true")
             }
             "computers" -> restoreComputer(setting, value)
-            "computer_workspaces" -> restoreWorkspace(setting, value)
-            "skill_variables" -> Unit
         }
     }
 
-    /** 引用尚未拉到时保留同步记录，后续分页结束再应用；不写本地变更入口。 */
-    private suspend fun restoreConversationSettings(setting: UserSettingEntity, value: JsonObject) {
-        val session = chat.getSessionByUuid(setting.key)?.takeUnless { it.deleted } ?: return
-        suspend fun merge(localKey: String, element: JsonElement) {
-            val old = settings.getValue(localKey)?.let { runCatching { syncJson.parseToJsonElement(it).jsonObject }.getOrNull() }
-            val merged = if (element == JsonNull) old.orEmpty() - session.id
-                else old.orEmpty() + (session.id to if (element is JsonObject) JsonObject((old?.get(session.id) as? JsonObject).orEmpty() + element) else element)
-            settings.insertSetting(SystemSettingEntity(localKey, JsonObject(merged).toString()))
-        }
-        value["modelId"]?.let { merge("conversation_api_config_ids", it) }
-        val switches = value.filterKeys { it in setOf("webSearchEnabled", "codeExecutionEnabled", "mcpEnabled", "agentEnabled") }
-        if (switches.isNotEmpty()) merge("conversation_function_toggle_states", JsonObject(switches))
-        value["computerId"]?.jsonPrimitive?.contentOrNull?.let { computerId ->
-            if (database.computerDao().getComputer(computerId) != null) {
-                database.computerDao().upsertSelection(
-                    com.android.everytalk.data.database.entities.ConversationComputerSelectionEntity(
-                        conversationId = session.id,
-                        selectedComputerId = computerId,
-                        updatedAt = setting.updatedAt,
-                    ),
-                )
-            } else {
-                // 新绑定跨页晚到时停用旧服务器，不能继续执行到旧目标或把旧选择反写覆盖新绑定。
-                database.computerDao().clearSelection(session.id)
-            }
-        }
-        if (value["computerId"] == JsonNull) database.computerDao().clearSelection(session.id)
-    }
+    // 主键查询也会返回软删除记录；和 getAllSnapshot 一样排除它们，不能恢复到已删除的连接。
+    private suspend fun activeComputer(id: String) = database.computerDao().getComputer(id)
+        ?.takeUnless { it.status == com.android.everytalk.data.computer.ComputerStatus.DELETED.name }
 
     private suspend fun restoreComputer(setting: UserSettingEntity, value: JsonObject) {
-        val old = database.computerDao().getAllSnapshot().firstOrNull { it.id == setting.key }
+        val old = activeComputer(setting.key)
         fun text(name: String, fallback: String = "") = value[name]?.jsonPrimitive?.contentOrNull ?: fallback
         // 同步来的服务器在别的设备上已配置完成：标为待检测，凭据和 Host Key 恢复后由后台自动检测转为 READY。
         val base = old ?: com.android.everytalk.data.computer.Computer(
@@ -228,7 +294,7 @@ internal class RoomSyncStore(
             runMode = com.android.everytalk.data.computer.ComputerRunMode.DIRECT,
             status = com.android.everytalk.data.computer.ComputerStatus.DISCONNECTED,
         ).toEntity(syncJson)
-        database.computerDao().upsertComputer(base.copy(
+        val next = base.copy(
             displayName = text("displayName", base.displayName), provider = text("provider", base.provider),
             host = text("host", base.host), port = value["port"]?.jsonPrimitive?.intOrNull?.takeIf { it in 1..65535 } ?: base.port,
             username = text("username", base.username), authKind = text("authKind", base.authKind),
@@ -236,26 +302,26 @@ internal class RoomSyncStore(
             allowPrivateNetwork = value["allowPrivateNetwork"]?.jsonPrimitive?.booleanOrNull ?: base.allowPrivateNetwork,
             permissionMode = text("permissionMode", base.permissionMode), createdAt = value["createdAt"]?.jsonPrimitive?.longOrNull ?: base.createdAt,
             updatedAt = setting.updatedAt,
-        ))
+        )
+        if (next != old) database.computerDao().upsertComputer(next)
     }
 
-    private suspend fun restoreWorkspace(setting: UserSettingEntity, value: JsonObject) {
-        val computerId = value["computerId"]?.jsonPrimitive?.contentOrNull ?: return
-        if (database.computerDao().getAllSnapshot().none { it.id == computerId }) return
-        val sessionId = value["sessionId"]?.jsonPrimitive?.contentOrNull?.let { chat.getSessionByUuid(it)?.id } ?: return
+    private suspend fun restoreWorkspace(
+        setting: UserSettingEntity, value: JsonObject, computerId: String, sessionId: String, old: ComputerWorkspaceEntity?,
+    ): ComputerWorkspaceEntity {
         val localId = value["localId"]?.jsonPrimitive?.contentOrNull ?: setting.key
-        val old = database.computerDao().getWorkspace(computerId, sessionId)
         val next = (old ?: ComputerWorkspaceEntity(localId, computerId, sessionId, "DIRECT", "", null, null, "STOPPED", setting.updatedAt, 0)).copy(
             runMode = value["runMode"]?.jsonPrimitive?.contentOrNull ?: old?.runMode ?: "DIRECT",
             containerImage = value["containerImage"]?.jsonPrimitive?.contentOrNull ?: old?.containerImage,
             createdAt = value["createdAt"]?.jsonPrimitive?.longOrNull ?: old?.createdAt ?: setting.updatedAt,
         )
         // 本机工作目录、容器名称和凭据不来自云端；已有设备的这些字段保持原值。
-        database.computerDao().upsertWorkspace(next)
+        if (next != old) database.computerDao().upsertWorkspace(next)
+        return next
     }
 
     private suspend fun restoreApiConfig(setting: UserSettingEntity, value: JsonObject) {
-        val old = database.apiConfigDao().getConfigs(value["imageConfig"]?.jsonPrimitive?.booleanOrNull == true).firstOrNull { it.id == setting.key }
+        val old = database.apiConfigDao().getConfig(setting.key, value["imageConfig"]?.jsonPrimitive?.booleanOrNull == true)
         val parameters = value["modelParameters"] as? JsonObject
         val customParameters = when (val entries = parameters?.get("customParameters")) {
             null -> old?.modelParameters?.customParameters
@@ -308,7 +374,7 @@ internal class RoomSyncStore(
         val key = decryptedString(setting, value, "apiKey", "/apiKey") ?: old?.key ?: ""
         val toolDefinitions = if (value["toolDefinitions"] == JsonNull) null
             else value["toolDefinitions"]?.let { decryptedJson(setting, it, "/toolDefinitions")?.toString() } ?: old?.toolsJson
-        database.apiConfigDao().insertConfigs(listOf(ApiConfigEntity(
+        val next = ApiConfigEntity(
             id = setting.key, address = value["address"]?.jsonPrimitive?.contentOrNull ?: old?.address.orEmpty(), key = key,
             model = value["model"]?.jsonPrimitive?.contentOrNull ?: old?.model.orEmpty(), provider = value["provider"]?.jsonPrimitive?.contentOrNull ?: old?.provider.orEmpty(),
             name = value["name"]?.jsonPrimitive?.contentOrNull ?: old?.name.orEmpty(), channel = value["channel"]?.jsonPrimitive?.contentOrNull ?: old?.channel.orEmpty(),
@@ -323,7 +389,9 @@ internal class RoomSyncStore(
             toolsJson = toolDefinitions,
             enableCodeExecution = if ("codeExecutionEnabled" in value) value["codeExecutionEnabled"]?.jsonPrimitive?.booleanOrNull else old?.enableCodeExecution,
             isImageGenConfig = value["imageConfig"]?.jsonPrimitive?.booleanOrNull ?: old?.isImageGenConfig ?: false,
-        )))
+        )
+        // 比较合并后的完整行，避免重放相同快照时触发 REPLACE 和页面刷新。
+        if (next != old) database.apiConfigDao().insertConfigs(listOf(next))
     }
 
     private suspend fun restoreWebSearch(setting: UserSettingEntity, value: JsonObject) {
@@ -331,21 +399,24 @@ internal class RoomSyncStore(
         val old = rows.firstOrNull { it.providerId == setting.key }
         val apiKey = decryptedString(setting, value, "apiKey", "/apiKey") ?: old?.apiKey.orEmpty()
         val next = ExternalWebSearchProviderConfig(setting.key, apiKey)
+        // 只有一条同名配置且内容不变时保持原顺序，重复的旧记录仍按原逻辑归并。
+        if (old == next && rows.count { it.providerId == setting.key } == 1) return
         rows.removeAll { it.providerId == setting.key }; rows += next
         settings.insertSetting(SystemSettingEntity("external_web_search_configs", syncJson.encodeToString(rows)))
     }
 
     private suspend fun restoreVoiceConfig(setting: UserSettingEntity, value: JsonObject) {
-        val old = database.voiceConfigDao().getAll().firstOrNull { it.id == setting.key }
+        val old = database.voiceConfigDao().getConfig(setting.key)
         fun text(name: String, fallback: String = "") = value[name]?.jsonPrimitive?.contentOrNull ?: fallback
-        database.voiceConfigDao().insertAll(listOf(VoiceBackendConfigEntity(
+        val next = VoiceBackendConfigEntity(
             id = setting.key, name = text("name", old?.name.orEmpty()), provider = text("provider", old?.provider.orEmpty()),
             sttPlatform = text("sttPlatform", old?.sttPlatform.orEmpty()), sttApiKey = decryptedString(setting, value, "sttApiKey", "/sttApiKey") ?: old?.sttApiKey.orEmpty(), sttApiUrl = text("sttEndpoint", old?.sttApiUrl.orEmpty()), sttModel = text("sttModel", old?.sttModel.orEmpty()),
             chatPlatform = text("chatPlatform", old?.chatPlatform.orEmpty()), chatApiKey = decryptedString(setting, value, "chatApiKey", "/chatApiKey") ?: old?.chatApiKey.orEmpty(), chatApiUrl = text("chatEndpoint", old?.chatApiUrl.orEmpty()), chatModel = text("chatModel", old?.chatModel.orEmpty()),
             ttsPlatform = text("ttsPlatform", old?.ttsPlatform.orEmpty()), ttsApiKey = decryptedString(setting, value, "ttsApiKey", "/ttsApiKey") ?: old?.ttsApiKey.orEmpty(), ttsApiUrl = text("ttsEndpoint", old?.ttsApiUrl.orEmpty()), ttsModel = text("ttsModel", old?.ttsModel.orEmpty()),
             voiceName = text("voiceName", old?.voiceName.orEmpty()), useRealtimeStreaming = value["realtimeStreaming"]?.jsonPrimitive?.booleanOrNull ?: old?.useRealtimeStreaming ?: false,
             isValid = old?.isValid ?: false, createdAt = value["createdAt"]?.jsonPrimitive?.longOrNull ?: old?.createdAt ?: setting.updatedAt, updatedAt = setting.updatedAt,
-        )))
+        )
+        if (next != old) database.voiceConfigDao().insertAll(listOf(next))
     }
 
     private suspend fun restoreMcp(setting: UserSettingEntity, value: JsonObject) {
@@ -359,12 +430,14 @@ internal class RoomSyncStore(
         val endpoint = value["endpoint"]?.jsonPrimitive?.contentOrNull?.takeIf { raw ->
             raw.isEmpty() || runCatching { java.net.URI(raw).let { it.scheme?.lowercase() in setOf("http", "https") && !it.host.isNullOrBlank() } }.getOrDefault(false)
         } ?: old?.url.orEmpty()
-        database.mcpConfigDao().insertConfig(McpServerConfigEntity(localId, value["name"]?.jsonPrimitive?.contentOrNull ?: old?.name.orEmpty(), endpoint, transport, value["enabled"]?.jsonPrimitive?.booleanOrNull ?: old?.enabled ?: true, headers))
+        val next = McpServerConfigEntity(localId, value["name"]?.jsonPrimitive?.contentOrNull ?: old?.name.orEmpty(),
+            endpoint, transport, value["enabled"]?.jsonPrimitive?.booleanOrNull ?: old?.enabled ?: true, headers)
+        if (next != old) database.mcpConfigDao().insertConfig(next)
     }
 
     private suspend fun restoreSkill(setting: UserSettingEntity, value: JsonObject) {
         val old = database.skillDao().getInstallation(setting.key)
-        database.skillDao().upsertInstallation(SkillInstallationEntity(
+        val next = SkillInstallationEntity(
             skillId = setting.key, name = value["name"]?.jsonPrimitive?.contentOrNull ?: old?.name.orEmpty(),
             description = value["description"]?.jsonPrimitive?.contentOrNull ?: old?.description.orEmpty(),
             sourceType = value["sourceType"]?.jsonPrimitive?.contentOrNull ?: old?.sourceType.orEmpty(),
@@ -379,7 +452,8 @@ internal class RoomSyncStore(
             updatedAt = setting.updatedAt, lastUsedAt = old?.lastUsedAt, useCount = old?.useCount ?: 0L,
             packageId = value["packageId"]?.jsonPrimitive?.contentOrNull ?: old?.packageId.orEmpty(),
             packageName = value["packageName"]?.jsonPrimitive?.contentOrNull ?: old?.packageName.orEmpty(),
-        ))
+        )
+        if (next != old) database.skillDao().upsertInstallation(next)
     }
 
     private suspend fun decryptedString(setting: UserSettingEntity, value: JsonObject, name: String, pointer: String): String? =
@@ -393,14 +467,7 @@ internal class RoomSyncStore(
 
     override suspend fun pendingBatch(maxItems: Int): List<PendingChangeSnapshot> {
         require(maxItems in 1..500)
-        retireDeletedParentAttachments()
-        SyncSettingsProjector(
-            database = database,
-            secrets = secrets,
-            userId = userId,
-            secretsEpoch = state.readSecretsEpoch().coerceAtLeast(0L),
-            background = true,
-        ).refresh()
+        refreshSettingsIfDirty()
         // 若整批都是超限记录，继续取后面的合法条目，不能让坏数据饿死后续历史。
         while (true) {
         val snapshots = ArrayList<PendingChangeSnapshot>(maxItems)
@@ -409,17 +476,15 @@ internal class RoomSyncStore(
             snapshots += PendingChangeSnapshot(SyncPayloadMapper.session(it), SyncEntity.SESSIONS, it.id, it.updatedAt)
         }
         if (snapshots.size < maxItems) {
-            val pendingMessages = chat.getPendingSyncMessageRows(maxItems - snapshots.size)
-            pendingMessages.forEach {
-            val message = it.toSyncEntity()
-            val session = chat.getStoredSession(message.sessionId) ?: return@forEach
-            val change = messageChangeForPush(message, session.uuid)
-            if (change == null) {
-                // 远端已经拥有这条消息的全部可同步补充字段，本地的 PENDING 只是旧版本遗留状态。
+            chat.getPendingSyncMessageRows(maxItems - snapshots.size).forEach { row ->
+                val message = row.toSyncEntity(converters)
+                val change = messageChangeForPush(message, checkNotNull(row.sessionUuid))
+                if (change == null) {
+                    // 远端已经拥有这条消息的全部可同步补充字段，本地的 PENDING 只是旧版本遗留状态。
                     advancedPendingQueue = chat.markMessageSyncedIfVersion(message.uuid, message.updatedAt) > 0 || advancedPendingQueue
-            } else {
-                snapshots += PendingChangeSnapshot(change, SyncEntity.MESSAGES, message.id, message.updatedAt)
-            }
+                } else {
+                    snapshots += PendingChangeSnapshot(change, SyncEntity.MESSAGES, message.id, message.updatedAt)
+                }
             }
         }
         if (snapshots.size < maxItems) memory.getPendingSyncMemories(maxItems - snapshots.size).forEach {
@@ -444,18 +509,24 @@ internal class RoomSyncStore(
         }
         // 用序列化后的 UTF-8 字节计数，同时限制总请求和单条消息，不能仅按条数估算。
         val batch = ArrayList<PendingChangeSnapshot>()
-        var bytes = 14 // {"changes":[]} 的固定开销加余量。
+        val limit = 1024 * 1024
+        val envelopeBytes = """{"changes":[]}""".length // 外壳只有 ASCII，字符数即 UTF-8 字节数。
+        var bytes = envelopeBytes
         for (snapshot in snapshots) {
             val size = syncJson.encodeToString(PushChange.serializer(), snapshot.change).toByteArray().size
-            val payloadBytes = snapshot.change.payload.toString().toByteArray().size
-            if (size > 1024 * 1024 - 14 || (snapshot.entity == SyncEntity.MESSAGES && payloadBytes > maxMessagePayloadBytes)) {
+            // 整条变更已包含 payload，只有整条越界时才需要再次核算正文的精确字节数。
+            val oversizedMessage = snapshot.entity == SyncEntity.MESSAGES && size > maxMessagePayloadBytes &&
+                snapshot.change.payload.toString().toByteArray().size > maxMessagePayloadBytes
+            if (size > limit - envelopeBytes || oversizedMessage) {
                 reject(snapshot, "MESSAGE_PAYLOAD_TOO_LARGE")
                 advancedPendingQueue = true
                 continue
             }
-            if (bytes + size + 1 > 1024 * 1024) break
+            // 只有相邻记录之间才有逗号；首条刚好装满时必须发出，否则它会永久卡在队首。
+            val nextBytes = bytes + size + if (batch.isEmpty()) 0 else 1
+            if (nextBytes > limit) break
             batch += snapshot
-            bytes += size + 1
+            bytes = nextBytes
         }
         if (batch.isNotEmpty() || !advancedPendingQueue) return batch
         }
@@ -466,20 +537,15 @@ internal class RoomSyncStore(
      * 按顺序从网络 payload 移除，保留本地完整数据和消息正文；后续仍可补传未发送的字段。
      * 若核心正文本身就超限，继续走明确的 MESSAGE_PAYLOAD_TOO_LARGE 拒绝路径。
      */
-    private fun fitMessageSnapshot(snapshot: PendingChangeSnapshot): PendingChangeSnapshot {
-        if (snapshot.entity != SyncEntity.MESSAGES || snapshot.change.deleted) return snapshot
-        var payload = snapshot.change.payload
-        if (payload.toString().toByteArray().size <= maxMessagePayloadBytes) return snapshot
+    private fun fitOversizedMessage(change: PushChange): PushChange {
+        var payload = change.payload
         for (field in optionalMessageFieldsForSize) {
             if (!payload.containsKey(field)) continue
             payload = JsonObject(payload.filterKeys { it != field })
             if (payload.toString().toByteArray().size <= maxMessagePayloadBytes) break
         }
-        return snapshot.copy(change = snapshot.change.copy(payload = payload))
+        return change.copy(payload = payload)
     }
-
-    private fun fitMessageChange(change: PushChange): PushChange =
-        fitMessageSnapshot(PendingChangeSnapshot(change, SyncEntity.MESSAGES, change.id, 0L)).change
 
     /**
      * 构造当前消息真正要发送的变更。
@@ -495,15 +561,17 @@ internal class RoomSyncStore(
         val full = SyncPayloadMapper.message(message, sessionUuid) { reference ->
             quoteSources[reference.id] ?: (reference.sourceConversationId to reference.sourceMessageId)
         }
-        val archiveReady = settings.getValue("sync_resource_source:${message.uuid}") != null ||
-            settings.getValue("sync_resource_queued:${message.uuid}") != null
-        if (archiveReady && full.payload.toString().toByteArray().size > maxMessagePayloadBytes) {
+        if (message.deleted) return full
+        // 普通短消息不会走归档分支，不必逐条查两次资源标记。
+        val oversized = full.payload.toString().toByteArray().size > maxMessagePayloadBytes
+        if (oversized && (settings.getValue("sync_resource_source:${message.uuid}") != null ||
+                settings.getValue("sync_resource_queued:${message.uuid}") != null)) {
             // 完整内容已通过加密文件持久化。普通消息仅保存稳定索引，绝不截断正文或制造新 UUID。
             return full.copy(payload = JsonObject(full.payload.filterKeys { it in setOf("sessionId", "sender", "timestamp", "name", "outputType", "isError", "modelName", "providerName") }))
         }
-        if (message.deleted || !message.everSynced) return fitMessageChange(full)
-        val remoteFields = settings.getValue(remoteMessageFieldsKey(message.uuid))
-            ?.split(',')?.filter(String::isNotBlank)?.toSet() ?: return fitMessageChange(full)
+        val remoteFields = if (message.everSynced) settings.getValue(remoteMessageFieldsKey(message.uuid))
+            ?.split(',')?.filter(String::isNotBlank)?.toSet() else null
+        if (remoteFields == null) return if (oversized) fitOversizedMessage(full) else full
         val missing = full.payload.keys.intersect(messageSupplementFields).filterNot(remoteFields::contains).toSet()
         if (missing.isEmpty()) return null
         // 补充字段仍是一条 messages 变更；服务端每次都校验 sessionId，不能省略。
@@ -521,7 +589,7 @@ internal class RoomSyncStore(
         val session = checkNotNull(chat.getStoredSession(sessionId)?.takeUnless { it.deleted }) { "会话不存在" }
         val changes = mutableListOf(SyncPayloadMapper.session(session))
         for (uuid in messageUuids) {
-            val message = chat.getSyncMessageByUuid(uuid)?.toSyncEntity()?.takeUnless { it.deleted } ?: continue
+            val message = chat.getSyncMessageByUuid(uuid)?.toSyncEntity(converters)?.takeUnless { it.deleted } ?: continue
             val change = messageChangeForPush(message, session.uuid) ?: continue
             // 超限的旧消息交给常规同步报告，不能让它连累本轮提交；本轮问题超限则明确失败。
             if (change.payload.toString().toByteArray().size > maxMessagePayloadBytes) {
@@ -559,10 +627,9 @@ internal class RoomSyncStore(
         SyncEntity.SESSIONS -> chat.getSessionByUuid(s.change.id)?.let {
             it.updatedAt == s.version && SyncPayloadMapper.session(it) == s.change
         } ?: false
-        SyncEntity.MESSAGES -> chat.getSyncMessageByUuid(s.change.id)?.let {
-            val message = it.toSyncEntity()
-            val session = chat.getStoredSession(message.sessionId)
-            message.updatedAt == s.version && session != null && messageChangeForPush(message, session.uuid) == s.change
+        SyncEntity.MESSAGES -> chat.getSyncMessageByUuid(s.change.id)?.let { row ->
+            row.updatedAt == s.version && row.sessionUuid != null &&
+                messageChangeForPush(row.toSyncEntity(converters), row.sessionUuid) == s.change
         } ?: false
         SyncEntity.MEMORIES -> memory.getByUuid(s.change.id)?.let {
             it.clientModifiedAt == s.version && SyncPayloadMapper.memory(it,
@@ -661,8 +728,21 @@ internal class RoomSyncStore(
 
     /** 一页记录和 next_cursor 原子提交；任何写入失败都不推进游标，不静默丢弃数据。 */
     override suspend fun applyPullPage(response: PullResponse) {
-      // 让直接调用该入口的同步测试和恢复路径也具备同样的版本保护。
-      preparePullPage()
+      if (response.changes.isEmpty()) {
+          // 空页不写任何业务或配置记录，不会覆盖本地修改；仅在游标或代次变化时原子落盘。
+          database.withTransaction {
+              if (state.readCursor() != SyncCursorState(response.nextCursor, response.epoch)) {
+                  val cleanBeforeCursor = settings.connectionChanges() == lastProjectedChanges
+                  state.saveCursor(response.nextCursor, response.epoch)
+                  // 仅保存游标/代次不会改变配置源表，保持投影干净标记以免紧随其后的 pendingBatch 重复全量投影。
+                  if (cleanBeforeCursor) lastProjectedChanges = settings.connectionChanges()
+              }
+          }
+          return
+      }
+      // 消息可能先于会话到达并创建占位会话，仍需解析置顶、分组和模型引用；纯附件或记忆中间页不碰配置，末页仍封存本机修改。
+      val affectsSettings = response.changes.any { it.entity == "sessions" || it.entity == "messages" || it.entity == "user_settings" }
+      if (affectsSettings || !response.hasMore) preparePullPage()
       database.withTransaction {
         response.changes.sortedBy { it.serverSeq }.forEach { record ->
             validateUuid(record.id)
@@ -676,11 +756,12 @@ internal class RoomSyncStore(
                 else -> error("未知同步实体")
             }
         }
-        projectSettings()
-        restoreSettingReferences()
+        if (affectsSettings) {
+            restoreSettingReferences(state.readSecretsEpoch().coerceAtLeast(0L), chat.getAllSessions(null).associateBy { it.uuid })
+        }
         state.saveCursor(response.nextCursor, response.epoch)
       }
-      if (response.changes.isNotEmpty()) SyncLocalChanges.notifyChanged()
+      SyncLocalChanges.notifyChanged()
     }
 
     /** 服务端裁剪未来时间；本地比较也用服务端 updated_at 作为上限，不能用设备当前时间。 */
@@ -880,20 +961,24 @@ internal class RoomSyncStore(
      * 其他设备生成的会话记忆。键是会话 uuid，落到本机对应的会话 ID；会话还没拉到时用
      * 与 applySession 相同的 "cloud:<uuid>" ID，会话到达后自然对上。
      */
-    private suspend fun restoreMemoryDocument(key: String, value: JsonObject) {
+    private suspend fun restoreMemoryDocument(
+        key: String, value: JsonObject, sessions: Map<String, ChatSessionEntity> = emptyMap(),
+        documents: Map<String, MemoryDocumentEntity> = emptyMap(),
+    ) {
         validateUuid(key)
-        val id = chat.getSessionByUuid(key)?.id ?: "cloud:$key"
+        val id = sessions[key]?.id ?: chat.getSessionByUuid(key)?.id ?: "cloud:$key"
         val generatedAt = value["generatedAt"]?.jsonPrimitive?.longOrNull ?: return
-        val old = memory.getDocument(id)
+        val old = documents[id] ?: memory.getDocument(id)
         // 本机刚生成的更新版本不被较旧的云端快照覆盖。
         if (old != null && old.generatedAt > generatedAt) return
-        memory.upsertDocument(com.android.everytalk.data.database.entities.MemoryDocumentEntity(
+        val next = MemoryDocumentEntity(
             id = id, kind = com.android.everytalk.data.database.entities.MemoryDocumentEntity.KIND_CONVERSATION,
             title = value["title"]?.jsonPrimitive?.contentOrNull.orEmpty().take(120),
             content = com.android.everytalk.data.memory.MemoryPolicy.redact(value["content"]?.jsonPrimitive?.contentOrNull.orEmpty()),
             sourceUpdatedAt = value["sourceUpdatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
             generatedAt = generatedAt,
-        ))
+        )
+        if (next != old) memory.upsertDocument(next)
     }
 
     private suspend fun applyMemory(record: SyncRecord) {
@@ -962,10 +1047,10 @@ internal class RoomSyncStore(
             }
         }
         // 普通配置必须在拉取时生效，不能等待用户进入已取消的同步密码流程。
-        if (!record.deleted) restoreSetting(setting) else {
+        if (!record.deleted) restoreSetting(setting, state.readSecretsEpoch().coerceAtLeast(0L)) else {
             when (kind) {
                 "api_configs" -> {
-                    val builtin = database.apiConfigDao().getConfigs(true).any { it.id == key && it.toApiConfig().isBuiltinModel() }
+                    val builtin = database.apiConfigDao().getConfig(key, true)?.toApiConfig()?.isBuiltinModel() == true
                     if (!builtin) database.apiConfigDao().deleteConfigById(key)
                 }
                 "voice_configs" -> database.voiceConfigDao().deleteById(key)
@@ -999,25 +1084,27 @@ internal class RoomSyncStore(
     }
 
     /** 每页完成后重建展示投影，解决设置先于会话到达；不调用本地保存逻辑。 */
-    private suspend fun projectSettings() {
-        val synced = settings.getSyncableUserSettings()
+    private suspend fun projectSettings(sessions: Map<String, ChatSessionEntity>, epoch: Long) {
+        val byId = sessions.values.associateBy { it.id }
+        val allSettings = settings.getUserSettingsByKinds(listOf("pinned_items", "group_members", "conversation_groups"))
+        val synced = allSettings.filterNot { it.deleted }
         val textPinned = synced.filter { it.kind == "pinned_items" }.mapNotNull {
-            chat.getSessionByUuid(it.key)?.takeIf { session -> !session.deleted }?.id
+            sessions[it.key]?.id
         }
         // 墓碑同样是权威记录，不能把 cloud: 开头的旧置顶重新加回来。
-        val allSettings = settings.getAllUserSettings()
         val pinKeys = allSettings.filter { it.kind == "pinned_items" }.mapTo(hashSetOf()) { it.key }
-        val localPins = settings.getPinnedIds(false).filter { id ->
-            chat.getStoredSession(id)?.let { !it.deleted && it.uuid !in pinKeys } == true
-        }
-        settings.replacePinnedItems(false, (textPinned + localPins).distinct().map { PinnedItemEntity(it, false) })
+        val previousPins = settings.getPinnedIds(false)
+        val localPins = previousPins.filter { id -> byId[id]?.let { it.uuid !in pinKeys } == true }
+        val pins = (textPinned + localPins).toSet()
+        if (pins != previousPins.toSet()) settings.replacePinnedItems(false, pins.map { PinnedItemEntity(it, false) })
         val memberKeys = allSettings.filter { it.kind == "group_members" }.mapTo(hashSetOf()) { it.key }
-        val localGroups = settings.getConversationGroups().map { group ->
+        val previousGroups = settings.getConversationGroups()
+        val localGroups = previousGroups.map { group ->
             val encoded = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(group.groupName.toByteArray(Charsets.UTF_8))
             // 分组内新建的会话在首条消息前只有临时编号、尚未落库；不能当作失效成员删掉，
             // 否则首次保存迁移编号时找不到归属，会话会掉到普通列表。
             group.copy(conversationIds = group.conversationIds.filter { id ->
-                chat.getStoredSession(id)?.let { !it.deleted && (it.isImageGeneration || "$encoded.${it.uuid}" !in memberKeys) } ?: true
+                byId[id]?.let { it.isImageGeneration || "$encoded.${it.uuid}" !in memberKeys } ?: (chat.getStoredSession(id) == null)
             })
         }
         val legacyGroups = synced.filter { it.kind == "conversation_groups" }.mapNotNull { setting ->
@@ -1027,25 +1114,24 @@ internal class RoomSyncStore(
                 is JsonObject -> rawIds["conversationIds"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
                 else -> emptyList()
             }
-            val ids = uuids.mapNotNull { uuid ->
-                chat.getSessionByUuid(uuid)?.takeIf { !it.deleted }?.id
-            }
+            val ids = uuids.mapNotNull { uuid -> sessions[uuid]?.id }
             if (ids.isEmpty() && uuids.isNotEmpty()) null
             else ConversationGroupEntity(setting.key, ids)
         }
         val grouped = synced.filter { it.kind == "group_members" }.mapNotNull { setting ->
-            val value = decodedSetting(setting) ?: return@mapNotNull null
+            val value = decodedSetting(setting, epoch) ?: return@mapNotNull null
             val conversationUuid = value["conversationId"]?.jsonPrimitive?.content ?: return@mapNotNull null
-            val localId = chat.getSessionByUuid(conversationUuid)?.takeIf { !it.deleted }?.id ?: return@mapNotNull null
+            val localId = sessions[conversationUuid]?.id ?: return@mapNotNull null
             setting.key.substringBeforeLast('.').let { encoded ->
                 runCatching { String(java.util.Base64.getUrlDecoder().decode(encoded)) to localId }.getOrNull()
             }
         }.groupBy({ it.first }, { it.second })
-        settings.replaceConversationGroups((localGroups + legacyGroups + grouped.map { (name, ids) ->
+        val nextGroups = (localGroups + legacyGroups + grouped.map { (name, ids) ->
             ConversationGroupEntity(name, ids.distinct())
         }).groupBy { it.groupName }.map { (name, groups) ->
             ConversationGroupEntity(name, groups.flatMap { it.conversationIds }.distinct())
-        })
+        }
+        if (nextGroups != previousGroups) settings.replaceConversationGroups(nextGroups)
     }
 
     private fun rejectionKey(snapshot: PendingChangeSnapshot) = "sync_rejected:${snapshot.change.entity}:${snapshot.change.id}"
@@ -1068,8 +1154,6 @@ internal class RoomSyncStore(
         val payload = record.payload
         // 文件重协商期间晚到的旧快照不能覆盖新 fileId；墓碑仍由上面的分支优先应用。
         if (old?.syncStatus == SyncStatus.PENDING && old.updatedAt > modified(record)) return
-        // 与游标同事务保留扩展字段，网络传输在事务外执行；杀进程后仍可继续下载。
-        settings.insertSetting(SystemSettingEntity("sync_resource_meta:${record.id}", payload.toString()))
         val sessionId = requireNotNull(SyncPayloadMapper.string(payload, "sessionId"))
         val messageId = requireNotNull(SyncPayloadMapper.string(payload, "messageId"))
         validateUuid(sessionId); validateUuid(messageId)
@@ -1090,9 +1174,13 @@ internal class RoomSyncStore(
             updatedAt = modified(record),
             syncStatus = SyncStatus.SYNCED,
         )
-        val sameMetadata = oldMetadata?.let { runCatching { syncJson.parseToJsonElement(it) == payload }.getOrDefault(false) } == true
-        if (incoming != old || !sameMetadata) invalidateResourceRestore(old?.messageId, messageId)
-        attachments.upsert(incoming)
+        // 重放时优先比较原始 JSON；只有字段顺序等格式变化才需要解析。元数据和附件仍与游标一起提交。
+        val raw = payload.toString()
+        val metadataChanged = oldMetadata != raw && (oldMetadata == null ||
+            runCatching { syncJson.parseToJsonElement(oldMetadata) != payload }.getOrDefault(true))
+        if (metadataChanged) settings.insertSetting(SystemSettingEntity("sync_resource_meta:${record.id}", raw))
+        if (incoming != old || metadataChanged) invalidateResourceRestore(old?.messageId, messageId)
+        if (incoming != old) attachments.upsert(incoming)
         // 到达这里的权威记录已通过版本保护，且对应云端实际接受的引用；也可确认丢失的 ACK。
         if (settings.getValue("sync_rejected:attachments:${record.id}") == "FILE_NOT_READY") {
             settings.deleteSetting("sync_rejected:attachments:${record.id}")
@@ -1106,7 +1194,7 @@ internal class RoomSyncStore(
             settings.deleteSetting("sync_resource_receive_failed:$id")
         }
         if (userId != null) settings.deleteSetting("sync_resource_restore_stamp:$userId")
-        else settings.getByPrefix("sync_resource_restore_stamp:").forEach { settings.deleteSetting(it.key) }
+        else settings.deleteByPrefix("sync_resource_restore_stamp:")
     }
 
     private companion object {

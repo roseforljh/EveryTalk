@@ -35,9 +35,12 @@ internal class SyncStateStore(private val database: AppDatabase) {
     suspend fun resetSecretsEpoch(epoch: Long) = database.withTransaction {
         require(epoch >= 0)
         settings.insertSetting(SystemSettingEntity(KEY_SECRETS_EPOCH, epoch.toString()))
+        // 只重置读取位置，保留数据代次，重拉途中发生清空仍能触发上传确认。
         settings.deleteSetting(KEY_CURSOR)
-        settings.deleteSetting(KEY_EPOCH)
-        settings.getByPrefix("sync_secret_cache:").forEach { settings.deleteSetting(it.key) }
+        settings.deleteByPrefix("sync_secret_cache:")
+        settings.deleteByPrefix("sync_account_key_confirmed:")
+        settings.deleteByPrefix("sync_settings_validated_stamp:")
+        settings.deleteByPrefix("sync_unlocked_restore_stamp:")
         for (row in settings.getAllUserSettings()) {
             if (row.kind == "crypto_keys") settings.deleteUserSetting(row.kind, row.key)
             else settings.upsertUserSettings(listOf(row.copy(value = stripAccountFields(syncJson.parseToJsonElement(row.value), false)?.toString() ?: "{}")))
@@ -180,7 +183,20 @@ internal class SyncStateStore(private val database: AppDatabase) {
         val millis = seconds.coerceIn(0, (Long.MAX_VALUE - now) / 1000) * 1000
         settings.insertSetting(SystemSettingEntity(KEY_RETRY_AT, (now + millis).toString()))
     }
-    suspend fun clearRetry() = settings.deleteSetting(KEY_RETRY_AT)
+    /**
+     * 只包裹持有同步锁的 pull/push，文件传输有独立的限流窗口。
+     * 排队期间前一轮可能刚被限流；在释放锁前记下截止时间，等待中的请求不能发出或延长它。
+     */
+    suspend fun <T> syncRequest(request: suspend () -> T): T {
+        val deadline = retryAt()
+        val remaining = deadline - System.currentTimeMillis()
+        if (remaining > 0) throw SyncHttpException(429, (remaining - 1) / 1000 + 1, message = "同步等待限流结束")
+        if (deadline != 0L) settings.deleteSetting(KEY_RETRY_AT)
+        return try { request() } catch (error: SyncHttpException) {
+            if (error.statusCode == 429) deferRetry((error.retryAfterSeconds ?: 30).coerceAtLeast(1))
+            throw error
+        }
+    }
 
     suspend fun markSyncCompleted() {
         settings.insertSetting(SystemSettingEntity(KEY_LAST_SYNC_AT, System.currentTimeMillis().toString()))
@@ -213,7 +229,7 @@ internal class SyncStateStore(private val database: AppDatabase) {
             settings.insertSetting(SystemSettingEntity(KEY_CURSOR, "0"))
             settings.clearSyncRejections()
             settings.deleteSetting(KEY_LAST_SYNC_AT)
-            clearRetry()
+            settings.deleteSetting(KEY_RETRY_AT)
         }
         if (upload) markAllLocalDataPending() else {
             database.chatDao().keepAllTextLocal()
@@ -232,14 +248,59 @@ internal class SyncStateStore(private val database: AppDatabase) {
         database.memoryDao().markAllPending()
         settings.markAllUserSettingsPending()
         // 云端 epoch 变化后，旧的远端字段清单已经失效；重新上传必须从消息核心字段开始。
-        settings.getByPrefix("sync_message_fields:").forEach { settings.deleteSetting(it.key) }
-        listOf("sync_resource_source:", "sync_compaction_uploaded:", "sync_compaction_queued:", "sync_resource_queued:", "sync_resource_retry:", "sync_resource_failed:", "sync_resource_receive_failed:", "sync_resource_received:", "sync_resource_restore_stamp:").forEach { prefix ->
-            settings.getByPrefix(prefix).forEach { settings.deleteSetting(it.key) }
+        settings.deleteByPrefix("sync_message_fields:")
+        listOf("sync_resource_source:", "sync_compaction_uploaded:", "sync_compaction_queued:", "sync_resource_queued:", "sync_resource_retry:", "sync_resource_failed:", "sync_resource_receive_failed:", "sync_resource_received:", "sync_resource_restore_stamp:", "sync_resource_upload_stamp:").forEach { prefix ->
+            settings.deleteByPrefix(prefix)
         }
-        settings.insertSetting(SystemSettingEntity("sync_resource_republish", "true"))
+        // 自动登录也会经过这里。必须在首次拉取前固定范围，之后新到的 cloud: 消息只能恢复。
+        settings.deleteByPrefix("sync_resource_republish")
+        database.chatDao().snapshotCloudRepublish(legacy = false)
         settings.clearSyncRejections()
         settings.deleteSetting(KEY_EPOCH_DECISION)
         settings.deleteSetting(KEY_RESET_PAUSED)
+    }
+
+    /**
+     * 旧版首次登录会把刚拉下来的云端占位当成本机原件，排队替换并删除尚未解密的归档。
+     * 必须在第一次 pull/push 和处理旧 ACK 前隔离，不能等资源阶段再清开关。
+     * 只处理有云端引用的活跃占位；真实删除、普通本机消息和已确认换号的本机原件不受影响。
+     */
+    suspend fun migrateLegacyRepublish() {
+        if (settings.getValue("sync_resource_republish") != "true") return
+        database.withTransaction {
+            if (settings.getValue("sync_resource_republish") != "true") return@withTransaction
+            val chat = database.chatDao()
+            val attachments = database.syncAttachmentDao()
+            chat.snapshotCloudRepublish(legacy = true)
+            var replay = false
+            for (row in attachments.getPending(Int.MAX_VALUE)) {
+                val id = row.messageId
+                if (settings.getValue("sync_resource_republish:$id") != null) continue
+                val parent = chat.getMessageByUuid(id) ?: continue
+                if (parent.deleted || !parent.id.startsWith("cloud:") || chat.getStoredSession(parent.sessionId)?.deleted != false) continue
+                val raw = settings.getValue("sync_resource_meta:${row.id}") ?: continue
+                val meta = syncJson.parseToJsonElement(raw).jsonObject
+                if (meta["role"] != JsonPrimitive("message_archive")) continue
+                // 只撤销未发送的本地操作，不认定服务器版本。保留元数据和文件，重新拉取后由服务器决定存活状态。
+                attachments.upsert(row.copy(deleted = false, syncStatus = com.android.everytalk.data.database.entities.SyncStatus.LOCAL_ONLY))
+                settings.deleteSetting("sync_resource_received:$id")
+                replay = true
+            }
+            // 不允许旧 ACK 收尾时再为被替换的原件生成删除。无附件的占位也不需要空回执。
+            for (entry in settings.getByPrefix("sync_resource_queued:")) {
+                val id = entry.key.substringAfter(':')
+                if (chat.getMessageIdByUuid(id)?.startsWith("cloud:") != true) continue
+                val queued = syncJson.parseToJsonElement(entry.value).jsonObject
+                if (queued["attachments"]?.jsonObject?.isEmpty() == true || settings.getValue("sync_resource_republish:$id") == null) {
+                    settings.deleteSetting(entry.key)
+                }
+            }
+            if (replay) {
+                settings.deleteSetting(KEY_CURSOR)
+                settings.deleteByPrefix("sync_resource_restore_stamp:")
+            }
+            settings.deleteSetting("sync_resource_republish")
+        }
     }
 
     /** 换账号只清账号专属快照，下一轮从本机明文重新加密和上传资源。 */
@@ -250,8 +311,8 @@ internal class SyncStateStore(private val database: AppDatabase) {
                 value = stripAccountFields(syncJson.parseToJsonElement(row.value), true)?.toString() ?: "{}")))
         }
         database.openHelper.writableDatabase.execSQL("DELETE FROM sync_attachments")
-        listOf("sync_resource_meta:", "sync_compaction_uploaded:", "sync_compaction_queued:", "sync_compaction_restored:", "sync_resource_queued:", "sync_resource_retry:", "sync_private_applied:", "sync_secret_cache:", "sync_resource_restored:", "sync_resource_received:", "sync_resource_restore_stamp:").forEach { prefix ->
-            settings.getByPrefix(prefix).forEach { settings.deleteSetting(it.key) }
+        listOf("sync_resource_republish", "sync_resource_meta:", "sync_compaction_uploaded:", "sync_compaction_queued:", "sync_compaction_restored:", "sync_resource_queued:", "sync_resource_retry:", "sync_private_applied:", "sync_secret_cache:", "sync_account_key_confirmed:", "sync_settings_validated_stamp:", "sync_unlocked_restore_stamp:", "sync_resource_restored:", "sync_resource_received:", "sync_resource_restore_stamp:", "sync_resource_upload_stamp:").forEach { prefix ->
+            settings.deleteByPrefix(prefix)
         }
     }
 
@@ -278,8 +339,8 @@ internal class SyncStateStore(private val database: AppDatabase) {
         settings.clearPinnedItems(false)
         settings.clearTextGroupsForSync()
         settings.clearUserSettingsForSync()
-        for (prefix in listOf("sync_compaction_uploaded:", "sync_compaction_queued:", "sync_compaction_restored:")) {
-            settings.getByPrefix(prefix).forEach { settings.deleteSetting(it.key) }
+        for (prefix in listOf("sync_resource_republish", "sync_compaction_uploaded:", "sync_compaction_queued:", "sync_compaction_restored:")) {
+            settings.deleteByPrefix(prefix)
         }
         settings.clearSyncRejections()
     }

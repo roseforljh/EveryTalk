@@ -284,6 +284,12 @@ internal fun DataPersistenceManager.loadInitialDataInternal(
                             }
                         }
 
+                        // 在 IO 线程一次性加载会话设置与 UUID 映射，避免主线程逐条查库和 O(n²) 扫描。
+                        val conversationSettings = loadConversationSettings()
+                        val uuidToLocalId = if (conversationSettings.isNotEmpty()) {
+                            roomDataSource.loadSessionUuidToLocalIdMap()
+                        } else emptyMap()
+
                         // 更新历史数据到UI
                         withContext(Dispatchers.Main.immediate) {
                             Log.d(TAG, "loadInitialData: 阶段2完成 - 更新历史数据到UI...")
@@ -296,11 +302,8 @@ internal fun DataPersistenceManager.loadInitialDataInternal(
                                 }
                             }
                             // 新版设置优先于历史 System 消息，确保编辑后重启不会恢复旧提示词。
-                            loadConversationSettings().forEach { (sessionUuid, setting) ->
-                                val localId = roomDataSource.conversationIdForUuid(sessionUuid) ?: repairedHistory.firstOrNull { conversation ->
-                                    ConversationNameHelper.resolveStableId(conversation) == sessionUuid
-                                }?.let { ConversationNameHelper.resolveStableId(it) }
-                                val targetId = localId ?: sessionUuid
+                            conversationSettings.forEach { (sessionUuid, setting) ->
+                                val targetId = uuidToLocalId[sessionUuid] ?: sessionUuid
                                 stateHolder.systemPrompts[targetId] = setting.first
                                 stateHolder.systemPromptEngagedState[targetId] = setting.second
                             }

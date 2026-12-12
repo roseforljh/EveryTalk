@@ -50,6 +50,34 @@ class SyncCredentialSynchronizerTest {
     }
     @After fun close() { databases.forEach { it.close() }; unmockkAll(); dek.fill(0) }
 
+    @Test fun `服务器确认过的同代次密钥不重复请求且未确认或过期时重新上送`() = runBlocking {
+        val db = device(); val secret = secrets(); var calls = 0; val supplied = mutableListOf<String?>()
+        val api = object : SyncApi by FakeSyncApi() {
+            override suspend fun recoverAccountKey(epoch: Long, existingDek: String?): AccountSyncKey {
+                calls++; supplied += existingDek
+                return AccountSyncKey(1, 0, java.util.Base64.getEncoder().encodeToString(dek))
+            }
+        }
+        val credentials = SyncCredentialSynchronizer(context, db, api, secret, user)
+        credentials.recover(); credentials.recover()
+        assertEquals(1, calls)
+        // 标记超过 6 小时：重新上送本机缓存密钥让服务器核对。
+        val key = "sync_account_key_confirmed:$user"
+        val parts = db.settingsDao().getValue(key)!!.split(':')
+        db.settingsDao().insertSetting(SystemSettingEntity(key, "${parts[0]}:${parts[1]}:1"))
+        credentials.recover()
+        assertEquals(2, calls)
+        assertEquals(java.util.Base64.getEncoder().encodeToString(dek), supplied.last())
+        // 缓存密钥与确认记录不是同一把（例如旧密码模式本机生成）时不能跳过。
+        db.settingsDao().insertSetting(SystemSettingEntity(key, "0:${"0".repeat(64)}:${System.currentTimeMillis()}"))
+        credentials.recover()
+        assertEquals(3, calls)
+        credentials.recover()
+        assertEquals(3, calls)
+        SyncStateStore(db).resetSecretsEpoch(1)
+        assertNull(db.settingsDao().getValue(key))
+    }
+
     @Test fun `账号自动恢复模型Key与MCP头且清空Key不复活也不回传`() = runBlocking {
         val a = device(); val b = device(); val sa = secrets(); val sb = secrets(); val cloud = FakeSyncApi()
         val api = object : SyncApi by cloud {
@@ -61,14 +89,19 @@ class SyncCredentialSynchronizerTest {
         a.mcpConfigDao().insertConfig(McpServerConfigEntity("mcp-example", "MCP", "https://example.org/mcp", headers = """[["Authorization","Bearer test-only"]]"""))
         suspend fun sync(db: AppDatabase, secret: SyncSecretManager) {
             val credentials = SyncCredentialSynchronizer(context, db, api, secret, user)
-            SyncEngine(api, RoomSyncStore(db, secret, user), SyncStateStore(db), beforePull = { credentials.captureLocal() }, afterPull = { credentials.recover() }).runOnce()
+            SyncEngine(api, RoomSyncStore(db, secret, user), SyncStateStore(db),
+                duringFirstPull = { credentials.captureLocal(settingsPrepared = true) },
+                beforePullPage = { credentials.captureLocal() }, afterPull = { credentials.recover() }).runOnce()
         }
         sync(a, sa); sync(b, sb)
         assertEquals(config.key, b.apiConfigDao().getTextConfig(id)!!.key)
         assertEquals(a.mcpConfigDao().getAllSnapshot().single().headers, b.mcpConfigDao().getAllSnapshot().single().headers)
         assertFalse(cloud.rows.values.joinToString().contains("test-key-only"))
         val pushes = cloud.pushes
+        val marker = "sync_rejected:user_settings:${b.settingsDao().getUserSetting("api_configs", id)!!.uuid}"
+        b.settingsDao().insertSetting(SystemSettingEntity(marker, "CREDENTIAL_DECRYPTION_FAILED"))
         sync(b, sb); assertEquals(pushes, cloud.pushes)
+        assertNull(b.settingsDao().getValue(marker))
         // 已安装旧版的失败信封也要修复，不能只修将来新建的信封。
         val row = a.settingsDao().getUserSetting("api_configs", id)!!
         val value = syncJson.parseToJsonElement(row.value).jsonObject
@@ -92,7 +125,8 @@ class SyncCredentialSynchronizerTest {
         }
         val id = UUID.randomUUID().toString()
         val sensitive = "sk-synchronization-test-12345678"
-        val address = "https://example.org/v1?apiKey=private-query-value"
+        // 协议名不区分大小写，跳过普通文本的 URI 解析也不能漏掉混合大小写的敏感地址。
+        val address = "HtTpS://example.org/v1?apiKey=private-query-value"
         val config = ApiConfig(address, sensitive, "model", "OpenAI", id, sensitive).toEntity().copy(
             modelParameters = com.android.everytalk.data.DataClass.ModelParameters(
                 customReasoningEfforts = listOf("normal", "Bearer synchronization-test-token"),
@@ -274,7 +308,31 @@ class SyncCredentialSynchronizerTest {
         val restoredSession = b.chatDao().getSessionByUuid(session.uuid)!!
         assertEquals(sshId, b.computerDao().getSelectedComputerId(restoredSession.id))
         assertFalse(cloud.rows.values.joinToString().contains("test-only"))
+        val before = SyncLocalChanges.revision.value
+        clearMocks(stores[1].first, stores[1].second, answers = false)
         val pushes = cloud.pushes; sync(1); assertEquals(pushes, cloud.pushes)
+        assertEquals("无变化时不重读历史和授权", before, SyncLocalChanges.revision.value)
+        coVerify(exactly = 1) { stores[1].first.loadComputerCredential(sshId) }
+        coVerify(exactly = 1) { stores[1].second.read("token:github") }
+
+        // 另一台设备保留着删除前的值，不能回传；之后主动保存同名变量则应沿用原记录恢复。
+        val original = a.settingsDao().getUserSettingsByKinds(listOf("skill_variables")).single()
+        val vars = stores[0].third
+        vars.delete("vars", "TEST_VALUE")
+        coEvery { vars.deleted() } returns listOf(SkillSecretMetadata("vars", "TEST_VALUE", original.updatedAt + 10))
+        sync(0); sync(1); sync(1)
+        assertNull(stores[1].third.load("vars", "TEST_VALUE"))
+        coVerify(exactly = 1) { stores[1].third.delete("vars", "TEST_VALUE") }
+        val tombstone = b.settingsDao().getUserSetting(original.kind, original.key)!!
+        assertTrue(tombstone.deleted)
+        val savedAt = tombstone.updatedAt + 20
+        vars.save("vars", "TEST_VALUE", "replacement-test-only".toCharArray(), savedAt)
+        coEvery { vars.deleted() } returns emptyList()
+        coEvery { vars.list("vars") } returns listOf(SkillSecretMetadata("vars", "TEST_VALUE", savedAt))
+        sync(0); sync(1)
+        assertEquals("replacement-test-only", stores[1].third.load("vars", "TEST_VALUE")?.concatToString())
+        assertEquals(original.uuid, b.settingsDao().getUserSetting(original.kind, original.key)!!.uuid)
+        assertFalse(cloud.rows.values.joinToString().contains("test-only"))
 
         a.computerDao().revokeCloudflareAuthorization("auth")
         val revision = a.settingsDao().getUserSetting("computers", cfId)!!.updatedAt + 10
@@ -290,6 +348,30 @@ class SyncCredentialSynchronizerTest {
         val row = a.settingsDao().getUserSetting("computers", sshId)!!
         assertEquals("CREDENTIAL_STORAGE_FAILED", a.settingsDao().getValue("sync_rejected:user_settings:${row.uuid}"))
         assertNotEquals(JsonNull, syncJson.parseToJsonElement(row.value).jsonObject["sshCredential"])
+
+        // 模拟解锁封存刚读出旧授权时，本机完成重新登录。旧授权不能覆盖新文件或获得恢复回执。
+        val mcp = b.settingsDao().getUserSettingsByKinds(listOf("mcp_servers")).single()
+        val marker = "sync_private_applied:${mcp.uuid}"
+        b.settingsDao().deleteSetting(marker)
+        val mutations = context.getSharedPreferences("sync_credential_mutations", Context.MODE_PRIVATE)
+        val scope = "agent-authorization:mcp:token:github"
+        val device = stores[1]
+        var reads = 0
+        coEvery { device.second.read("token:github") } answers {
+            if (++reads == 1) {
+                mutations.edit().putLong(scope, mcp.updatedAt + 1).commit()
+                "oauth-test-only"
+            } else "new-login-test-only"
+        }
+        clearMocks(device.second, answers = false)
+        try {
+            SyncCredentialSynchronizer(context, b, api, sb, user, device.first, device.second, device.third).recover()
+            coVerify(exactly = 0) { device.second.write("token:github", any()) }
+            assertNull(b.settingsDao().getValue(marker))
+            val pending = b.settingsDao().getUserSetting(mcp.kind, mcp.key)!!
+            assertEquals(SyncStatus.PENDING, pending.syncStatus)
+            assertEquals(JsonPrimitive("new-login-test-only"), RoomSyncStore(b, sb, user).decodedSetting(pending)?.get("oauthCredential"))
+        } finally { mutations.edit().remove(scope).commit() }
     }
 
     @Test fun `MCP授权晚于配置恢复时重连一次普通刷新不重连`() = runBlocking {
@@ -316,5 +398,34 @@ class SyncCredentialSynchronizerTest {
             SyncLocalChanges.notifyChanged()
             assertNull(kotlinx.coroutines.withTimeoutOrNull(300) { connected.receive() })
         } finally { manager.close(); connected.close() }
+    }
+
+    @Test fun `空轮凭据恢复按聚合戳跳过全表解密重放且配置变更后立即重新生效`() = runBlocking {
+        val db = device(); val secret = secrets()
+        val api = object : SyncApi by FakeSyncApi() {
+            override suspend fun recoverAccountKey(epoch: Long, existingDek: String?) =
+                AccountSyncKey(1, 0, java.util.Base64.getEncoder().encodeToString(dek))
+        }
+        val id = UUID.randomUUID().toString()
+        secret.acceptAccountKey(user, AccountSyncKey(1, 0, java.util.Base64.getEncoder().encodeToString(dek)))
+        val encrypted = secret.encryptField(user, "api_configs", id, "/apiKey", 1, 0, JsonPrimitive("secret-v1"))!!
+        val value = buildJsonObject {
+            put("name", "模型"); put("model", "m1"); put("provider", "OpenAI"); put("address", "https://example.org/v1")
+            put("channel", "OpenAI"); put("imageConfig", false); put("apiKey", encrypted)
+        }
+        db.settingsDao().upsertUserSettings(listOf(UserSettingEntity("api_configs", id, value.toString(), updatedAt = 100, syncStatus = SyncStatus.SYNCED)))
+        val credentials = SyncCredentialSynchronizer(context, db, api, secret, user)
+        credentials.recover()
+        assertEquals("secret-v1", db.apiConfigDao().getTextConfig(id)!!.key)
+        clearMocks(secret, answers = false)
+        // 第二轮无任何变更：聚合戳命中，不再逐行解密 user_settings 也不重复全表重放。
+        credentials.recover()
+        verify(exactly = 0) { secret.decryptField(any(), any(), any(), any(), any(), any()) }
+        // 配置更新后聚合戳失效，立即重新校验并恢复新密钥。
+        val encrypted2 = secret.encryptField(user, "api_configs", id, "/apiKey", 1, 0, JsonPrimitive("secret-v2"))!!
+        val value2 = JsonObject(value + ("apiKey" to encrypted2))
+        db.settingsDao().upsertUserSettings(listOf(UserSettingEntity("api_configs", id, value2.toString(), updatedAt = 101, syncStatus = SyncStatus.SYNCED)))
+        credentials.recover()
+        assertEquals("secret-v2", db.apiConfigDao().getTextConfig(id)!!.key)
     }
 }

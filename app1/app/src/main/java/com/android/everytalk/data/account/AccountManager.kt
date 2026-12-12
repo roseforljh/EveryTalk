@@ -173,16 +173,17 @@ internal class AccountManager(
      * 同步层唯一的 token 读取出口。页面和同步代码都不能读取 AccountSession 或密钥存储。
      * forceRefresh 只在服务器返回 401 后使用；网络失败不会被伪装成登录失效。
      */
-    suspend fun accessTokenForOwnedServer(forceRefresh: Boolean = false): String? {
+    suspend fun accessTokenForOwnedServer(forceRefresh: Boolean = false, rejectedToken: String? = null): String? {
         if (client == null) return null
         return mutex.withLock {
-                val current = session ?: secrets.read(reference)?.let {
-                        accountJson.decodeFromString<AccountSession>(it)
-                    } ?: return@withLock null
-                if (forceRefresh || current.expiresAtMillis <= clock() + 60_000) {
-                    renewStoredSession(current)
-                } else session = current
-                session?.accessToken
+            val current = session ?: secrets.read(reference)?.let {
+                accountJson.decodeFromString<AccountSession>(it)
+            } ?: return@withLock null
+            // 多个下载可能同时收到旧令牌的 401。必须在刷新锁内比较，后到的请求直接复用新令牌。
+            if (forceRefresh || current.accessToken == rejectedToken || current.expiresAtMillis <= clock() + 60_000) {
+                renewStoredSession(current)
+            } else session = current
+            session?.accessToken
         }
     }
 

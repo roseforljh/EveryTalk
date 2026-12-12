@@ -12,20 +12,24 @@ internal object SyncContractSanitizer {
     private val forbiddenNameParts = listOf(
         "key", "token", "secret", "password", "authorization", "cookie", "headers", "privatekey",
     )
-    private val secretValues = listOf(
-        Regex("(?i)\\bsk-[A-Za-z0-9][A-Za-z0-9_-]{7,}\\b"),
-        Regex("(?i)\\bBearer[ \\t]+[A-Za-z0-9._~+/=-]{8,}\\b"),
-        Regex("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b"),
-        Regex("-----BEGIN [A-Z0-9][A-Z0-9 ]+-----"),
-        Regex("(?i)\\b[a-z][a-z0-9+.-]*://[^/\\s:@]+:[^/\\s@]+@"),
-    )
+    private val apiKey = Regex("(?i)\\bsk-[A-Za-z0-9][A-Za-z0-9_-]{7,}\\b")
+    private val bearer = Regex("(?i)\\bBearer[ \\t]+[A-Za-z0-9._~+/=-]{8,}\\b")
+    private val jwt = Regex("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b")
+    private val pem = Regex("-----BEGIN [A-Z0-9][A-Z0-9 ]+-----")
+    private val userInfo = Regex("(?i)\\b[a-z][a-z0-9+.-]*://[^/\\s:@]+:[^/\\s@]+@")
 
-    fun validate(value: JsonElement) {
-        walk(value, "")
-    }
+    /** 只按正则必含的字面量排除不可能匹配的值，避免在长模型名、UUID 或普通文本上反复跑正则。 */
+    private fun containsSecret(text: String): Boolean =
+        (text.contains("sk-", ignoreCase = true) && apiKey.containsMatchIn(text)) ||
+            (text.contains("bearer", ignoreCase = true) && (' ' in text || '\t' in text) && bearer.containsMatchIn(text)) ||
+            ("eyJ" in text && jwt.containsMatchIn(text)) ||
+            ("-----BEGIN " in text && pem.containsMatchIn(text)) ||
+            ('@' in text && "://" in text && userInfo.containsMatchIn(text))
+
+    private val envelopeFields = setOf("\$enc", "alg", "nonce", "ct", "keyVersion")
 
     fun containsSecret(value: JsonElement): Boolean = value is JsonPrimitive && value.isString &&
-        value.contentOrNull?.let { text -> secretValues.any { it.containsMatchIn(text) } } == true
+        containsSecret(value.content)
 
     fun isForbiddenFieldName(name: String): Boolean {
         val normalized = name.filter(Char::isLetterOrDigit).lowercase()
@@ -33,34 +37,39 @@ internal object SyncContractSanitizer {
     }
 
     fun isValidEnvelope(value: JsonElement): Boolean {
-        if (value !is JsonObject || value.keys != setOf("\$enc", "alg", "nonce", "ct", "keyVersion")) return false
+        if (value !is JsonObject || value.keys != envelopeFields) return false
+        val marker = value["\$enc"] as? JsonPrimitive ?: return false
+        if (marker.isString || marker.content != "1") return false
+        val alg = value["alg"] as? JsonPrimitive ?: return false
+        if (!alg.isString || alg.content != "AES-256-GCM") return false
+        val keyVersion = value["keyVersion"] as? JsonPrimitive ?: return false
+        if (keyVersion.isString || (keyVersion.content.toLongOrNull() ?: 0L) <= 0L) return false
+        val nonce = (value["nonce"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
+        val ct = (value["ct"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
+        if (nonce.length + ct.length > 8192 || value.toString().toByteArray(Charsets.UTF_8).size > 8192) return false
         return runCatching {
-            val envelope = syncJson.decodeFromJsonElement(SyncEncryptedEnvelope.serializer(), value)
-            envelope.marker == 1 && envelope.alg == "AES-256-GCM" && envelope.keyVersion > 0 &&
-                value.toString().toByteArray(Charsets.UTF_8).size <= 8192 &&
-                SyncCrypto.decodeCanonicalBase64(envelope.nonce).size == 12 &&
-                SyncCrypto.decodeCanonicalBase64(envelope.ct).size >= 16
+            SyncCrypto.decodeCanonicalBase64(nonce).size == 12 &&
+                SyncCrypto.decodeCanonicalBase64(ct).size >= 16
         }.getOrDefault(false)
     }
 
-    private fun walk(value: JsonElement, path: String) {
+    /** 逐层检查合同，不构造不参与校验的字段路径；加密时的认证路径由 syncProtectSettings 独立计算。 */
+    fun validate(value: JsonElement) {
         when (value) {
             is JsonObject -> {
                 if (value.containsKey("\$enc")) require(isValidEnvelope(value)) { "INVALID_ENVELOPE" }
                 else value.forEach { (name, child) ->
                     // 合同允许凭据字段名，但整个值必须是严格的密文信封。
-                    require(!isForbiddenFieldName(name) || isValidEnvelope(child)) { "FORBIDDEN_FIELD_NAME" }
-                    walk(child, "$path/${escape(name)}")
+                    if (isForbiddenFieldName(name)) require(isValidEnvelope(child)) { "FORBIDDEN_FIELD_NAME" }
+                    else validate(child)
                 }
             }
-            is JsonArray -> value.forEachIndexed { index, child -> walk(child, "$path/$index") }
+            is JsonArray -> value.forEach(::validate)
             is JsonPrimitive -> value.contentOrNull?.let { text ->
-                require(secretValues.none { it.containsMatchIn(text) }) { "CONTAINS_SECRET" }
+                require(!containsSecret(text)) { "CONTAINS_SECRET" }
             }
         }
     }
-
-    private fun escape(value: String): String = value.replace("~", "~0").replace("/", "~1")
 
 }
 

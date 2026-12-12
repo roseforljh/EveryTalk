@@ -17,7 +17,7 @@ class StreamingBuffer(
     private val messageId: String,
     private var updateInterval: Long = PerformanceConfig.STREAMING_BUFFER_UPDATE_INTERVAL_MS,
     private val batchThreshold: Int = PerformanceConfig.STREAMING_BUFFER_BATCH_THRESHOLD,
-    private val onUpdate: (fullContent: String, delta: String) -> Unit,
+    private val onUpdate: (delta: String) -> Unit,
     private val coroutineScope: CoroutineScope,
     private val enableAdaptiveThrottling: Boolean = true,
     private val enableBatchMerging: Boolean = true
@@ -67,10 +67,8 @@ class StreamingBuffer(
                 pendingFlushJob?.cancel()
                 pendingFlushJob = null
                 performFlush(currentTime)
-            } else {
-                if (pendingFlushJob == null) {
-                    scheduleDelayedFlush()
-                }
+            } else if (pendingFlushJob == null) {
+                scheduleDelayedFlush(updateInterval - timeSinceLastUpdate)
             }
         }
     }
@@ -122,23 +120,14 @@ class StreamingBuffer(
         charsSinceLastAdjust = 0
     }
     
-    private fun scheduleDelayedFlush() {
-        val currentTime = System.currentTimeMillis()
-        val timeSinceLastUpdate = currentTime - lastUpdateTime
-        val delayUntilNextUpdate = (updateInterval - timeSinceLastUpdate).coerceAtLeast(0)
-        
+    private fun scheduleDelayedFlush(remainingMillis: Long) {
         pendingFlushJob = coroutineScope.launch {
-            delay(delayUntilNextUpdate)
-            // 使用单独的同步块，避免在 delay 期间持有锁
-            val shouldFlush = synchronized(buffer) {
-                buffer.isNotEmpty()
-            }
-            if (shouldFlush) {
-                synchronized(buffer) {
-                    if (buffer.isNotEmpty()) {
-                        performFlush(System.currentTimeMillis())
-                    }
-                }
+            delay(remainingMillis)
+            synchronized(buffer) {
+                // 手动刷新或清空可能已换了一轮。只有当前任务可以释放调度位，保证下一段还能定时显示。
+                if (pendingFlushJob !== coroutineContext.job) return@synchronized
+                pendingFlushJob = null
+                performFlush(System.currentTimeMillis())
             }
         }
     }
@@ -148,13 +137,14 @@ class StreamingBuffer(
         
         val incrementalContent = buffer.toString()
         accumulatedContent.append(incrementalContent)
-        val fullContent = accumulatedContent.toString()
+        // 渲染端只消费增量。完整正文按需读取，避免每批都复制从首字到当前的全部内容。
+        val fullLength = accumulatedContent.length
         
         buffer.clear()
         lastUpdateTime = currentTime
         flushCount++
         
-        PerformanceMonitor.recordBufferFlush(messageId, incrementalContent.length, fullContent.length)
+        PerformanceMonitor.recordBufferFlush(messageId, incrementalContent.length, fullLength)
         
         if (flushCount % PerformanceConfig.STREAMING_BUFFER_LOG_SAMPLE_INTERVAL == 0 && PerformanceMonitor.enabled) {
             val avgCharsPerFlush = if (flushCount > 0) totalCharsProcessed / flushCount else 0
@@ -162,7 +152,7 @@ class StreamingBuffer(
         }
         
         try {
-            onUpdate(fullContent, incrementalContent)
+            onUpdate(incrementalContent)
         } catch (e: Exception) {
             Log.e(TAG, "[$messageId] onUpdate callback ERROR", e)
         }

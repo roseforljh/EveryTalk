@@ -54,7 +54,7 @@ class StreamingBufferTest {
         return StreamingBuffer(
             messageId = "test-message-1",
             batchThreshold = batchThreshold,
-            onUpdate = { _, delta -> collectedChunks.add(delta) },
+            onUpdate = { delta -> collectedChunks.add(delta) },
             coroutineScope = testScope,
             enableAdaptiveThrottling = false,
             enableBatchMerging = false
@@ -70,6 +70,19 @@ class StreamingBufferTest {
         assertEquals("Hello", collectedChunks[0])
     }
     
+    @Test
+    fun `连续两次小段都能定时刷新且不重复正文`() = testScope.runTest {
+        buffer = createBuffer()
+        buffer.append("首段")
+        buffer.append("第二段")
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("首段", "第二段"), collectedChunks)
+        buffer.append("第三段")
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("首段", "第二段", "第三段"), collectedChunks)
+        assertEquals("首段第二段第三段", buffer.getCurrentContent())
+    }
+
     @Test
     fun `flush forces output of buffered content`() = testScope.runTest {
         buffer = createBuffer(batchThreshold = 100)

@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.android.everytalk.data.DataClass.*
@@ -91,6 +92,28 @@ class SyncResourceSynchronizerTest {
         assertTrue(listOf(messageFile, draftFile, uploadSource, receiptOnly).all(File::isFile))
     }
 
+    @Test fun `回执只排除本账号同版本且修复绕过回执但不复活删除项`() = runBlocking {
+        val db = database()
+        val session = ChatSessionEntity("receipts", 1, 1, false)
+        db.chatDao().writeSession(session)
+        fun row(id: String) = Message(id = id, text = id, sender = Sender.User).toEntity(session.id)
+        val done = row("done")
+        val failed = row("failed")
+        val cloud = row("cloud:remote")
+        val deleted = row("deleted").copy(deleted = true)
+        db.chatDao().writeMessages(listOf(done, failed, cloud, deleted))
+        db.settingsDao().insertSetting(SystemSettingEntity("sync_resource_source:${done.uuid}", "$user:${done.storageFingerprint}"))
+        db.settingsDao().insertSetting(SystemSettingEntity("sync_resource_failed:${failed.uuid}", "$user:${failed.storageFingerprint}"))
+        suspend fun ids(account: String, repair: List<String> = emptyList()) =
+            db.chatDao().getResourceSyncCandidates(account, repair).map { it.uuid }.toSet()
+        assertTrue(ids(user).isEmpty())
+        assertEquals(setOf(done.uuid, failed.uuid), ids("other"))
+        assertEquals(setOf(done.uuid, failed.uuid, cloud.uuid), ids(user, listOf(done.uuid, failed.uuid, cloud.uuid, deleted.uuid)))
+        db.chatDao().writeMessages(listOf(done.copy(storageFingerprint = "new")))
+        db.settingsDao().insertSetting(SystemSettingEntity("sync_resource_republish:${cloud.uuid}", "true"))
+        assertEquals(setOf(done.uuid, cloud.uuid), ids(user))
+    }
+
     @Test fun `跨设备恢复完整历史时同步摘要边界而不重新压缩旧原文`() = runBlocking {
         val a = database(); val b = database(); val ca = context(); val cb = context(); val api = FakeSyncApi()
         val session = ChatSessionEntity("compacted-session", 1, 1, false)
@@ -128,13 +151,16 @@ class SyncResourceSynchronizerTest {
             .expandTranscript(session.id, sourceRequest.messages)), limits, checkpoint)
         assertNull(before.compactionPlan)
         SyncResourceSynchronizer(ca, a, api, user).use { it.synchronize() }
-        assertEquals(1, a.agentDao().getSyncableCompactions().size)
+        assertEquals(1, a.agentDao().getCompactions(session.id).size)
+        assertTrue(a.agentDao().getPendingCompactions(user).isEmpty())
+        assertEquals(checkpoint.id, a.agentDao().getPendingCompactions("other").single().id)
         assertTrue(a.settingsDao().getByPrefix("sync_resource_meta:").any { it.value.contains("context_compaction") })
         sync(a, api); sync(b, api)
         assertTrue(api.rows.values.any { it.payload["role"]?.jsonPrimitive?.content == "context_compaction" })
         assertNotNull(b.chatDao().getMessageByUuid(next.uuid))
         SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize() }
-        assertEquals(b.settingsDao().getByPrefix("sync_rejected:").toString(), 1, b.agentDao().getSyncableCompactions().size)
+        assertEquals(b.settingsDao().getByPrefix("sync_rejected:").toString(), 1, b.agentDao().getCompactions("cloud:${session.uuid}").size)
+        assertTrue(b.agentDao().getPendingCompactions(user).isEmpty())
         val restored = b.agentDao().getCompactions("cloud:${session.uuid}").single()
         val targetRequest = request(b.chatDao().getMessagesForSession("cloud:${session.uuid}"))
         val targetTranscript = com.android.everytalk.data.agent.AgentRunStore(b.agentDao()).expandTranscript("cloud:${session.uuid}", targetRequest.messages)
@@ -342,6 +368,78 @@ class SyncResourceSynchronizerTest {
         assertEquals(uploads + 2, api.fileUploads)
     }
 
+    @Test fun `大量已接收附件中只处理未完成组并保留旧版版本顺序`() = runBlocking {
+        val db = database(); val dao = db.syncAttachmentDao(); val settings = db.settingsDao()
+        val ctx = context(); val cloud = FakeSyncApi(); val session = UUID.randomUUID().toString()
+        val messages = List(750) { UUID.randomUUID().toString() }
+        val payload = buildJsonObject { put("role", "media"); put("padding", "x".repeat(800)) }.toString()
+        db.withTransaction {
+            for ((i, message) in messages.withIndex()) {
+                // 同一消息的十块交错在不同页，版本按附件 ID 排序，不能按写入顺序或时间拼接。
+                val ids = (0..9).map { "00000000-0000-4000-8000-${(it * messages.size + i).toString().padStart(12, '0')}" }
+                for (id in ids.reversed()) {
+                    dao.upsert(SyncAttachmentEntity(id, session, message, "part", "application/octet-stream", 1,
+                        "a".repeat(64), kind = "file", updatedAt = 1, syncStatus = SyncStatus.SYNCED))
+                    settings.insertSetting(SystemSettingEntity("sync_resource_meta:$id", payload))
+                }
+                if (i != 0) settings.insertSetting(SystemSettingEntity("sync_resource_received:$message",
+                    "$user:3:" + ids.joinToString { "$it:1" }))
+            }
+        }
+        val stamp = "sync_resource_restore_stamp:$user"
+        val elapsed = List(5) {
+            settings.deleteSetting(stamp)
+            val started = System.nanoTime()
+            SyncResourceSynchronizer(ctx, db, cloud, user).use { it.synchronize() }
+            val ms = (System.nanoTime() - started) / 1_000_000
+            assertEquals(messages.first(), settings.getValue(stamp)?.substringAfter('|'))
+            assertNull(settings.getValue("sync_resource_received:${messages.first()}"))
+            ms
+        }
+        println("restore7500MedianMs=${elapsed.sorted()[2]} samples=$elapsed")
+    }
+
+    @Test fun `部分元数据损坏不能用剩余块确认整组也不影响相邻消息`() = runBlocking {
+        val db = database(); val dao = db.syncAttachmentDao(); val settings = db.settingsDao()
+        val session = ChatSessionEntity("metadata", 1, 1, false)
+        val messages = listOf("broken", "healthy").map { Message(id = it, text = it, sender = Sender.User).toEntity(session.id) }
+        db.chatDao().writeSession(session); db.chatDao().writeMessages(messages)
+        for ((index, message) in (messages + messages.first()).withIndex()) {
+            val row = SyncAttachmentEntity(UUID.randomUUID().toString(), session.uuid, message.uuid, "part", "text/plain",
+                1, "a".repeat(64), kind = "file", syncStatus = SyncStatus.SYNCED)
+            dao.upsert(row)
+            settings.insertSetting(SystemSettingEntity("sync_resource_meta:${row.id}", if (index == 2) "{" else "{}"))
+        }
+        SyncResourceSynchronizer(context(), db, FakeSyncApi(), user).use { it.synchronize() }
+        assertNull(settings.getValue("sync_resource_received:${messages.first().uuid}"))
+        assertNotNull(settings.getValue("sync_resource_receive_failed:${messages.first().uuid}"))
+        assertNotNull(settings.getValue("sync_resource_received:${messages.last().uuid}"))
+        assertEquals(1, settings.syncRejectedCount())
+    }
+
+    @Test fun `跨页恢复沿用旧版顺序且只查本消息未删除的旧块`() = runBlocking {
+        val db = database(); val dao = db.syncAttachmentDao(); val settings = db.settingsDao()
+        val session = UUID.randomUUID().toString(); val message = UUID.randomUUID().toString()
+        // 首尾块属于同一条消息，另有待传、墓碑、缺元数据和其他消息，插入顺序与版本顺序相反。
+        val rows = List(260) { i ->
+            SyncAttachmentEntity("00000000-0000-4000-8000-${i.toString().padStart(12, '0')}", session,
+                if (i < 4 || i == 259) message else UUID.randomUUID().toString(), "part", "application/octet-stream",
+                1, "a".repeat(64), kind = "file", updatedAt = i.toLong(), deleted = i == 1,
+                syncStatus = if (i == 2) SyncStatus.PENDING else SyncStatus.SYNCED)
+        }
+        for ((i, row) in rows.withIndex().reversed()) {
+            dao.upsert(row)
+            if (i != 3) settings.insertSetting(SystemSettingEntity("sync_resource_meta:${row.id}", """{"messageId":"${row.messageId}"}"""))
+        }
+        assertEquals(setOf(rows[0].id, rows[2].id, rows.last().id),
+            dao.getActiveMetadata(message).map { it.key.substringAfter(':') }.toSet())
+        val index = dao.getRestoreIndex()
+        assertEquals((rows.take(1) + rows.drop(4)).map { it.id }, index.map { it.id })
+        val result = index.chunked(128).flatMap { page -> dao.getRestoreBatch(page.map { it.id }) }
+        assertEquals(rows.take(1) + rows.drop(4), result.map { it.attachment })
+        assertTrue(result.all { syncJson.parseToJsonElement(it.metadata).jsonObject["messageId"] == JsonPrimitive(it.attachment.messageId) })
+    }
+
     @Test fun `权威附件非最大时间更新和同毫秒替换都使两层缓存失效但重复记录不失效`() = runBlocking {
         val db = database()
         val store = RoomSyncStore(db, userId = user)
@@ -424,15 +522,20 @@ class SyncResourceSynchronizerTest {
             attachments = listOf(SelectedMediaItem.ImageFromUri(android.net.Uri.fromFile(image), "image", "image/png", image.absolutePath)))
             .toEntity(session.id).copy(syncStatus = SyncStatus.PENDING)
         a.chatDao().writeMessages(listOf(message))
-        val run = AgentRunEntity("run", session.id, question.id, message.id, null, null, "RUNNING", 0, null, 1, 1)
+        val run = AgentRunEntity("run", session.id, question.id, message.id, null, "local-only", "RUNNING", 0, null, 1, 1)
         a.agentDao().upsertRun(run)
+        val request = AgentRequestEntity("request", run.id, 1, "AGENT_TURN", 1, 1, null, "OpenAI",
+            "https://example.org/v1", "model", "digest", "COMPLETED", "stop", 1, 1, 2)
+        a.agentDao().upsertRequest(request)
+        val privateRequest = request.copy(id = "private", ordinal = 2, endpoint = "https://example.org/v1?token=local-only")
+        a.agentDao().upsertRequest(privateRequest)
         val targets = listOf(com.android.everytalk.data.agent.AgentTaskTarget("a", "服务器 A"),
             com.android.everytalk.data.agent.AgentTaskTarget("b", "未使用的服务器 B"))
         a.agentDao().upsertEntry(AgentEntryEntity("targets", run.id, 0, "TASK_TARGETS", null, null,
             syncJson.encodeToString(targets), "FINAL", 1, 2))
         val toolPath = "agent_tool_results/run/output.txt"
         val toolFile = File(ca.filesDir, toolPath).apply { parentFile!!.mkdirs(); writeText("完整工具输出".repeat(60000)) }
-        a.agentDao().upsertEntry(AgentEntryEntity("entry", run.id, 1, "TOOL_RESULT", null, "tool", """{"fullResultPath":"$toolPath"}""", "COMPLETED", 1, 2))
+        a.agentDao().upsertEntry(AgentEntryEntity("entry", run.id, 1, "TOOL_RESULT", request.id, "tool", """{"fullResultPath":"$toolPath"}""", "COMPLETED", 1, 2))
         val skillRoot = File(ca.filesDir, "skill").apply { mkdirs() }
         File(skillRoot, "SKILL.md").writeText("---\nname: example\ndescription: 恢复测试\n---\n\n# 规则\n完整内容")
         File(skillRoot, "script.py").writeText("print('hello')")
@@ -454,6 +557,9 @@ class SyncResourceSynchronizerTest {
         assertEquals(trace.map { if (it is ExecutionTraceEvent.UserMessageBoundary) it.copy(messageId = restoredQuestion.id) else it }, restored.executionTrace)
         val restoredRun = b.agentDao().getRunByVisibleMessage(restored.id)!!
         assertEquals(restoredQuestion.id, restoredRun.userMessageId)
+        assertNull(restoredRun.requestSnapshotJson)
+        assertEquals(listOf(request, privateRequest.copy(endpoint = null)), b.agentDao().getRequests(restoredRun.id))
+        assertEquals(request.id, b.agentDao().getEntries(restoredRun.id).last().requestId)
         assertEquals(targets, com.android.everytalk.data.agent.AgentRunStore(b.agentDao()).taskTargets(restoredRun))
         assertEquals(SyncStatus.SYNCED, restored.syncStatus)
         // 模拟旧版已应用归档但保留了原设备引用；升级后重新应用，不能永久保留错误轮次关系。
@@ -480,6 +586,55 @@ class SyncResourceSynchronizerTest {
         assetsB.synchronize(); sync(b, api)
         assertEquals(uploads, api.fileUploads); assertEquals(pushes, api.pushes)
         assertEquals("已完整恢复的资源不应每轮重新解密改写", 1_000_000L, restoredTool.lastModified())
+    }
+
+    @Test fun `原机确认后不下载自己的历史归档且仍能补齐缺失图片`() = runBlocking {
+        val db = database(); val ctx = context(); val server = FakeSyncApi()
+        val session = ChatSessionEntity("local", 1, 1, false)
+        db.chatDao().writeSession(session)
+        val image = File(ctx.filesDir, "source.png").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val original = Message(id = "original", text = "长文".repeat(16000), sender = Sender.User,
+            attachments = listOf(SelectedMediaItem.ImageFromUri(android.net.Uri.fromFile(image), "picture", "image/png", image.absolutePath)))
+            .toEntity(session.id)
+        db.chatDao().writeMessages(listOf(original))
+        SyncResourceSynchronizer(ctx, db, server, user).use { it.synchronize() }
+        sync(db, server)
+        // 主动模拟图片原件丢失。明文历史仍然完整，不能把同消息下两类资源一并跳过。
+        assertTrue(image.delete())
+        val downloads = mutableListOf<String>()
+        val api = object : SyncApi by server {
+            override suspend fun downloadFile(info: SyncFileInfo, target: File) {
+                downloads += info.mime
+                server.downloadFile(info, target)
+            }
+        }
+        repeat(2) { SyncResourceSynchronizer(ctx, db, api, user).use { it.synchronize() } }
+        assertEquals(listOf("image/png"), downloads)
+        val current = db.chatDao().getMessageByUuid(original.uuid)!!
+        assertEquals(original.text, current.text)
+        val picture = current.attachments.single() as SelectedMediaItem.ImageFromUri
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), File(picture.filePath!!).readBytes())
+        assertNotNull(db.settingsDao().getValue("sync_resource_received:${original.uuid}"))
+        assertNull(db.settingsDao().getValue("sync_resource_restored:${original.uuid}"))
+        assertTrue(RoomSyncStore(db).pendingBatch().isEmpty())
+
+        // 旧回执缺失或指向另一个文件时，不能只凭本机指纹判定归档已确认。
+        val row = server.rows.values.single { it.entity == "attachments" && it.payload["role"]?.jsonPrimitive?.content == "message_archive" }
+        val fileId = row.payload.getValue("fileId").jsonPrimitive.content
+        val receipt = db.settingsDao().getByPrefix("sync_file_uploaded:$user:").single { it.value.contains(fileId) }
+        for (missing in listOf(false, true)) {
+            // 上一次核验留下的有效缓存也能命中，第二种情况需再次模拟冷缓存。
+            if (missing) assertTrue(File(ctx.filesDir, "sync-resources").walkTopDown().single { it.name.startsWith("$fileId-") }.delete())
+            db.settingsDao().deleteSetting("sync_resource_restore_stamp:$user")
+            db.settingsDao().deleteSetting("sync_resource_received:${original.uuid}")
+            if (missing) db.settingsDao().deleteSetting(receipt.key)
+            else db.settingsDao().insertSetting(receipt.copy(value = receipt.value.replace(fileId, UUID.randomUUID().toString())))
+            downloads.clear()
+            SyncResourceSynchronizer(ctx, db, api, user).use { it.synchronize() }
+            assertEquals(listOf("application/octet-stream"), downloads)
+            assertNull(db.settingsDao().getValue("sync_resource_received:${original.uuid}"))
+            assertEquals(original.text, db.chatDao().getMessageByUuid(original.uuid)!!.text)
+        }
     }
 
     @Test fun `只有用户调整边界也上传完整归档并在另一台恢复原顺序`() = runBlocking {
@@ -803,6 +958,21 @@ class SyncResourceSynchronizerTest {
 
         val (parts, other) = api.rows.values.partition { it.entity == "attachments" }
         assertEquals(2, parts.size)
+        // 父消息晚到：两轮空转不应下载或标成功；只补消息、不改附件，也必须唤醒恢复。
+        val late = database(); val lateContext = context(); val lateStore = RoomSyncStore(late)
+        lateStore.applyPullPage(PullResponse(parts, parts.maxOf { it.serverSeq }, false, 0))
+        val stampKey = "sync_resource_restore_stamp:$user"
+        repeat(2) {
+            SyncResourceSynchronizer(lateContext, late, api, user).use { it.synchronize() }
+            assertTrue(late.settingsDao().getValue(stampKey)!!.endsWith("|${source.uuid}"))
+            assertNull(late.settingsDao().getValue("sync_resource_received:${source.uuid}"))
+        }
+        lateStore.applyPullPage(PullResponse(other, api.seq, false, 0))
+        SyncResourceSynchronizer(lateContext, late, api, user).use { it.synchronize() }
+        val item = late.chatDao().getMessageByUuid(source.uuid)!!.attachments.single() as SelectedMediaItem.ImageFromUri
+        assertArrayEquals(image.readBytes(), File(item.filePath!!).readBytes())
+        assertFalse(late.settingsDao().getValue(stampKey)!!.contains('|'))
+
         val first = parts.minBy { it.serverSeq }
         val last = parts.maxBy { it.serverSeq }
         val store = RoomSyncStore(b)
@@ -819,6 +989,26 @@ class SyncResourceSynchronizerTest {
         val restored = b.chatDao().getMessageByUuid(source.uuid)!!.attachments.single() as SelectedMediaItem.ImageFromUri
         assertArrayEquals(image.readBytes(), File(restored.filePath!!).readBytes())
         assertNotNull(b.settingsDao().getValue("sync_resource_received:${source.uuid}"))
+    }
+
+    @Test fun `历史密钥附带上限时省去额度请求且分块仍不超过四兆`() = runBlocking {
+        val cap = 4 * 1024 * 1024
+        for (limit in listOf(null, 32L * 1024 * 1024)) {
+            val db = database(); val ctx = context(); val server = FakeSyncApi()
+            var quotaRequests = 0
+            val api = object : SyncApi by server {
+                override suspend fun recoverHistoryKey() = server.recoverHistoryKey().copy(fileLimitBytes = limit)
+                override suspend fun fileChunkBytes(): Long { quotaRequests++; return server.chunkSize }
+            }
+            val session = ChatSessionEntity("chunk-test", 1, 1, false)
+            val image = File(ctx.filesDir, "image.png").apply { writeBytes(ByteArray(cap + 1)) }
+            val source = Message(id = "image", text = "图", sender = Sender.User, attachments = listOf(
+                SelectedMediaItem.ImageFromUri(android.net.Uri.fromFile(image), "media", "image/png", image.absolutePath))).toEntity(session.id)
+            db.chatDao().writeSession(session); db.chatDao().writeMessages(listOf(source))
+            SyncResourceSynchronizer(ctx, db, api, user).use { it.prepareSubmission(listOf(source.uuid), source.uuid) }
+            assertEquals(if (limit == null) 1 else 0, quotaRequests)
+            assertEquals(listOf(1L, cap.toLong()), db.syncAttachmentDao().getPending(100).filter { it.mime == "image/png" }.map { it.size }.sorted())
+        }
     }
 
     @Test fun `分块上限变化和中断重试不会混合旧块或复活附件墓碑`() = runBlocking {
@@ -993,6 +1183,277 @@ class SyncResourceSynchronizerTest {
         assertEquals(19, cloud.rows.values.count { it.entity == "attachments" && !it.deleted })
     }
 
+    @Test fun `混合消息并行预取归档且工具重复块不能代替迟到块`() = runBlocking {
+        val a = database(); val b = database(); val ca = context(); val cb = context()
+        val cloud = FakeSyncApi().apply { chunkSize = 4096 }
+        val session = ChatSessionEntity("mixed", 1, 1, false)
+        a.chatDao().writeSession(session)
+        val messages = (1..2).map { index ->
+            val message = Message(id = "mixed-$index", text = "结果$index", sender = Sender.AI,
+                executionSteps = listOf(ExecutionStep("tool", ExecutionStepType.Tool, "工具"))).toEntity(session.id)
+            a.chatDao().writeMessages(listOf(message))
+            val run = AgentRunEntity("run-$index", session.id, message.id, message.id, null, null, "COMPLETED", 0, null, 1, 1)
+            a.agentDao().upsertRun(run)
+            val path = "agent_tool_results/${run.id}/output.txt"
+            File(ca.filesDir, path).apply { parentFile!!.mkdirs(); writeText("$index".repeat(9000)) }
+            a.agentDao().upsertEntry(AgentEntryEntity("entry-$index", run.id, 1, "TOOL_RESULT", null, "tool",
+                """{"fullResultPath":"$path"}""", "COMPLETED", 1, 2))
+            message
+        }
+        SyncResourceSynchronizer(ca, a, cloud, user).use { it.synchronize() }; sync(a, cloud)
+        val parts = cloud.rows.values.filter { it.payload["role"] == JsonPrimitive("tool_result") &&
+            it.payload["messageId"] == JsonPrimitive(messages.first().uuid) }.sortedBy { it.payload.getValue("chunkIndex").jsonPrimitive.int }
+        assertEquals(3, parts.size)
+        val late = parts.last()
+        cloud.rows.remove(late.entity to late.id)
+        val duplicate = parts.first().copy(id = UUID.randomUUID().toString(), serverSeq = ++cloud.seq)
+        cloud.rows[duplicate.entity to duplicate.id] = duplicate
+        sync(b, cloud)
+        val archives = cloud.rows.values.filter { it.payload["role"] == JsonPrimitive("message_archive") }
+            .map { it.payload.getValue("fileId").jsonPrimitive.content }
+        assertEquals(2, archives.size)
+        var active = 0; var peak = 0; var downloads = 0
+        val api = object : SyncApi by cloud {
+            override suspend fun downloadFile(info: SyncFileInfo, target: File) {
+                downloads++
+                if (info.fileId in archives) {
+                    peak = maxOf(peak, ++active)
+                    try { kotlinx.coroutines.delay(10) } finally { active-- }
+                }
+                cloud.downloadFile(info, target)
+            }
+        }
+        SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize() }
+        assertEquals(2, peak); assertEquals(5, downloads)
+        val marker = "sync_resource_received:${messages.first().uuid}"
+        assertNull(b.settingsDao().getValue(marker)); assertEquals(0, b.settingsDao().syncRejectedCount())
+        assertNotNull(b.settingsDao().getValue("sync_resource_received:${messages.last().uuid}"))
+        cloud.rows[late.entity to late.id] = late.copy(serverSeq = ++cloud.seq)
+        sync(b, cloud)
+        SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize() }
+        assertEquals(8, downloads); assertNotNull(b.settingsDao().getValue(marker))
+        assertEquals("1".repeat(9000), File(cb.filesDir, "agent_tool_results/run-1/output.txt").readText())
+    }
+
+    @Test fun `同消息的独立工具文件并行续传且不受相邻未截断结果干扰`() = runBlocking {
+        val a = database(); val b = database(); val ca = context(); val cb = context(); val cloud = FakeSyncApi()
+        val session = ChatSessionEntity("tools", 1, 1, false)
+        val message = Message(id = "result", text = "工具结果", sender = Sender.AI,
+            executionSteps = listOf(ExecutionStep("tool", ExecutionStepType.Tool, "工具", completed = true))).toEntity(session.id)
+        a.chatDao().writeSession(session); a.chatDao().writeMessages(listOf(message))
+        val run = AgentRunEntity("many", session.id, message.id, message.id, null, null, "COMPLETED", 0, null, 1, 1)
+        a.agentDao().upsertRun(run)
+        val paths = (1..43).map { "agent_tool_results/many/$it.txt" }
+        val results = paths.map { path ->
+            File(ca.filesDir, path).apply { parentFile!!.mkdirs(); writeText("完整内容：$path") }
+            buildJsonObject { put("fullResultPath", path); put("truncated", true) }
+        } + buildJsonObject { put("truncated", false); put("fullResultPath", "agent_tool_results/many/short.txt") }
+        a.agentDao().upsertEntry(AgentEntryEntity("entry", run.id, 1, "TOOL_RESULT", null, "tool",
+            kotlinx.serialization.json.JsonArray(results).toString(), "COMPLETED", 1, 2))
+        SyncResourceSynchronizer(ca, a, cloud, user).use { it.synchronize() }
+        sync(a, cloud); sync(b, cloud)
+        var active = 0; var peak = 0; val requested = mutableListOf<String>()
+        val ninthStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val api = object : SyncApi by cloud {
+            override suspend fun downloadFile(info: SyncFileInfo, target: File) {
+                requested += info.fileId
+                peak = maxOf(peak, ++active)
+                try {
+                    // 第一个请求是历史归档。首个工具文件等第九个开始，整批等待的实现会超时。
+                    when (requested.size) {
+                        2 -> kotlinx.coroutines.withTimeout(3_000) { ninthStarted.await() }
+                        10 -> ninthStarted.complete(Unit)
+                    }
+                    kotlinx.coroutines.delay(2)
+                    cloud.downloadFile(info, target)
+                } finally { active-- }
+            }
+        }
+        SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize(); assertTrue(it.moreWork) }
+        assertEquals(40, requested.size); assertEquals(8, peak)
+        assertNull(b.settingsDao().getValue("sync_resource_received:${message.uuid}"))
+        SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize() }
+        assertEquals(44, requested.size); assertEquals(44, requested.distinct().size)
+        for (path in paths) assertEquals("完整内容：$path", File(cb.filesDir, path).readText())
+        assertNotNull(b.settingsDao().getValue("sync_resource_received:${message.uuid}"))
+        assertEquals(0, b.settingsDao().syncRejectedCount())
+        assertTrue(RoomSyncStore(b).pendingBatch().isEmpty())
+    }
+
+    @Test fun `没有资源变化时不请求历史密钥且有新附件时照常解锁`() = runBlocking {
+        val db = database(); val ctx = context(); val cloud = FakeSyncApi()
+        val session = ChatSessionEntity("idle", 1, 1, false)
+        db.chatDao().writeSession(session)
+        db.chatDao().writeMessages(listOf(Message(id = "plain", text = "普通文字", sender = Sender.User).toEntity(session.id)))
+        var unlocks = 0
+        val api = object : SyncApi by cloud {
+            override suspend fun recoverHistoryKey(): AccountSyncKey { unlocks++; return cloud.recoverHistoryKey() }
+        }
+        repeat(2) { SyncResourceSynchronizer(ctx, db, api, user).use { it.synchronize() } }
+        assertEquals(0, unlocks)
+        val image = File(ctx.filesDir, "new.png").apply { writeBytes(byteArrayOf(9, 8, 7)) }
+        db.chatDao().writeMessages(listOf(Message(id = "with-image", text = "图", sender = Sender.User, attachments = listOf(
+            SelectedMediaItem.ImageFromUri(android.net.Uri.fromFile(image), "new", "image/png", image.absolutePath))).toEntity(session.id)))
+        // 旧服务暂时不支持密钥或额度接口时，不能写入永久失败标记阻止后续重试。
+        for (missingKey in listOf(true, false)) {
+            val unavailable = object : SyncApi by cloud {
+                override suspend fun recoverHistoryKey(): AccountSyncKey {
+                    if (missingKey) throw SyncHttpException(404, message = "无历史密钥接口")
+                    return cloud.recoverHistoryKey()
+                }
+                override suspend fun fileChunkBytes(): Long = throw SyncHttpException(404, message = "无额度接口")
+            }
+            val failure = runCatching { SyncResourceSynchronizer(ctx, db, unavailable, user).use { it.synchronize() } }.exceptionOrNull()
+            assertEquals(404, (failure as? SyncHttpException)?.statusCode)
+            assertEquals(0, db.settingsDao().syncRejectedCount())
+        }
+        SyncResourceSynchronizer(ctx, db, api, user).use { it.synchronize() }
+        assertEquals(1, unlocks)
+        assertEquals(1, cloud.fileUploads)
+    }
+
+    @Test fun `单条大附件分轮并行续传且重复块只下载一次`() = runBlocking {
+        val a = database(); val b = database(); val ca = context(); val cb = context()
+        val cloud = FakeSyncApi().apply { chunkSize = 1024 }
+        val session = ChatSessionEntity("large", 1, 1, false)
+        a.chatDao().writeSession(session)
+        // 共 56 块，头两块完全相同。故意打乱下载完成顺序，拼接时仍需保留这两个位置。
+        val bytes = ByteArray(56 * 1024) { (it / 1024).coerceAtLeast(1).toByte() }
+        val image = File(ca.filesDir, "large.png").apply { writeBytes(bytes) }
+        val message = Message(id = "large-image", text = "图片", sender = Sender.User, attachments = listOf(
+            SelectedMediaItem.ImageFromUri(android.net.Uri.fromFile(image), "large", "image/png", image.absolutePath))).toEntity(session.id)
+        a.chatDao().writeMessages(listOf(message))
+        SyncResourceSynchronizer(ca, a, cloud, user).use { it.synchronize() }
+        sync(a, cloud); sync(b, cloud)
+        var active = 0; var peak = 0
+        val requested = mutableListOf<String>()
+        val api = object : SyncApi by cloud {
+            override suspend fun downloadFile(info: SyncFileInfo, target: File) {
+                requested += info.fileId
+                peak = maxOf(peak, ++active)
+                try {
+                    kotlinx.coroutines.delay(if (requested.size % 2 == 0) 1L else 4L)
+                    cloud.downloadFile(info, target)
+                } finally { active-- }
+            }
+        }
+        SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize(); assertEquals(40, requested.size); assertTrue(it.moreWork) }
+        assertEquals(8, peak)
+        assertTrue(b.chatDao().getMessageByUuid(message.uuid)!!.attachments.isEmpty())
+        assertNull(b.settingsDao().getValue("sync_resource_received:${message.uuid}"))
+        assertEquals(0, b.settingsDao().syncRejectedCount())
+        SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize() }
+        assertEquals(55, requested.size); assertEquals(55, requested.distinct().size)
+        val restored = b.chatDao().getMessageByUuid(message.uuid)!!.attachments.single() as SelectedMediaItem.ImageFromUri
+        assertArrayEquals(bytes, File(restored.filePath!!).readBytes())
+        assertNotNull(b.settingsDao().getValue("sync_resource_received:${message.uuid}"))
+    }
+
+    @Test fun `升级先隔离旧云端占位的归档替换和删除再拉取且不阻止本机上传`() = runBlocking {
+        val a = database(); val b = database(); val ca = context(); val cb = context(); val cloud = FakeSyncApi()
+        val session = ChatSessionEntity("origin", 1, 1, false)
+        val messages = (1..2).map { Message(id = "original-$it", sender = Sender.AI, text = "回复$it",
+            executionSteps = listOf(ExecutionStep("step-$it", ExecutionStepType.Tool, "详情"))).toEntity(session.id) }
+        a.chatDao().writeSession(session); a.chatDao().writeMessages(messages)
+        SyncResourceSynchronizer(ca, a, cloud, user).use { it.synchronize() }; sync(a, cloud); sync(b, cloud)
+        val settings = b.settingsDao(); val dao = b.syncAttachmentDao()
+        val original = dao.getRestoreBatch(dao.getRestoreIndex().map { it.id }).map { it.attachment }
+        assertEquals(2, original.size)
+        settings.insertSetting(SystemSettingEntity("sync_resource_republish", "true"))
+        // 还原旧版被中断时的两种状态：一条替代归档未发，另一条已发、准备删原件。
+        for ((index, row) in original.withIndex()) {
+            val replacement = row.copy(id = UUID.randomUUID().toString(), syncStatus = if (index == 0) SyncStatus.PENDING else SyncStatus.SYNCED)
+            dao.upsert(replacement)
+            settings.insertSetting(SystemSettingEntity("sync_resource_meta:${replacement.id}", settings.getValue("sync_resource_meta:${row.id}")!!))
+            if (index == 1) dao.upsert(row.copy(deleted = true, syncStatus = SyncStatus.PENDING))
+            val parent = b.chatDao().getMessageByUuid(row.messageId)!!
+            settings.insertSetting(SystemSettingEntity("sync_resource_queued:${row.messageId}",
+                """{"revision":"$user:${parent.storageFingerprint}","attachments":{"${replacement.id}":"${row.sha256}"},"retired":["${row.id}"]}"""))
+        }
+        val local = ChatSessionEntity("local-only-test", 2, 2, false)
+        b.chatDao().writeSession(local)
+        // 直接写 Room 时显式模拟正式消息；toEntity 默认是不能上传的 LOCAL_ONLY 草稿。
+        val own = Message(id = "own", text = "本机新增", sender = Sender.User).toEntity(local.id).copy(syncStatus = SyncStatus.PENDING)
+        b.chatDao().writeMessages(listOf(own))
+        val before = cloud.rows.filterKeys { it.first == "attachments" }
+        sync(b, cloud)
+        assertEquals(before, cloud.rows.filterKeys { it.first == "attachments" })
+        assertTrue(cloud.rows.containsKey("messages" to own.uuid))
+        assertNull(settings.getValue("sync_resource_republish"))
+        assertTrue(settings.getByPrefix("sync_resource_queued:").isEmpty())
+        assertTrue(dao.getPending(10).isEmpty())
+        original.forEach { assertEquals(it, dao.get(it.id)) }
+        SyncResourceSynchronizer(cb, b, cloud, user).use { it.synchronize() }
+        assertTrue(dao.getPending(10).isEmpty())
+        messages.forEach { assertEquals(it.executionSteps, b.chatDao().getMessageByUuid(it.uuid)!!.executionSteps) }
+    }
+
+    @Test fun `新设备不能用尚未恢复的简版消息重传和淘汰原归档`() = runBlocking {
+        val a = database(); val ca = context(); val cloud = FakeSyncApi()
+        val session = ChatSessionEntity("source", 1, 1, false)
+        val source = Message(id = "full", text = "完整消息", sender = Sender.AI,
+            executionSteps = listOf(ExecutionStep("step", ExecutionStepType.Tool, "工具"))).toEntity(session.id)
+        a.chatDao().writeSession(session); a.chatDao().writeMessages(listOf(source))
+        SyncResourceSynchronizer(ca, a, cloud, user).use { it.synchronize() }; sync(a, cloud)
+        for (legacy in listOf(false, true)) {
+            val b = database(); val cb = context(); val state = SyncStateStore(b)
+            // 自动初始化在首次拉取之前；旧版本可能在分轮恢复中途升级，仍留有全局重传开关。
+            state.markAllLocalDataPending(); sync(b, cloud)
+            if (legacy) b.settingsDao().insertSetting(SystemSettingEntity("sync_resource_republish", "true"))
+            val placeholder = b.chatDao().getMessageByUuid(source.uuid)!!
+            b.chatDao().writeMessages(listOf(placeholder.copy(executionSteps = source.executionSteps)))
+            val row = b.syncAttachmentDao().getRestoreIndex().single().let { b.syncAttachmentDao().get(it.id)!! }
+            val unavailable = object : SyncApi by cloud {
+                override suspend fun downloadFile(info: SyncFileInfo, target: File): Unit =
+                    throw SyncHttpException(404, serverCode = "FILE_NOT_FOUND", message = "模拟原归档暂不可用")
+            }
+            val uploads = cloud.fileUploads
+            SyncResourceSynchronizer(cb, b, unavailable, user).use { it.synchronize() }
+            assertEquals(uploads, cloud.fileUploads)
+            assertEquals(row, b.syncAttachmentDao().get(row.id))
+            assertTrue(b.syncAttachmentDao().getPending(1).isEmpty())
+            assertTrue(b.settingsDao().getByPrefix("sync_resource_queued:").isEmpty())
+            assertEquals(1, b.settingsDao().syncRejectedCount())
+        }
+    }
+
+    @Test fun `跨消息归档限流可续传且单个永久错误不连累相邻消息`() = runBlocking {
+        val a = database(); val b = database(); val ca = context(); val cb = context(); val cloud = FakeSyncApi()
+        val session = ChatSessionEntity("archives", 1, 1, false)
+        a.chatDao().writeSession(session)
+        val messages = (1..4).map { index ->
+            Message(id = "archive-$index", text = "$index" + "长文".repeat(16000), sender = Sender.User).toEntity(session.id)
+        }
+        a.chatDao().writeMessages(messages)
+        SyncResourceSynchronizer(ca, a, cloud, user).use { it.synchronize() }
+        sync(a, cloud); sync(b, cloud)
+        val dao = b.syncAttachmentDao()
+        val rows = dao.getRestoreBatch(dao.getRestoreIndex().map { it.id }).map { it.attachment }
+        assertEquals(4, rows.size)
+        val requested = mutableListOf<String>()
+        var limited = true
+        val api = object : SyncApi by cloud {
+            override suspend fun downloadFile(info: SyncFileInfo, target: File) {
+                requested += info.fileId
+                if (limited && info.fileId == rows[1].fileId) throw SyncHttpException(429, 60, "RATE_LIMITED", "限流")
+                if (info.fileId == rows.last().fileId) throw SyncHttpException(404, serverCode = "FILE_NOT_FOUND", message = "缺失")
+                cloud.downloadFile(info, target)
+            }
+        }
+        try { SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize() }; fail("限流必须上抛") }
+        catch (error: SyncHttpException) { assertEquals(429, error.statusCode) }
+        assertEquals(0, b.settingsDao().syncRejectedCount())
+        limited = false
+        repeat(2) { SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize() } }
+        assertEquals(1, requested.count { it == rows.first().fileId })
+        assertEquals(1, b.settingsDao().syncRejectedCount())
+        assertEquals("FILE_NOT_FOUND", b.settingsDao().getValue("sync_rejected:attachments:${rows.last().id}"))
+        for (row in rows.dropLast(1)) {
+            assertEquals(messages.single { it.uuid == row.messageId }.text, b.chatDao().getMessageByUuid(row.messageId)!!.text)
+            assertNotNull(b.settingsDao().getValue("sync_resource_received:${row.messageId}"))
+        }
+    }
+
     @Test fun `恢复大量文件时分批续传直到全部完成`() = runBlocking {
         val a = database(); val b = database(); val ca = context(); val cb = context()
         val api = FakeSyncApi().apply { chunkSize = 4096 }
@@ -1014,11 +1475,32 @@ class SyncResourceSynchronizerTest {
         }
         sync(b, api)
         SyncStateStore(b).markAllLocalDataPending()
-        val first = SyncResourceSynchronizer(cb, b, api, user)
+        var active = 0; var peak = 0
+        val requests = mutableListOf<String>()
+        val delayed = object : SyncApi by api {
+            override suspend fun downloadFile(info: SyncFileInfo, target: File) {
+                requests += info.fileId
+                peak = maxOf(peak, ++active)
+                try {
+                    kotlinx.coroutines.delay(100)
+                    api.downloadFile(info, target)
+                } finally { active-- }
+            }
+        }
+        val first = SyncResourceSynchronizer(cb, b, delayed, user)
+        val started = System.nanoTime()
         first.use { it.synchronize() }
+        println("first40Ms=${(System.nanoTime() - started) / 1_000_000} peak=$peak requests=${requests.size}")
         assertTrue("超过单轮上限必须表示还有剩余工作", first.moreWork)
-        SyncResourceSynchronizer(cb, b, api, user).use { it.synchronize() }
+        assertEquals(40, requests.size)
+        SyncResourceSynchronizer(cb, b, delayed, user).use { it.synchronize() }
         // 全部图片都应在两轮内落盘，且不重复下载。
+        assertEquals(60, requests.size); assertEquals(60, requests.distinct().size)
+        pictures.forEachIndexed { index, picture ->
+            val restored = b.chatDao().getMessageByUuid(picture.uuid)!!.attachments.single() as SelectedMediaItem.ImageFromUri
+            assertArrayEquals(File(ca.filesDir, "many-${index + 1}.png").readBytes(), File(restored.filePath!!).readBytes())
+        }
+        assertEquals(8, peak)
         val files = b.settingsDao().getByPrefix("sync_resource_meta:").mapNotNull { row ->
             b.syncAttachmentDao().get(row.key.substringAfter(':'))
         }

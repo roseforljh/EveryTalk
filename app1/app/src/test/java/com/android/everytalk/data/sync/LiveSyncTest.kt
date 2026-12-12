@@ -16,6 +16,55 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = android.app.Application::class)
 class LiveSyncTest {
+    @Test fun `重叠补拉只查一条且不漏变更换代限流也不推进游标`() = kotlinx.coroutines.runBlocking {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.android.everytalk.data.database.AppDatabase::class.java).build()
+        try {
+            val state = SyncStateStore(db)
+            val empty = PullResponse(emptyList(), 42, false, 1, 2)
+            var reply = empty
+            var calls = 0
+            var limited = false
+            val api = object : SyncApi by FakeSyncApi() {
+                override suspend fun pull(since: Long, limit: Int): PullResponse {
+                    calls++
+                    assertEquals(42L, since)
+                    assertEquals(1, limit)
+                    if (limited) throw SyncHttpException(429, 60, message = "限流")
+                    return reply
+                }
+            }
+            assertEquals(false, LiveSync.caughtUp(state, api))
+            assertEquals(0, calls)
+            state.saveCursor(42, 1)
+            state.recordSecretsEpoch(2)
+            // 进度完全相同可直接结束；任一代次或游标变化都交给完整同步，不能把提示当成已应用的页。
+            val head = """{"last_seq":42,"epoch":1,"secrets_epoch":2}"""
+            assertEquals(true, LiveSync.caughtUp(state, api, head))
+            for (changed in listOf(head.replace("42", "43"), head.replace(":1,", ":2,"), head.replace(":2}", ":3}"))) {
+                assertEquals(false, LiveSync.caughtUp(state, api, changed))
+            }
+            assertEquals(0, calls)
+            for (invalid in listOf(null, "", "{", """{"last_seq":42,"epoch":1}""", head.replace("42", "-1"))) {
+                assertEquals(true, LiveSync.caughtUp(state, api, invalid))
+            }
+            assertEquals(5, calls)
+            for (page in listOf(empty.copy(epoch = 2), empty.copy(secretsEpoch = 3), empty.copy(hasMore = true),
+                empty.copy(nextCursor = 43), empty.copy(changes = listOf(SyncRecord("messages", "test", deleted = true, serverSeq = 43))))) {
+                reply = page
+                assertEquals(false, LiveSync.caughtUp(state, api))
+            }
+            limited = true
+            assertEquals(false, LiveSync.caughtUp(state, api))
+            val count = calls
+            assertEquals(true, state.retryAt() > System.currentTimeMillis())
+            assertEquals(false, LiveSync.caughtUp(state, api))
+            assertEquals(count, calls)
+            assertEquals(SyncCursorState(42, 1), state.readCursor())
+            assertEquals(2L, state.readSecretsEpoch())
+        } finally { db.close() }
+    }
+
     @Test
     fun `实时快照保留变更卡片工具结果搜索来源和用量`() {
         val step = ExecutionStep("s1", ExecutionStepType.Tool, "写入文件", detail = "write_file", completed = true, started = true,

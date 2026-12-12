@@ -1,9 +1,13 @@
 package com.android.everytalk.data.agent
 
+import com.android.everytalk.BuildConfig
+import com.android.everytalk.data.auth.AuthRuntime
+import com.android.everytalk.data.auth.AuthState
 import com.android.everytalk.data.network.BoundedSseLineReader
 import com.android.everytalk.data.network.OwnedServerRequestPurpose
 import com.android.everytalk.data.network.ownedServerRequestGuard
 import com.android.everytalk.data.network.readTextAtMost
+import com.android.everytalk.data.sync.syncConnectionPool
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
@@ -17,6 +21,7 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpMethod
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -136,13 +141,31 @@ internal fun previewToken(base: String, url: String): String? {
 /** 不保留或展示服务端原始错误正文，它可能含上游凭据；仅带受控状态码和错误标识。 */
 internal class CloudAgentHttpException(val status: Int, val code: String?) : IOException("云端任务请求失败（HTTP $status${code?.let { ", $it" }.orEmpty()}）")
 
-/**
- * 当前登录账号的云端客户端，退出或换号时清空。给打开私有预览、登录后的 OAuth 续期这类需要账号鉴权的小请求用；
- * 为 null 就是未登录，调用方照旧走本机逻辑。
- */
+/** 云端任务协调器按需初始化。客户端为空也可能只是正在冷启动，并不代表未登录。 */
 internal object CloudAccountClient {
     @Volatile var current: CloudAgentClient? = null
+
+    /**
+     * 仅在令牌即将过期时调用。优先复用协调器；启动期间先等本机账号恢复，已绑定账号由服务器
+     * 串行续期，不让两台手机分别轮换同一把令牌。临时客户端只负责这一次请求，不启动任务发现。
+     */
+    suspend fun <T : Any> withCredentialClient(request: suspend (CloudAgentClient) -> T): T? {
+        current?.let { return request(it) }
+        val runtime = AuthRuntime.current() ?: return null
+        val base = BuildConfig.EVERYTALK_SYNC_BASE_URL
+        runtime.auth.startup.first { it.initialized }
+        val accountId = (runtime.auth.state.value as? AuthState.SignedIn)?.user?.id ?: return null
+        if (!runtime.cloudPermitted(accountId)) return null
+        return CloudAgentClient(base, token = { runtime.account.accessTokenForOwnedServer(rejectedToken = it) },
+            permitted = { runtime.cloudPermitted(accountId) }).use { request(it) }
+    }
 }
+
+/**
+ * 进程持有无账号状态的传输引擎。显式传入引擎后，关闭临时续期客户端不会清空同步连接池。
+ * 授权头、账号权限和请求生命周期仍绑定各自的客户端，不在引擎中缓存。
+ */
+private val cloudAgentEngine by lazy { OkHttp.create { config { connectionPool(syncConnectionPool) } } }
 
 /**
  * 只负责传输，不启动本地 AgentLoop，也不把退订当停止。权限闭包绑定创建时账号，
@@ -150,13 +173,13 @@ internal object CloudAccountClient {
  */
 internal class CloudAgentClient(
     baseUrl: String,
-    private val token: suspend (forceRefresh: Boolean) -> String?,
+    private val token: suspend (rejectedToken: String?) -> String?,
     private val permitted: suspend () -> Boolean,
     httpClient: HttpClient? = null,
 ) : AutoCloseable {
     private val base = baseUrl.trimEnd('/')
     private val ownsClient = httpClient == null
-    private val client = httpClient ?: HttpClient(OkHttp) {
+    private val client = httpClient ?: HttpClient(cloudAgentEngine) {
         expectSuccess = false
         followRedirects = false
         install(HttpTimeout) { connectTimeoutMillis = 15_000; requestTimeoutMillis = 30_000 }
@@ -231,7 +254,7 @@ internal class CloudAgentClient(
     suspend fun events(id: String, after: Long, apply: suspend (CloudRunView) -> Unit): Boolean {
         requireCloudUuid(id)
         require(after >= 0)
-        var access = access(false)
+        var access = access()
         repeat(2) { attempt ->
             check(permitted()) { "云端任务账号授权已变更" }
             var serverReconnect = false
@@ -274,21 +297,22 @@ internal class CloudAgentClient(
                 false
             }
             if (!retryAuth) return serverReconnect
-            access = access(true)
+            access = access(access)
         }
         return false
     }
 
-    private suspend fun access(force: Boolean): String {
+    // SSE 和普通请求共用账号刷新锁；并发 401 只更新实际被拒的那一版令牌。
+    private suspend fun access(rejectedToken: String? = null): String {
         check(permitted()) { "云端任务账号授权已变更" }
-        return token(force) ?: throw IOException("登录已失效，请重新登录以查看云端进度")
+        return token(rejectedToken) ?: throw IOException("登录已失效，请重新登录以查看云端进度")
     }
 
     private suspend fun request(path: String, method: HttpMethod = HttpMethod.Get, body: String? = null): String =
         call("/v1/agent/runs$path", method, body)
 
     private suspend fun call(path: String, method: HttpMethod = HttpMethod.Get, body: String? = null): String {
-        var access = access(false)
+        var access = access()
         repeat(2) { attempt ->
             check(permitted()) { "云端任务账号授权已变更" }
             val (status, text) = client.prepareRequest("$base$path") {
@@ -297,7 +321,7 @@ internal class CloudAgentClient(
                 if (body != null) { contentType(ContentType.Application.Json); setBody(body) }
             }.execute { it.status.value to it.readTextAtMost(40 * 1024 * 1024L) }
             check(permitted()) { "云端任务账号授权已变更" }
-            if (status == 401 && attempt == 0) access = access(true)
+            if (status == 401 && attempt == 0) access = access(access)
             else {
                 if (status !in 200..299) throw httpError(status, text)
                 return text

@@ -1,11 +1,17 @@
 package com.android.everytalk.data.sync
 
 import com.android.everytalk.data.account.*
+import com.android.everytalk.data.agent.CloudAgentClient
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.*
 import io.ktor.client.request.*
 import io.ktor.http.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.buildJsonObject
@@ -36,6 +42,104 @@ class SyncApiTest {
     }
     private val emptyPull = """{"changes":[],"next_cursor":0,"has_more":false,"epoch":0}"""
     private val refresh = """{"access_token":"new-access","refresh_token":"refresh-2","expires_in":3600,"token_type":"bearer","user":{"id":"user-1","email":"hello@example.com"}}"""
+
+    @Test fun `拉取与临时云任务复用连接但令牌逐请求独立且本地模式不放行`() = runTest {
+        // 真正走两套 Ktor 客户端；本机 HTTP 服务的对端端口可区分复用连接和重连。
+        val ports = java.util.concurrent.ConcurrentLinkedQueue<Int>()
+        val auth = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            ports.add(exchange.remoteAddress.port)
+            auth.add(exchange.requestHeaders.getFirst("Authorization").orEmpty())
+            val body = (if (exchange.requestURI.path == "/sync/pull") emptyPull else """{"runs":[]}""").toByteArray()
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        val login = http { error("不应刷新登录") }
+        try {
+            server.start()
+            val base = "http://127.0.0.1:${server.address.port}"
+            var blocked = false
+            val sync = KtorSyncApi(base, account(login), { blocked })
+            sync.pull(0)
+            for (access in listOf("first", "second")) {
+                CloudAgentClient(base, { access }, { !blocked }).use { assertTrue(it.activeRuns().isEmpty()) }
+            }
+            sync.pull(0)
+            blocked = true
+            assertTrue(runCatching { sync.pull(0) }.isFailure)
+            CloudAgentClient(base, { "blocked" }, { false }).use { assertTrue(runCatching { it.activeRuns() }.isFailure) }
+            assertEquals(listOf("Bearer old-access", "Bearer first", "Bearer second", "Bearer old-access"), auth.toList())
+            assertEquals(1, ports.distinct().size)
+        } finally { server.stop(0); login.close() }
+    }
+
+    @Test fun `仅协商后压缩大批量推送且旧服务器小包保持明文`() = runTest {
+        val large = listOf(PushChange("messages", "id", false, buildJsonObject { put("text", "多语言😀".repeat(1200)) }))
+        val small = listOf(PushChange("messages", "id", true))
+        var advertise = true
+        val sent = mutableListOf<Pair<String?, String>>()
+        val http = http { request ->
+            if (request.url.encodedPath == "/sync/pull") {
+                val headers = if (advertise) headersOf("X-EveryTalk-Push-Encoding", "gzip") else Headers.Empty
+                respond(emptyPull, HttpStatusCode.OK, headers)
+            } else {
+                val encoding = request.headers[HttpHeaders.ContentEncoding]
+                val bytes = request.body.toByteArray()
+                val raw = if (encoding == "gzip") java.util.zip.GZIPInputStream(bytes.inputStream()).use { it.readBytes() } else bytes
+                if (encoding != null) assertTrue(bytes.size < raw.size)
+                sent.add(encoding to raw.decodeToString())
+                respond("""{"results":[]}""", HttpStatusCode.OK)
+            }
+        }
+        val api = KtorSyncApi("https://sync.example", account(http), { false }, httpClient = http)
+        api.push(large)
+        api.pull(0); api.push(large); api.push(small)
+        advertise = false
+        api.pull(0); api.push(large)
+        assertEquals(listOf(null, "gzip", null, null), sent.map { it.first })
+        assertEquals(listOf(large, large, small, large).map { syncJson.encodeToString(PushRequest(it)) }, sent.map { it.second })
+        http.close()
+    }
+
+    @Test fun `历史密钥响应仅接受本次请求的有效文件上限`() = runTest {
+        var header: String? = "8192"
+        val http = http {
+            val headers = header?.let { headersOf("X-EveryTalk-Max-File-Bytes", it) } ?: Headers.Empty
+            respond("""{"version":1,"secrets_epoch":0,"dek":"test"}""", HttpStatusCode.OK, headers)
+        }
+        val api = KtorSyncApi("https://sync.example", account(http), { false }, httpClient = http)
+        assertEquals(8192L, api.recoverHistoryKey().fileLimitBytes)
+        for (invalid in listOf(null, "0", "-1", "invalid")) {
+            header = invalid
+            assertNull(api.recoverHistoryKey().fileLimitBytes)
+        }
+        http.close()
+    }
+
+    @Test fun `跨缓冲区下载边写边校验且错误响应保留已有文件`() = runTest {
+        val bytes = ByteArray(131_073) { it.toByte() }
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+        val info = SyncFileInfo(java.util.UUID.randomUUID().toString(), bytes.size.toLong(), hash, "application/octet-stream")
+        var payload = bytes
+        val http = http { respond(payload, HttpStatusCode.OK) }
+        val api = KtorSyncApi("https://sync.example", account(http), { false }, httpClient = http)
+        val target = kotlin.io.path.createTempFile().toFile()
+        val part = java.io.File(target.parentFile, target.name + ".part")
+        try {
+            target.writeText("原文件")
+            for (invalid in listOf(bytes.copyOf(bytes.size - 1), bytes + 1.toByte(), bytes.copyOf().apply { this[lastIndex] = 1 })) {
+                payload = invalid
+                assertTrue(runCatching { api.downloadFile(info, target) }.isFailure)
+                assertEquals("原文件", target.readText())
+                assertFalse(part.exists())
+            }
+            payload = bytes
+            api.downloadFile(info, target)
+            assertArrayEquals(bytes, target.readBytes())
+            assertFalse(part.exists())
+        } finally { http.close(); target.delete(); part.delete() }
+    }
 
     @Test fun `文件引用按元数据重协商ready而不上传字节`() = runTest {
         val id = java.util.UUID.randomUUID().toString()
@@ -86,6 +190,50 @@ class SyncApiTest {
         assertEquals(2, syncCalls); assertEquals(1, refreshCalls)
         assertFalse(manager.state.value.sessionExpired)
         http.close()
+    }
+
+    @Test fun `四次同步与云任务并发401只刷新一次且各自重试`() = runTest {
+        val allStarted = CompletableDeferred<Unit>()
+        var rejected = 0; var refreshed = 0; var retried = 0
+        val http = http { request ->
+            when {
+                request.url.encodedPath == "/auth/v1/token" -> {
+                    refreshed++
+                    respond(refresh, HttpStatusCode.OK)
+                }
+                request.headers[HttpHeaders.Authorization] == "Bearer old-access" -> {
+                    if (++rejected == 5) allStarted.complete(Unit)
+                    allStarted.await()
+                    respond("{}", HttpStatusCode.Unauthorized)
+                }
+                else -> {
+                    assertEquals("Bearer new-access", request.headers[HttpHeaders.Authorization])
+                    retried++
+                    respond(if (request.url.encodedPath == "/v1/agent/runs") """{"runs":[]}""" else emptyPull, HttpStatusCode.OK)
+                }
+            }
+        }
+        try {
+            val account = account(http)
+            val api = KtorSyncApi("https://sync.example", account, { false }, httpClient = http)
+            val cloud = com.android.everytalk.data.agent.CloudAgentClient("https://sync.example",
+                { account.accessTokenForOwnedServer(rejectedToken = it) }, { true }, http)
+            val active = async { cloud.activeRuns() }
+            List(4) { async { api.pull(0) } }.awaitAll()
+            assertTrue(active.await().isEmpty())
+            assertEquals(5, rejected); assertEquals(5, retried); assertEquals(1, refreshed)
+        } finally { http.close() }
+    }
+
+    @Test fun `共享同步客户端在发送瞬间转为本地模式时拒绝请求`() = runTest {
+        val authHttp = http { respond("{}", HttpStatusCode.InternalServerError) }
+        var checks = 0
+        // 前两次是 request() 自身的前置检查，第三次由共享客户端的插件在联网前执行。
+        val api = KtorSyncApi("https://sync.invalid", account(authHttp), { ++checks > 2 }, canRequest = { true })
+        val error = runCatching { api.pull(0) }.exceptionOrNull()
+        assertTrue("${error}", error is com.android.everytalk.data.network.LocalOnlyServerRequestException)
+        assertEquals(3, checks)
+        authHttp.close()
     }
 
     @Test fun `刷新明确拒绝过期断网超时和5xx保留会话`() = runTest {
@@ -167,8 +315,11 @@ class SyncApiTest {
     }
 
     @Test fun `消息墓碑保留合同required的空payload`() {
-        val json = syncJson.encodeToString(PushRequest.serializer(), PushRequest(listOf(PushChange("messages", "uuid", true))))
-        assertTrue(json.contains("\"payload\":{}"))
+        val request = PushRequest(listOf(PushChange("messages", "uuid", true)))
+        for (format in listOf(syncJson, kotlinx.serialization.json.Json { encodeDefaults = false })) {
+            val json = format.encodeToString(PushRequest.serializer(), request)
+            assertTrue(json, json.contains("\"payload\":{}"))
+        }
     }
 
     @Test fun `只有密文或crypto_keys请求携带密钥代次`() = runTest {

@@ -328,19 +328,30 @@ class RoomDataSource(context: Context, private val database: AppDatabase = AppDa
         )))
     }
 
-    suspend fun loadConversationSettings(): Map<String, Pair<String, Boolean>> =
-        settingsDao.getSyncableUserSettings().filter { it.kind == "conversation_settings" }.mapNotNull { setting ->
+    suspend fun loadConversationSettings(): Map<String, Pair<String, Boolean>> {
+        val rows = settingsDao.getUserSettingsByKinds(listOf("conversation_settings")).filterNot { it.deleted }
+        if (rows.isEmpty()) return emptyMap()
+        // 账号、密钥代次与密钥管理器提到循环外，避免按会话逐条重复查库与解包密钥。
+        val user = settingsDao.getValue(com.android.everytalk.data.sync.SyncStateStore.KEY_ACCOUNT)
+        val epoch = com.android.everytalk.data.sync.SyncStateStore(database).readSecretsEpoch().coerceAtLeast(0L)
+        val secrets = com.android.everytalk.data.sync.SyncSecretManager(applicationContext)
+        return rows.mapNotNull { setting ->
             runCatching {
-                val value = com.android.everytalk.data.sync.RoomSyncStore(database,
-                    com.android.everytalk.data.sync.SyncSecretManager(applicationContext),
-                    settingsDao.getValue(com.android.everytalk.data.sync.SyncStateStore.KEY_ACCOUNT)).decodedSetting(setting)
-                    ?: return@mapNotNull null
+                val value = com.android.everytalk.data.sync.syncDecodeSettings(
+                    com.android.everytalk.data.sync.syncJson.parseToJsonElement(setting.value),
+                    setting.kind, setting.key, secrets, user, epoch,
+                ) as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
                 setting.key to (value["systemPrompt"]?.jsonPrimitive?.contentOrNull.orEmpty() to
                     (value["promptEnabled"]?.jsonPrimitive?.boolean ?: false))
             }.getOrNull()
         }.toMap()
+    }
 
     suspend fun conversationIdForUuid(uuid: String): String? = chatDao.getSessionByUuid(uuid)?.id
+
+    /** 一次性映射全部会话的同步 UUID 到本机 ID，避免启动或同步重载时逐条查询数据库。 */
+    suspend fun loadSessionUuidToLocalIdMap(): Map<String, String> =
+        chatDao.getAllSessions(null).associate { it.uuid to it.id }
 
     /** 语音自定义模型使用同步白名单中的逐平台记录，不再只依赖设备本地 SharedPreferences。 */
     suspend fun loadVoiceCustomModels(kind: String, platform: String): List<String> =

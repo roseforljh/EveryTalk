@@ -75,33 +75,31 @@ internal class CloudflareRequestCredentials(
     ): String? {
         val expiresAt = authorization.expiresAt ?: return null
         if (expiresAt - System.currentTimeMillis() > TOKEN_REFRESH_MARGIN_MILLIS) return null
-        val remote = com.android.everytalk.data.agent.CloudAccountClient.current
-        var remoteMissing = false
-        if (remote != null) {
-            val current = stored["access_token"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val (material, nextExpires) = try {
+        val renewed = try {
+            com.android.everytalk.data.agent.CloudAccountClient.withCredentialClient { remote ->
+                val current = stored["access_token"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 remote.refreshCloudflare(computerId, com.android.everytalk.BuildConfig.CLOUDFLARE_OAUTH_CLIENT_ID, current, false)
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: com.android.everytalk.data.agent.CloudAgentHttpException) {
-                if (error.status == 409) throw CloudflareApiException("AUTHORIZATION_REQUIRED", "Cloudflare 授权已过期且续期失败，请重新授权")
-                // 旧后端没有续期入口：照旧在本机续期。
-                remoteMissing = error.status == 404
-                null to null
-            } catch (_: Exception) { null to null }
-            if (material != null) {
-                val access = runCatching { json.parseToJsonElement(material).jsonObject["access_token"]?.jsonPrimitive?.contentOrNull }.getOrNull()
-                    ?.takeIf { it.isNotBlank() } ?: throw CloudflareApiException("AUTHORIZATION_REQUIRED", "Cloudflare Token 格式无效")
-                val chars = material.toCharArray()
-                try { credentials.withoutSyncRecording().saveAgentAuthorization(authorization.credentialReference, chars) } finally { chars.fill(ZERO_CHAR) }
-                dao.upsertCloudflareAuthorization(authorization.copy(expiresAt = nextExpires))
-                return access
             }
-            // 服务器暂时不可用：令牌还没真正过期就先用着，过期了才按授权失效处理；不在本机抢着续期。
-            if (!remoteMissing) {
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            val status = (error as? com.android.everytalk.data.agent.CloudAgentHttpException)?.status
+            if (status == 409) throw CloudflareApiException("AUTHORIZATION_REQUIRED", "Cloudflare 授权已过期且续期失败，请重新授权")
+            // 只有旧后端缺少接口才在本机续期；临时故障先沿用尚未过期的令牌。
+            if (status != 404) {
                 if (expiresAt > System.currentTimeMillis()) return null
                 throw CloudflareApiException("AUTHORIZATION_REQUIRED", "Cloudflare 授权已过期，云端续期暂时不可用，请稍后重试")
             }
+            null
+        }
+        if (renewed != null) {
+            val (material, nextExpires) = renewed
+            val access = runCatching { json.parseToJsonElement(material).jsonObject["access_token"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: throw CloudflareApiException("AUTHORIZATION_REQUIRED", "Cloudflare Token 格式无效")
+            val chars = material.toCharArray()
+            try { credentials.withoutSyncRecording().saveAgentAuthorization(authorization.credentialReference, chars) } finally { chars.fill(ZERO_CHAR) }
+            dao.upsertCloudflareAuthorization(authorization.copy(expiresAt = nextExpires))
+            return access
         }
         val refreshToken = stored["refresh_token"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
         val client = httpClient
@@ -292,7 +290,8 @@ class CloudflareComputerManager(
         require(account.id.isNotBlank() && account.name.isNotBlank()) { "Cloudflare Account 无效" }
         require(tokenResult.accessToken.isNotEmpty()) { "Cloudflare Token 为空" }
 
-        val computerId = "cloudflare_${UUID.randomUUID()}"
+        // 服务器类型由 provider 表示；ID 同时用作同步键和凭据绑定，必须符合旧后端的 UUID 合同。
+        val computerId = UUID.randomUUID().toString()
         val authorizationId = "cf-auth-${UUID.randomUUID()}"
         val credentialReference = "cloudflare-token-$authorizationId"
         val now = System.currentTimeMillis()

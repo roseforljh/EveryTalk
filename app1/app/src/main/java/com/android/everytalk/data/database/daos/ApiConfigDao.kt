@@ -11,8 +11,11 @@ import com.android.everytalk.data.database.entities.VoiceBackendConfigEntity
 
 @Dao
 interface ApiConfigDao {
-    @Query("SELECT * FROM api_configs WHERE id = :id AND isImageGenConfig = 0 LIMIT 1")
-    suspend fun getTextConfig(id: String): ApiConfigEntity?
+    /** 同步逐条恢复时只解码目标模型，仍按类型隔离文字和生图的本机参数。 */
+    @Query("SELECT * FROM api_configs WHERE id = :id AND isImageGenConfig = :isImageGen")
+    suspend fun getConfig(id: String, isImageGen: Boolean): ApiConfigEntity?
+
+    suspend fun getTextConfig(id: String): ApiConfigEntity? = getConfig(id, false)
 
     @Query("SELECT * FROM api_configs WHERE isImageGenConfig = :isImageGen")
     suspend fun getConfigs(isImageGen: Boolean): List<ApiConfigEntity>
@@ -35,6 +38,9 @@ interface ApiConfigDao {
 
 @Dao
 interface VoiceConfigDao {
+    @Query("SELECT * FROM voice_backend_configs WHERE id = :id")
+    suspend fun getConfig(id: String): VoiceBackendConfigEntity?
+
     @Query("DELETE FROM voice_backend_configs WHERE id = :id")
     suspend fun deleteById(id: String)
     @Query("SELECT * FROM voice_backend_configs")

@@ -6,6 +6,7 @@ import androidx.room.withTransaction
 import com.android.everytalk.data.DataClass.Message
 import com.android.everytalk.data.DataClass.ExecutionTraceEvent
 import com.android.everytalk.data.database.AppDatabase
+import com.android.everytalk.data.database.daos.RestoreIndexEntry
 import com.android.everytalk.data.database.entities.*
 import com.android.everytalk.data.skill.SkillPackageValidator
 import com.android.everytalk.data.skill.SkillFileManifestEntry
@@ -19,13 +20,18 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.*
 
 @kotlinx.serialization.Serializable
 internal data class SyncHistoryArchive(val message: Message, val run: AgentRunEntity? = null,
     val entries: List<AgentEntryEntity> = emptyList(), val resultFiles: Map<String, String> = emptyMap(),
-    /** 云端任务每轮模型返回的来源记录；本机据此判定同源回放，旧归档没有。 */
+    /** 每轮模型返回的来源记录；本机据此判定同源回放，旧归档没有。 */
     val requests: List<com.android.everytalk.data.database.entities.AgentRequestEntity> = emptyList(),
     /** 摘要附件复用已加密、分块、校验的历史容器，但不覆盖可见消息。旧归档默认没有。 */
     val compactions: List<AgentCompactionEntryEntity> = emptyList())
@@ -52,41 +58,74 @@ internal class SyncResourceSynchronizer(
     private val state = SyncStateStore(db)
     var moreWork = false
         private set
-    private var downloads = 0
+    // 仅后台附件恢复限制每轮下载次数，用户点击打开文件和技能安装不共用该额度。
+    private var remainingDownloads = Int.MAX_VALUE
+    // 仅用于诊断日志：区分网络等待与本地解密、校验、写库的耗时。
+    private var downloadNanos = 0L
+    private class RestoreBatchFull : Exception()
     private var historyDek: ByteArray? = null
-    private var chunkBytes = CHUNK_BYTES
+    private var chunkBytes = 0L
     private val queuedAttachments = linkedMapOf<String, String>() // attachmentId -> sha256，ACK 可重新分配 fileId。
     private val retiringAttachments = linkedSetOf<String>()
     private val repairingMessages = linkedSetOf<String>()
     private val repairingSkills = linkedSetOf<String>()
     override fun close() { historyDek?.fill(0); historyDek = null }
 
+    /** 服务协商失败不属于某一条坏附件，必须穿过逐条隔离逻辑，由 Worker 统一退避或提示升级。 */
+    private class HistoryServiceFailure(val failure: Exception) : Exception(failure)
+
+    private suspend fun ensureUnlocked(forUpload: Boolean = false) {
+        try {
+            if (historyDek == null) unlock()
+            // 旧服务器不返回上限。仅在首次实际上传前查额度，下载、解密不需要这次往返。
+            if (forUpload && chunkBytes == 0L) chunkBytes = api.fileChunkBytes().coerceAtMost(CHUNK_BYTES).also { require(it > 0) }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { throw HistoryServiceFailure(error) }
+    }
+
+    private suspend fun key(): ByteArray { ensureUnlocked(); return requireNotNull(historyDek) }
+
     suspend fun synchronize() {
-        unlock()
+        try { synchronizeResources() } catch (error: HistoryServiceFailure) { throw error.failure }
+    }
+
+    private suspend fun synchronizeResources() {
+        moreWork = false
+        if (settings.getValue("sync_rejected:services:resources") != null) ensureUnlocked(forUpload = true)
+        state.migrateLegacyRepublish()
         finalizeQueuedResources()
         repairRejectedResources()
-        restoreAttachments()
+        remainingDownloads = RESTORE_DOWNLOADS_PER_RUN
+        try { syncTimed("restoreAttachments") { restoreAttachments() } }
+        finally { remainingDownloads = Int.MAX_VALUE }
         uploadCompactions()
         restoreSkills()
         uploadSkills()
         var transferred = 0
         // 每次同步都会走到这里。先用轻量列和已完成标记筛掉传过的消息，只有真要补传的才读整行；
         // 原先逐页读全部历史，几千条消息要十几秒，期间整把同步锁被占着，新的本地修改只能等。
-        val republish = settings.getValue("sync_resource_republish") == "true"
-        val uploaded = settings.getByPrefix("sync_resource_source:").associate { it.key to it.value }
-        val failures = settings.getByPrefix("sync_resource_failed:").associate { it.key to it.value }
         val queued = settings.getByPrefix("sync_resource_queued:").associate { it.key to it.value }
-        for (candidate in chat.getResourceSyncCandidates()) {
+        val republishing = settings.getByPrefix("sync_resource_republish:")
+        val uploadStampKey = "sync_resource_upload_stamp:$user"
+        val uploadStamp = chat.resourceUploadStamp()
+        if (repairingMessages.isEmpty() && queued.isEmpty() && republishing.isEmpty() &&
+            settings.getValue(uploadStampKey) == uploadStamp) {
+            return
+        }
+        var queuedAny = false
+        for (candidate in chat.getResourceSyncCandidates(user, repairingMessages.toList())) {
             val repairing = candidate.uuid in repairingMessages
-            if (candidate.id.startsWith("cloud:") && !republish && !repairing) continue
-            val marker = "sync_resource_source:${candidate.uuid}"
             val failureMarker = "sync_resource_failed:${candidate.uuid}"
             val candidateRevision = "$user:${candidate.storageFingerprint}"
-            if (!repairing && (uploaded[marker] == candidateRevision || failures[failureMarker] == candidateRevision ||
-                    queued["sync_resource_queued:${candidate.uuid}"]?.let { syncJson.decodeFromString<SyncQueuedResource>(it).revision } == candidateRevision)) continue
+            // 排队回执含分块清单，仍由原序列化器读取，兼容没有 JSON 扩展的 SQLite。
+            if (!repairing && queued["sync_resource_queued:${candidate.uuid}"]?.let {
+                    syncJson.decodeFromString<SyncQueuedResource>(it).revision
+                } == candidateRevision) continue
             val message = chat.getMessageByUuid(candidate.uuid)?.takeUnless { it.deleted } ?: continue
             val revision = "$user:${message.storageFingerprint}"
             val needsTransfer = needsArchive(message) || mediaItems(message).isNotEmpty()
+            // 纯文字云端消息无需封存空回执；文字本身由普通同步负责。
+            if (!needsTransfer && candidate.id.startsWith("cloud:") && !repairing) continue
             if (needsTransfer && transferred >= 5) { moreWork = true; return }
             val session = chat.getStoredSession(message.sessionId)?.takeUnless { it.deleted } ?: continue
             queuedAttachments.clear()
@@ -96,21 +135,25 @@ internal class SyncResourceSynchronizer(
             catch (error: SyncHttpException) {
                 if (error.statusCode in setOf(401, 408, 409, 429) || error.statusCode >= 500) throw error
                 settings.insertSetting(SystemSettingEntity("sync_rejected:messages:${message.uuid}", error.serverCode?.takeIf { it.matches(Regex("[A-Z_]{1,64}")) } ?: "RESOURCE_UPLOAD_FAILED"))
-                settings.insertSetting(SystemSettingEntity(failureMarker, revision)); continue
+                settings.insertSetting(SystemSettingEntity(failureMarker, revision)); queuedAny = true; continue
             }
             catch (_: IllegalArgumentException) {
                 settings.insertSetting(SystemSettingEntity("sync_rejected:messages:${message.uuid}", "RESOURCE_VALIDATION_FAILED"))
-                settings.insertSetting(SystemSettingEntity(failureMarker, revision)); continue
+                settings.insertSetting(SystemSettingEntity(failureMarker, revision)); queuedAny = true; continue
             }
             // 只记录“已排队”。引用确认前保留密文，进程退出后仍可修复过期 fileId。
             if (chat.getMessageByUuid(message.uuid)?.storageFingerprint == message.storageFingerprint) {
                 settings.insertSetting(SystemSettingEntity("sync_resource_queued:${message.uuid}", syncJson.encodeToString(
                     SyncQueuedResource.serializer(), SyncQueuedResource(revision, queuedAttachments.toMap(), retiringAttachments.toList()))))
+                queuedAny = true
                 moreWork = true
             }
             if (needsTransfer) transferred++
         }
-        settings.deleteSetting("sync_resource_republish")
+        if (republishing.isNotEmpty()) settings.deleteByPrefix("sync_resource_republish:")
+        if (!moreWork && !queuedAny && queued.isEmpty() && repairingMessages.isEmpty() && chat.resourceUploadStamp() == uploadStamp) {
+            settings.insertSetting(SystemSettingEntity(uploadStampKey, uploadStamp))
+        }
     }
 
     private suspend fun unlock() {
@@ -120,7 +163,7 @@ internal class SyncResourceSynchronizer(
         historyDek = SyncCrypto.decodeCanonicalBase64(recovered.dek).also { require(it.size == 32) }
         // 已拿到历史密钥就清理旧配置缺失提示；后面的暂时限流不能继续显示“未配置主密钥”。
         settings.deleteSetting("sync_rejected:services:resources")
-        chunkBytes = api.fileChunkBytes()
+        chunkBytes = recovered.fileLimitBytes?.takeIf { it > 0 }?.coerceAtMost(CHUNK_BYTES) ?: 0L
     }
 
     /**
@@ -131,7 +174,6 @@ internal class SyncResourceSynchronizer(
     suspend fun prepareSubmission(uuids: List<String>, required: String): Pair<Set<String>, List<String>> {
         val ready = linkedSetOf<String>()
         val attachments = mutableListOf<String>()
-        var unlocked = false
         for (uuid in uuids) {
             val message = chat.getMessageByUuid(uuid)?.takeUnless { it.deleted } ?: continue
             val session = chat.getStoredSession(message.sessionId)?.takeUnless { it.deleted } ?: continue
@@ -141,7 +183,7 @@ internal class SyncResourceSynchronizer(
             // 已确认的不重传；仅排队未确认的本轮问题要重新确认文件仍就绪（排队可能跨过服务端未引用文件的回收期）。
             if (!(needsArchive(message) || mediaItems(message).isNotEmpty()) || confirmed || queued && uuid != required) { ready += uuid; continue }
             try {
-                if (!unlocked) { unlock(); unlocked = true }
+                ensureUnlocked()
                 queuedAttachments.clear(); retiringAttachments.clear()
                 uploadMessage(message, session)
             } catch (cancelled: CancellationException) { throw cancelled
@@ -342,7 +384,29 @@ internal class SyncResourceSynchronizer(
         message.executionTrace.any { it is ExecutionTraceEvent.Tool || it is ExecutionTraceEvent.UserMessageBoundary } || !message.webSearchResults.isNullOrEmpty() ||
         message.contextCompressionState != null || SyncPayloadMapper.message(message, "00000000-0000-4000-8000-000000000000").payload.toString().toByteArray().size > 64 * 1024
 
+    /** 只认同一工具对象明确声明的未截断结果；同一路径有歧义时仍保存完整文件。 */
+    private fun toolResultAvailability(entries: List<AgentEntryEntity>): Map<String, Boolean> {
+        val inline = linkedMapOf<String, Boolean>()
+        fun collect(element: JsonElement) {
+            when (element) {
+                is JsonObject -> {
+                    val path = (element["fullResultPath"] as? JsonPrimitive)?.contentOrNull
+                    if (path != null) inline[path] = inline[path] != false && (element["truncated"] as? JsonPrimitive)?.booleanOrNull == false
+                    element.values.forEach(::collect)
+                }
+                is JsonArray -> element.forEach(::collect)
+                else -> Unit
+            }
+        }
+        for (entry in entries) if ("fullResultPath" in entry.payloadJson) {
+            runCatching { syncJson.parseToJsonElement(entry.payloadJson) }.getOrNull()?.let(::collect)
+        }
+        return inline
+    }
+
     private suspend fun uploadArchive(message: MessageEntity, session: ChatSessionEntity) {
+        // encryptResult 不是挂起函数，归档和工具输出加密前先取得历史密钥。
+        ensureUnlocked()
         // 完整历史归档保留用户可见文字、思考、搜索结果和工具轨迹。附件单独传，不能把设备路径复制到云端。
         val archived = message.toMessage().copy(id = message.uuid, conversationId = session.uuid, attachments = emptyList(),
             imageUrls = null, parts = emptyList(),
@@ -351,26 +415,11 @@ internal class SyncResourceSynchronizer(
             contextUsageSnapshot = message.contextUsageSnapshot?.copy(messageId = message.uuid))
         val run = db.agentDao().getRunByVisibleMessage(message.id)
         val entries = run?.let { db.agentDao().getEntries(it.id) }.orEmpty()
-        val results = linkedMapOf<String, File>()
-        fun collectResults(element: JsonElement) {
-            when (element) {
-                is JsonObject -> {
-                    // 仅同步发生过截断的工具结果文件；未截断结果已在 AgentEntryEntity.payloadJson 内完整随历史归档同步。
-                    if (element["truncated"]?.jsonPrimitive?.booleanOrNull != false) {
-                        element["fullResultPath"]?.jsonPrimitive?.contentOrNull?.let { path ->
-                            val file = safeResultFile(path)
-                            if (file.isFile && file.length() > 0) results[path] = file
-                        }
-                    }
-                    element.values.forEach(::collectResults)
-                }
-                is JsonArray -> element.forEach(::collectResults)
-                else -> Unit
-            }
-        }
-        entries.forEach { runCatching { syncJson.parseToJsonElement(it.payloadJson) }.getOrNull()?.let(::collectResults) }
         // 工具完整输出单独流式加密和分块，不能因输出超过几 MB 就悄悄丢掉，也不把整个文件读入内存。
-        for ((path, local) in results) {
+        for ((path, inline) in toolResultAvailability(entries)) {
+            if (inline) continue
+            val local = safeResultFile(path)
+            if (!local.isFile || local.length() == 0L) continue
             // AAD 绑定消息身份，临时密文文件名也必须带消息 UUID，不能被另一条消息误用。
             val encrypted = File(root, "tool-${message.uuid}-${hashBytes(path.toByteArray())}-${syncFileHash(local)}.enc")
             if (!encrypted.isFile) encryptResult(local, encrypted, session.uuid, message.uuid, path)
@@ -385,18 +434,23 @@ internal class SyncResourceSynchronizer(
                 })
             retireResources(message.uuid, "tool_result", version, "resultPath", path)
         }
+        // 回放通过 entry.requestId 查找来源模型和停止原因。仅携带请求记录，不同步请求快照；
+        // 含凭据或经清洗会改变来源的地址留空，不能把清洗后的另一地址误判为同源。
+        val requests = run?.let { db.agentDao().getRequests(it.id) }.orEmpty().map { request ->
+            val endpoint = request.endpoint?.takeIf { '?' !in it && syncSafeEndpoint(it) == it }
+            request.copy(endpoint = endpoint)
+        }
         val history = SyncHistoryArchive(archived, run?.copy(sessionId = session.uuid, visibleAssistantMessageId = message.uuid,
             userMessageId = chat.resolveMessageSyncUuid(run.userMessageId),
-            requestSnapshotJson = null), entries)
+            requestSnapshotJson = null), entries, requests = requests)
         queueHistoryArchive(message, session, history, "message_archive")
     }
 
     /** 摘要不是某条回复的正文，单独补传；云端归档先到或本机清数据后仍能恢复同一活动窗口。 */
     private suspend fun uploadCompactions() {
         var uploaded = 0
-        for (checkpoint in db.agentDao().getSyncableCompactions()) {
+        for (checkpoint in db.agentDao().getPendingCompactions(user)) {
             val marker = "sync_compaction_uploaded:$user:${checkpoint.id}"
-            if (settings.getValue(marker) != null) continue
             if (uploaded >= 5) { moreWork = true; break }
             val session = chat.getStoredSession(checkpoint.sessionId)?.takeUnless { it.deleted } ?: continue
             val anchor = chat.getCompactionSyncAnchor(session.id, checkpoint.createdAt) ?: continue
@@ -429,6 +483,7 @@ internal class SyncResourceSynchronizer(
     /** 普通历史和摘要共享传输容器；role 分组隔离，摘要永远不会退休或覆盖正文归档。 */
     private suspend fun queueHistoryArchive(message: MessageEntity, session: ChatSessionEntity, history: SyncHistoryArchive,
         role: String, compactionId: String? = null) {
+        ensureUnlocked(forUpload = true)
         val json = syncJson.encodeToString(SyncHistoryArchive.serializer(), history)
         val digest = hashBytes(json.toByteArray())
         val archivePrefix = compactionId?.let { "compaction-${hashBytes(it.toByteArray())}" } ?: "out-${message.uuid}"
@@ -461,15 +516,13 @@ internal class SyncResourceSynchronizer(
     }
 
     private suspend fun retireResources(message: String, role: String, version: String, groupField: String? = null, groupValue: String? = null) {
-        for (row in settings.getByPrefix("sync_resource_meta:")) {
+        for (row in db.syncAttachmentDao().getActiveMetadata(message)) {
             val metadata = syncJson.parseToJsonElement(row.value).jsonObject
             val previous = metadata["resourceVersion"]?.jsonPrimitive?.contentOrNull
             if (metadata["messageId"]?.jsonPrimitive?.contentOrNull == message && metadata["role"]?.jsonPrimitive?.contentOrNull == role &&
                 (groupField == null || metadata[groupField]?.jsonPrimitive?.contentOrNull == groupValue) && previous != version) {
-                db.syncAttachmentDao().get(row.key.substringAfter(':'))?.takeUnless { it.deleted }?.let {
-                    // 旧引用保留到新资源获确认，避免共享文件先失去最后一个引用。
-                    retiringAttachments += it.id
-                }
+                // 此处只登记旧 ID；新版本获确认后仍会在事务内复查，避免提前删除共享引用。
+                retiringAttachments += row.key.substringAfter(':')
             }
         }
     }
@@ -507,6 +560,7 @@ internal class SyncResourceSynchronizer(
     }
 
     private suspend fun uploadChunks(local: File, mime: String): List<SyncFileInfo> {
+        ensureUnlocked(forUpload = true)
         if (local.length() == 0L) return emptyList()
         if (local.length() <= chunkBytes) return listOf(uploadFile(local, mime))
         val result = mutableListOf<SyncFileInfo>()
@@ -569,6 +623,23 @@ internal class SyncResourceSynchronizer(
         } catch (_: java.io.IOException) { null } catch (_: SecurityException) { null }
     }
 
+    /**
+     * 本机完整原件不允许被普通归档覆盖，确认后也无需再下载刚清掉的加密块。
+     * 指纹和全部分块的本账号上传回执必须同时匹配；云任务归档及其他设备的占位仍走解密交接。
+     */
+    private suspend fun isConfirmedLocalArchive(
+        message: MessageEntity,
+        parts: List<Pair<SyncAttachmentEntity, JsonObject>>,
+    ): Boolean {
+        if (message.id.startsWith("cloud:") || parts.any { "origin" in it.second }) return false
+        if (settings.getValue("sync_resource_source:${message.uuid}") != "$user:${message.storageFingerprint}") return false
+        return parts.all { (row, _) ->
+            val raw = settings.getValue("sync_file_uploaded:$user:${row.sha256}") ?: return@all false
+            val info = runCatching { syncJson.decodeFromString<SyncUploadedFile>(raw).info }.getOrNull()
+            info != null && info.sha256 == row.sha256 && info.size == row.size && info.fileId == row.fileId
+        }
+    }
+
     private suspend fun restoreAttachments() {
         // 归档重建会给旧附件发墓碑，旧 ID 的失败提示随之失效。
         // 统一清理也覆盖升级前留下的记录；仍存活的失败附件必须保留，不能假报成功。
@@ -584,250 +655,378 @@ internal class SyncResourceSynchronizer(
         // 上一轮已全部落地且附件表没有任何变化：不必再把几千条元数据逐条查表、解析一遍。
         val stampKey = "sync_resource_restore_stamp:$user"
         val stamp = "$RESOURCE_RESTORE_VERSION:" + db.syncAttachmentDao().stamp()
-        if (cleared == 0 && settings.getValue(stampKey) == stamp) return
-        var allSettled = true
-        val records = settings.getByPrefix("sync_resource_meta:").mapNotNull { row ->
-            val id = row.key.substringAfter(':')
-            val attachment = db.syncAttachmentDao().get(id)?.takeIf { !it.deleted && it.syncStatus == SyncStatus.SYNCED } ?: return@mapNotNull null
-            val payload = runCatching { syncJson.parseToJsonElement(row.value).jsonObject }.getOrNull() ?: return@mapNotNull null
-            attachment to payload
+        if (cleared == 0) {
+            val previous = settings.getValue(stampKey)
+            if (previous == stamp) return
+            // 附件可能先于消息到达。只查上次缺失的父消息，不扫描所有归档，也不写已接收标记。
+            if (previous != null && previous.startsWith("$stamp|") &&
+                previous.substringAfter('|').split(',').none { chat.getMessageIdByUuid(it) != null }) return
         }
+        val missingParents = mutableListOf<String>()
+        var allSettled = true
+        var localArchives = 0
+        val scanStarted = System.nanoTime()
+        // 先用轻量列按旧顺序归组。每轮下载额度有限，已完成或本轮排不到的组不必解析整份 JSON。
+        val indexByMessage = db.syncAttachmentDao().getRestoreIndex().groupBy { it.messageId }
+        // 一轮只访问每个消息组一次。按前缀分批读取标记，避免每条消息单独进出 Room 三次。
+        val failed = settings.getByPrefix("sync_resource_receive_failed:").associate { it.key to it.value }
+        val received = settings.getByPrefix("sync_resource_received:").associate { it.key to it.value }
+        val restoredVersions = settings.getByPrefix("sync_resource_restored:").associate { it.key to it.value }
+        var scanNanos = System.nanoTime() - scanStarted
         // 全部已落地时不发变更通知：否则每轮同步都让界面重读当前会话。
         var touched = cleared > 0
-        for ((messageId, entries) in records.groupBy { it.first.messageId }) {
-            // 恢复不降速，只是分批：每批之间放开同步锁并立刻续传，下一轮开头会先上传这期间的本地修改。
-            if (downloads >= RESTORE_DOWNLOADS_PER_RUN) { moreWork = true; break }
-            val failureMarker = "sync_resource_receive_failed:$messageId"
-            // 同一组资源已完整落地就不再每轮重读整行、重算哈希、重解密改写（几百条消息时每轮二十多秒、上百 MB 垃圾）。
-            val receivedMarker = "sync_resource_received:$messageId"
-            // 旧版本只保存笼统的下载失败，升级后重查一次并记录真实错误码；
-            // 同一版本仍然只尝试一次永久错误，不能让坏附件无限请求服务器。
-            val version = "$RESOURCE_RESTORE_VERSION:" + entries.joinToString { "${it.first.id}:${it.first.updatedAt}" }
-            if (settings.getValue(failureMarker) == version) continue
-            // 归档标记被旧版本改写过（非第 4 版）时仍要重新应用。
-            if (settings.getValue(receivedMarker) == "$user:$version" &&
-                settings.getValue("sync_resource_restored:$messageId")?.startsWith("4:") != false) continue
-            val message = chat.getMessageByUuid(messageId)?.takeUnless { it.deleted }
-            if (message == null) { allSettled = false; continue }
+        // 先按版本跳过已接收或已永久失败的消息，不能为它们预取。旧版归档仍需重新核对。
+        val pending = indexByMessage.mapNotNull { (messageId, entries) ->
+            val version = "$RESOURCE_RESTORE_VERSION:" + entries.joinToString { "${it.id}:${it.updatedAt}" }
+            if (failed["sync_resource_receive_failed:$messageId"] == version) return@mapNotNull null
+            if (received["sync_resource_received:$messageId"] == "$user:$version" &&
+                restoredVersions["sync_resource_restored:$messageId"]?.startsWith("4:") != false) return@mapNotNull null
+            messageId to version
+        }
+        var records = emptyMap<String, List<Pair<SyncAttachmentEntity, JsonObject>>>()
+        var errors = emptyMap<String, Exception>()
+        for ((index, group) in pending.withIndex()) {
+            val (messageId, version) = group
+            if (index % RESTORE_DOWNLOADS_PER_RUN == 0) {
+                val window = pending.subList(index, minOf(index + RESTORE_DOWNLOADS_PER_RUN, pending.size))
+                val started = System.nanoTime()
+                val expected = window.flatMap { indexByMessage.getValue(it.first) }
+                val malformed = mutableMapOf<String, Exception>()
+                val loaded = loadRestoreWindow(expected, malformed)
+                if (loaded == null) {
+                    moreWork = true
+                    allSettled = false
+                    break
+                }
+                records = loaded
+                scanNanos += System.nanoTime() - started
+                errors = malformed + prefetchSingles(window.map { it.first }.filterNot { it in malformed }, records, restoredVersions)
+            }
+            val message = chat.getMessageByUuid(messageId)
+            if (message == null) {
+                // 只为少量迟到消息保存等待清单。超出一页或标识不合法时仍走完整核对。
+                if (missingParents.size < RESTORE_PAGE_SIZE && isCanonicalUuid(messageId)) missingParents += messageId
+                else allSettled = false
+                continue
+            }
+            if (message.deleted) { allSettled = false; continue }
             touched = true
-            // 归档因本机活跃 Run 等原因这轮没能落地时不记完成，下一轮继续尝试。
-            var settled = true
             try {
-            // 摘要附件与消息归档独立恢复：不覆盖消息，不要求对应云端 Run 已下载。
-            val compactionArchives = entries.filter { it.second["role"]?.jsonPrimitive?.contentOrNull == "context_compaction" &&
-                it.second["keyVersion"]?.jsonPrimitive?.longOrNull == 1L }
-                .groupBy { it.second["resourceVersion"] }.values
-            for (parts in compactionArchives) {
-                val metadata = parts.first().second
-                val count = metadata["chunkCount"]?.jsonPrimitive?.intOrNull ?: continue
-                if (parts.size != count || parts.map { it.second["chunkIndex"]?.jsonPrimitive?.intOrNull }.sortedBy { it ?: -1 } != parts.indices.toList()) continue
-                val digest = metadata.getValue("resourceDigest").jsonPrimitive.content
-                val marker = "sync_compaction_restored:$user:$digest"
-                if (settings.getValue(marker) != null) continue
-                require(parts.all { it.second["resourceDigest"] == metadata["resourceDigest"] && it.second["compactionId"] == metadata["compactionId"] })
-                val history = readArchive(parts, messageId, digest)
-                require(history.message.id == messageId && history.message.conversationId == entries.first().first.sessionId)
-                db.withTransaction {
-                    val current = chat.getMessageByUuid(messageId)?.takeUnless { it.deleted } ?: return@withTransaction
-                    val session = chat.getStoredSession(current.sessionId)?.takeUnless { it.deleted } ?: return@withTransaction
-                    require(history.compactions.size == 1)
-                    val checkpoint = history.compactions.single()
-                    require(checkpoint.id == metadata["compactionId"]?.jsonPrimitive?.content && checkpoint.sessionId == session.uuid &&
-                        checkpoint.status == "COMPLETED" && checkpoint.summary.isNotBlank())
-                    suspend fun reference(id: String): String = if (id.startsWith("cloud:")) chat.resolveLocalMessageReference(id) else id
-                    val saved = syncJson.parseToJsonElement(checkpoint.retainedTailJson).jsonObject
-                    val mapped = saved.toMutableMap()
-                    for (key in listOf("source_prefix_ids", "retained_ids")) (saved[key] as? JsonArray)?.let { ids ->
-                        mapped[key] = JsonArray(ids.map { JsonPrimitive(reference(it.jsonPrimitive.content)) })
-                    }
-                    db.agentDao().insertSyncedCompaction(checkpoint.copy(sessionId = session.id,
-                        summarizedThroughItemId = reference(checkpoint.summarizedThroughItemId), prefixFingerprint = "",
-                        retainedTailJson = JsonObject(mapped).toString()))
-                    val uploadMarker = "sync_compaction_uploaded:$user:${checkpoint.id}"
-                    if (settings.getValue(uploadMarker) == null) settings.insertSetting(SystemSettingEntity(uploadMarker, "received"))
-                    settings.insertSetting(SystemSettingEntity(marker, "true"))
-                }
-                if (settings.getValue(marker) == null) settled = false
-                else deleteConfirmedAttachmentFiles(parts.map { it.first.id })
-            }
-            val archives = entries.filter { it.second["role"]?.jsonPrimitive?.contentOrNull == "message_archive" &&
-                it.second["keyVersion"]?.jsonPrimitive?.longOrNull == 1L }
-                .groupBy { it.second["resourceVersion"] ?: it.second["resourceDigest"] }.values
-                .filter { group -> group.size == group.first().second["chunkCount"]?.jsonPrimitive?.intOrNull &&
-                    group.map { it.second["chunkIndex"]?.jsonPrimitive?.intOrNull }.sortedBy { it ?: -1 } == group.indices.toList() }
-                .maxByOrNull { group -> group.maxOf { it.first.updatedAt } }.orEmpty()
-            val count = archives.firstOrNull()?.second?.get("chunkCount")?.jsonPrimitive?.intOrNull
-            if (count != null && archives.size == count && archives.map { it.second["resourceDigest"] }.distinct().size == 1) {
-                val digest = archives.first().second.getValue("resourceDigest").jsonPrimitive.content
-                val marker = "sync_resource_restored:$messageId"
-                // 第 4 版允许真实 CLOUD Run 交接，并保留其账号、游标和 generation。
-                val restoredRevision = "4:$digest"
-                if (settings.getValue(marker) != restoredRevision) {
-                    val history = readArchive(archives, messageId, digest)
-                    val restored = com.android.everytalk.data.agent.AgentRunStore(db.agentDao())
-                        .repairArchivedExecution(history.message, history.entries)
-                    require(restored.id == messageId && restored.conversationId == entries.first().first.sessionId)
-                    history.resultFiles.forEach { (path, encoded) ->
-                        val target = safeResultFile(path)
-                        val bytes = SyncCrypto.decodeCanonicalBase64(encoded)
-                        require(bytes.size <= 8 * 1024 * 1024)
-                        target.parentFile?.mkdirs()
-                        val temporary = File(target.parentFile, target.name + ".sync-part")
-                        temporary.writeBytes(bytes)
-                        java.nio.file.Files.move(temporary.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                    }
-                    db.withTransaction {
-                        val current = chat.getMessageByUuid(messageId)?.takeUnless { it.deleted } ?: return@withTransaction
-                        // 手机生成的本机原件不被覆盖；云端执行的权威归档可恢复原设备占位，但绝不覆盖本机活跃 Run。
-                        val localRun = db.agentDao().getRunByVisibleMessage(current.id)
-                        val cloudOrigin = archives.all { it.second["origin"]?.jsonPrimitive?.contentOrNull == "cloud_agent" }
-                        val cloudOwned = cloudOrigin && when {
-                            localRun == null -> true
-                            localRun.executionOwner == "CLOUD" -> localRun.cloudAccountId == user &&
-                                localRun.cloudRunId == history.run?.id && localRun.id == history.run?.id
-                            else -> localRun.terminalReason == "SYNC_HISTORY_ONLY"
-                        }
-                        // cloud: 只是本机占位命名，不能绕过云任务的账号/run 校验或覆盖真实本机 Run。
-                        val canRestore = cloudOwned || !cloudOrigin && current.id.startsWith("cloud:") &&
-                            (localRun == null || localRun.terminalReason == "SYNC_HISTORY_ONLY")
-                        if (canRestore) {
-                            val next = restored.copy(id = current.id, conversationId = current.sessionId, attachments = current.attachments,
-                                contextUsageSnapshot = restored.contextUsageSnapshot?.copy(messageId = current.id),
-                                executionTrace = restored.executionTrace.map { event -> if (event is ExecutionTraceEvent.UserMessageBoundary)
-                                    event.copy(messageId = chat.resolveLocalMessageReference(event.messageId)) else event })
-                            val entity = next.toEntity(current.sessionId).copy(uuid = current.uuid, updatedAt = current.updatedAt,
-                                everSynced = true, syncStatus = SyncStatus.SYNCED)
-                            chat.writeMessages(listOf(entity))
-                            if (cloudOwned) settings.insertSetting(SystemSettingEntity("sync_resource_source:$messageId", "$user:${entity.storageFingerprint}"))
-                            history.run?.let { archivedRun ->
-                                if (cloudOrigin) require(archivedRun.status in setOf("COMPLETED", "FAILED", "CANCELLED"))
-                                val mapped = archivedRun.copy(sessionId = current.sessionId, visibleAssistantMessageId = current.id,
-                                    userMessageId = chat.resolveLocalMessageReference(archivedRun.userMessageId),
-                                    requestSnapshotJson = null, status = if (archivedRun.status in setOf("COMPLETED", "FAILED", "CANCELLED")) archivedRun.status else "CANCELLED",
-                                    terminalReason = "SYNC_HISTORY_ONLY", loopState = "COMPLETED")
-                                val run = if (cloudOwned && localRun?.executionOwner == "CLOUD") localRun.copy(
-                                    status = mapped.status, updatedAt = mapped.updatedAt, userMessageId = mapped.userMessageId,
-                                    terminalReason = "SYNC_HISTORY_ONLY", loopState = mapped.status,
-                                ) else mapped
-                                db.agentDao().upsertRun(run)
-                                history.requests.forEach { request -> require(request.runId == run.id); db.agentDao().upsertRequest(request) }
-                                history.entries.forEach { entry -> require(entry.runId == run.id); db.agentDao().upsertEntry(entry) }
-                                if (run.executionOwner == "CLOUD") db.agentDao().deleteRunSnapshotChunks(run.id)
-                            }
-                            for (checkpoint in history.compactions) {
-                                require(checkpoint.sessionId == history.message.conversationId && checkpoint.status == "COMPLETED" && checkpoint.summary.isNotBlank())
-                                suspend fun reference(id: String) = if (id.startsWith("cloud:")) chat.resolveLocalMessageReference(id) else id
-                                val saved = syncJson.parseToJsonElement(checkpoint.retainedTailJson).jsonObject
-                                val mapped = saved.toMutableMap()
-                                for (key in listOf("source_prefix_ids", "retained_ids")) (saved[key] as? JsonArray)?.let { ids ->
-                                    mapped[key] = JsonArray(ids.map { JsonPrimitive(reference(it.jsonPrimitive.content)) })
-                                }
-                                db.agentDao().insertSyncedCompaction(checkpoint.copy(sessionId = current.sessionId,
-                                    summarizedThroughItemId = reference(checkpoint.summarizedThroughItemId), prefixFingerprint = "", retainedTailJson = JsonObject(mapped).toString()))
-                                val uploadMarker = "sync_compaction_uploaded:$user:${checkpoint.id}"
-                                if (settings.getValue(uploadMarker) == null) settings.insertSetting(SystemSettingEntity(uploadMarker, "received"))
-                            }
-                            chat.deleteDrafts(current.sessionId, listOf(current.id))
-                            settings.insertSetting(SystemSettingEntity(marker, restoredRevision))
-                        }
-                    }
-                }
-                // 先提交完整历史再清密文。重启可重复清理，绝不在仅收到 terminal/简版消息时回收。
-                val archived = db.agentDao().getRunByVisibleMessage(message.id)
-                if (archived?.executionOwner == "CLOUD" && archived.cloudAccountId == user &&
-                    archived.terminalReason == "SYNC_HISTORY_ONLY" && settings.getValue(marker) == restoredRevision) {
-                    com.android.everytalk.data.computer.ComputerCredentialStore(context).deleteCloudAgentInput(user, archived.id)
-                }
-                if (settings.getValue(marker) != restoredRevision) settled = false
-                else deleteConfirmedAttachmentFiles(archives.map { it.first.id })
-            }
-            val toolFiles = entries.filter { it.second["role"]?.jsonPrimitive?.contentOrNull == "tool_result" }
-                .groupBy { it.second.getValue("resultPath").jsonPrimitive.content }
-            val existingEntries = if (toolFiles.isNotEmpty()) {
-                db.agentDao().getRunByVisibleMessage(message.id)?.let { db.agentDao().getEntries(it.id) }.orEmpty()
-            } else emptyList()
-            for ((path, parts) in toolFiles) {
-                val metadata = parts.maxBy { it.first.updatedAt }.second
-                val chosen = parts.filter { it.second["originalDigest"] == metadata["originalDigest"] && it.second["resourceVersion"] == metadata["resourceVersion"] }.sortedBy { it.second.getValue("chunkIndex").jsonPrimitive.int }
-                if (chosen.size != metadata.getValue("chunkCount").jsonPrimitive.int) continue
-                // 旧版曾将未截断的短工具结果也作为独立附件上传；正文已在 agent_entries 内时跳过下载和落盘。
-                if (existingEntries.any { it.payloadJson.contains(path) && it.payloadJson.contains("\"truncated\":false") }) {
-                    deleteConfirmedAttachmentFiles(chosen.map { it.first.id })
-                    continue
-                }
-                val target = safeResultFile(path)
-                val digest = metadata.getValue("originalDigest").jsonPrimitive.content
-                if (!target.isFile || target.length() == 0L) {
-                    val encrypted = assemble(chosen.map { (record, _) -> SyncFileInfo(requireNotNull(record.fileId), record.size, record.sha256, record.mime) },
-                        metadata.getValue("originalSize").jsonPrimitive.long, digest)
-                    decryptResult(encrypted, target, entries.first().first.sessionId, messageId, path)
-                }
-                // 工具结果已解密落盘到 agent_tool_results，立即删除拼接密文与加密分块，避免同一工具结果在本地保存三份。
-                File(root, "assembled-$digest").delete()
-                deleteConfirmedAttachmentFiles(chosen.map { it.first.id })
-            }
-            val media = entries.filter { it.second["role"]?.jsonPrimitive?.contentOrNull in setOf(null, "media") && it.first.fileId != null }
-                .groupBy { it.second["mediaId"]?.jsonPrimitive?.contentOrNull ?: it.first.id }
-            // 只有原机已持有全部可读原件时才跳过下载；缺一项仍走主线的补齐与缓存迁移。
-            if (media.isNotEmpty() && !hasReadableMedia(message, media.keys)) {
-                val groups = media.values
-                val items = groups.sortedBy { it.first().first.position }.mapNotNull { parts ->
-                    val restored = restoreMedia(parts) ?: return@mapNotNull null
-                    if (parts.any { it.second["chunkCount"] != null }) deleteConfirmedAttachmentFiles(parts.map { it.first.id })
-                    restored
-                }
-                if (items.size != groups.size) settled = false
-                else db.withTransaction {
-                    val current = chat.getMessageByUuid(messageId)?.takeUnless { it.deleted } ?: return@withTransaction
-                    // 保留原机路径和保存回执；补齐缺失项，替换已失效或旧版不可共享的缓存路径。
-                    val next = if (current.id.startsWith("cloud:")) items else {
-                        val readable = readableAttachments(current)
-                        readable + items.filter { item -> readable.none { it.id == item.id } }
-                    }
-                    if (current.attachments != next) {
-                        val restored = current.toMessage().copy(attachments = next).toEntity(current.sessionId).copy(
-                            uuid = current.uuid, updatedAt = current.updatedAt, syncStatus = current.syncStatus, everSynced = current.everSynced)
-                        chat.writeMessages(listOf(restored))
-                        // 这里只换成本机可读路径，不代表内容改变；已确认版本跟随新指纹，避免无意义回传。
-                        val sourceKey = "sync_resource_source:$messageId"
-                        if (settings.getValue(sourceKey) == "$user:${current.storageFingerprint}") {
-                            settings.insertSetting(SystemSettingEntity(sourceKey, "$user:${restored.storageFingerprint}"))
-                        }
-                    }
-                }
-            }
-            chat.getMessageByUuid(messageId)?.let { current ->
-                if (current.id.startsWith("cloud:")) settings.insertSetting(SystemSettingEntity("sync_resource_source:$messageId", "$user:${current.storageFingerprint}"))
-            }
-            settings.deleteSetting("sync_rejected:attachments:${entries.first().first.id}")
-            if (settled) settings.insertSetting(SystemSettingEntity(receivedMarker, "$user:$version")) else allSettled = false
+                // 预取失败只归到对应文件；成功仍走正常的缓存校验、解密和事务写入。
+                errors[messageId]?.let { throw it }
+                val entries = records.getValue(messageId)
+                // 分阶段恢复，避免一个巨型挂起函数生成超长 DEX 跳转。某一步未就绪仍要补其余资源。
+                val summariesReady = restoreCompactions(messageId, entries)
+                val archive = restoreMessageArchive(message, entries)
+                if (archive == ArchiveState.ORIGINAL) localArchives++
+                val mediaReady = restoreMessageFiles(message, entries)
+                settings.deleteSetting("sync_rejected:attachments:${entries.first().first.id}")
+                if (summariesReady && archive != ArchiveState.PENDING && mediaReady) {
+                    settings.insertSetting(SystemSettingEntity("sync_resource_received:$messageId", "$user:$version"))
+                } else allSettled = false
+            } catch (_: RestoreBatchFull) {
+                // 正常分轮，当前组没有写入完成或失败标记，下一轮从校验通过的分块继续。
+                moreWork = true
+                allSettled = false
+                break
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: SyncHttpException) {
-                if (error.statusCode in setOf(401, 408, 409, 429) || error.statusCode >= 500) throw error
-                // 只记录受限字符的错误码与状态，绝不输出文件地址、内容或认证信息。
-                val code = error.serverCode?.takeIf { it.matches(Regex("[A-Z_]{1,64}")) } ?: "RESOURCE_DOWNLOAD_FAILED"
-                syncDiagnostic("resource download http=${error.statusCode} code=$code")
-                settings.insertSetting(SystemSettingEntity("sync_rejected:attachments:${entries.first().first.id}", code))
-                settings.insertSetting(SystemSettingEntity(failureMarker, version))
-            } catch (_: java.security.GeneralSecurityException) {
-                settings.insertSetting(SystemSettingEntity("sync_rejected:attachments:${entries.first().first.id}", "RESOURCE_DECRYPTION_FAILED"))
-                settings.insertSetting(SystemSettingEntity(failureMarker, version))
-            } catch (_: IllegalArgumentException) {
-                settings.insertSetting(SystemSettingEntity("sync_rejected:attachments:${entries.first().first.id}", "RESOURCE_VALIDATION_FAILED"))
-                settings.insertSetting(SystemSettingEntity(failureMarker, version))
-            } catch (_: java.util.zip.ZipException) {
-                settings.insertSetting(SystemSettingEntity("sync_rejected:attachments:${entries.first().first.id}", "RESOURCE_VALIDATION_FAILED"))
-                settings.insertSetting(SystemSettingEntity(failureMarker, version))
-            } catch (error: java.io.IOException) {
-                // CipherInputStream 将 GCM 标签错误包在 IOException 中；损坏密文不能无限重试。
-                if (generateSequence<Throwable>(error) { it.cause }.any { it is java.security.GeneralSecurityException } || error is java.io.EOFException) {
-                    settings.insertSetting(SystemSettingEntity("sync_rejected:attachments:${entries.first().first.id}", "RESOURCE_DECRYPTION_FAILED"))
-                    settings.insertSetting(SystemSettingEntity(failureMarker, version))
-                } else throw error
+            catch (error: Exception) {
+                val code = permanentRestoreError(error)
+                settings.insertSetting(SystemSettingEntity("sync_rejected:attachments:${indexByMessage.getValue(messageId).first().id}", code))
+                settings.insertSetting(SystemSettingEntity("sync_resource_receive_failed:$messageId", version))
             }
         }
-        if (allSettled && !moreWork && "$RESOURCE_RESTORE_VERSION:" + db.syncAttachmentDao().stamp() == stamp) settings.insertSetting(SystemSettingEntity(stampKey, stamp))
+        syncDiagnostic("resources groups=${indexByMessage.size} originals=$localArchives downloads=${RESTORE_DOWNLOADS_PER_RUN - remainingDownloads} downloadMs=${downloadNanos / 1_000_000} scanMs=${scanNanos / 1_000_000} waitingParents=${missingParents.size} settled=${allSettled && missingParents.isEmpty()} more=$moreWork")
+        downloadNanos = 0
+        if (allSettled && !moreWork && "$RESOURCE_RESTORE_VERSION:" + db.syncAttachmentDao().stamp() == stamp) {
+            val snapshot = if (missingParents.isEmpty()) stamp else "$stamp|${missingParents.joinToString(",")}"
+            settings.insertSetting(SystemSettingEntity(stampKey, snapshot))
+        }
         if (touched) SyncLocalChanges.notifyChanged()
+    }
+
+    /**
+     * 每次只持有一页原始 JSON，仍按索引顺序拼回跨页消息。读取期间若行被撤销或改版，
+     * 返回 null 让下一轮重读；单条损坏记录只隔离所属消息，不能用剩余块伪造完整回执。
+     */
+    private suspend fun loadRestoreWindow(
+        expected: List<RestoreIndexEntry>, malformed: MutableMap<String, Exception>,
+    ): Map<String, List<Pair<SyncAttachmentEntity, JsonObject>>>? {
+        val groups = linkedMapOf<String, MutableList<Pair<SyncAttachmentEntity, JsonObject>>>()
+        for (batch in expected.chunked(RESTORE_PAGE_SIZE)) {
+            val rows = db.syncAttachmentDao().getRestoreBatch(batch.map { it.id }).associateBy { it.attachment.id }
+            for (item in batch) {
+                val (row, raw) = rows[item.id] ?: return null
+                if (row.messageId != item.messageId || row.updatedAt != item.updatedAt) return null
+                try {
+                    val payload = syncJson.parseToJsonElement(raw).jsonObject
+                    groups.getOrPut(item.messageId) { mutableListOf() }.add(row to payload)
+                } catch (error: IllegalArgumentException) { malformed[item.messageId] = error }
+            }
+        }
+        return groups
+    }
+
+    /**
+     * 只提前下载独立、完整、尚未落盘的单块。一次轻量查询排除本机原件和缺失的父消息；
+     * 多块、工具文件、摘要和旧格式仍由原流程判定。这里只写缓存，不并发占用解密内存或改数据库。
+     */
+    private suspend fun prefetchSingles(
+        ids: List<String>,
+        records: Map<String, List<Pair<SyncAttachmentEntity, JsonObject>>>,
+        restored: Map<String, String>,
+    ): Map<String, Exception> {
+        if (ids.size < 2 || remainingDownloads < 2) return emptyMap()
+        val candidates = linkedMapOf<String, SyncFileInfo>()
+        for (id in ids) {
+            // 多数归档还带工具附件。只预取其中唯一的单块归档，工具结果仍等账本落库后判定是否需要下载。
+            val group = records.getValue(id)
+            val (row, meta) = group.singleOrNull()
+                ?: group.singleOrNull { it.second["role"] == JsonPrimitive("message_archive") } ?: continue
+            if (row.fileId == null || !isCanonicalUuid(row.fileId) || row.size <= 0 || !row.sha256.matches(FILE_HASH)) continue
+            if (meta["chunkCount"] != JsonPrimitive(1) || meta["chunkIndex"] != JsonPrimitive(0)) continue
+            when (meta["role"]) {
+                JsonPrimitive("message_archive") -> {
+                    val digest = (meta["resourceDigest"] as? JsonPrimitive)?.contentOrNull ?: continue
+                    if (meta["keyVersion"] != JsonPrimitive(1) || !digest.matches(FILE_HASH) ||
+                        restored["sync_resource_restored:$id"] == "4:$digest") continue
+                }
+                JsonPrimitive("media") -> {
+                    if (meta["originalDigest"] != JsonPrimitive(row.sha256) || meta["originalSize"] != JsonPrimitive(row.size)) continue
+                    val directory = if (row.kind in setOf("image", "thumbnail", "audio")) root else File(context.filesDir, "sync-media/${root.name}")
+                    if (File(directory, "assembled-${row.sha256}").exists()) continue
+                }
+                else -> continue
+            }
+            if (!File(root, "${row.fileId}-${row.sha256}").exists()) candidates[id] = row.fileInfo()
+        }
+        if (candidates.size < 2) return emptyMap()
+        val active = chat.getCloudRestoreUuids(candidates.keys.toList()).toSet()
+        val files = candidates.filterKeys { it in active }.mapValues { (_, info) -> File(root, "${info.fileId}-${info.sha256}") }
+        // 相同文件只写一次。仅将实际发起的请求计入本轮预算，留给后续组的缓存不会占额度。
+        val missing = linkedMapOf<File, SyncFileInfo>()
+        for ((id, file) in files) {
+            missing.putIfAbsent(file, candidates.getValue(id))
+            if (missing.size == remainingDownloads) break
+        }
+        if (missing.size < 2) return emptyMap()
+        val failures = downloadMissing(missing, isolate = true)
+        return files.mapNotNull { (id, file) -> failures[file]?.let { id to it } }.toMap()
+    }
+
+    /** 只隔离当前版本无法恢复的坏附件。暂态错误原样抛出，交给同步调度重试。 */
+    private fun permanentRestoreError(error: Exception): String = when (error) {
+        is SyncHttpException -> {
+            if (error.statusCode in setOf(401, 408, 409, 429) || error.statusCode >= 500) throw error
+            // 只记录受限字符的错误码与状态，绝不输出文件地址、内容或认证信息。
+            val code = error.serverCode?.takeIf { it.matches(Regex("[A-Z_]{1,64}")) } ?: "RESOURCE_DOWNLOAD_FAILED"
+            syncDiagnostic("resource download http=${error.statusCode} code=$code")
+            code
+        }
+        is java.security.GeneralSecurityException, is java.io.EOFException -> "RESOURCE_DECRYPTION_FAILED"
+        is IllegalArgumentException, is java.util.zip.ZipException -> "RESOURCE_VALIDATION_FAILED"
+        // CipherInputStream 会把 GCM 标签错误包在 IOException 中。
+        is java.io.IOException -> if (generateSequence<Throwable>(error) { it.cause }.any { it is java.security.GeneralSecurityException }) {
+            "RESOURCE_DECRYPTION_FAILED"
+        } else throw error
+        else -> throw error
+    }
+
+    /** 摘要只在事务写入成功后清理分块，未就绪时留到下一轮。 */
+    private suspend fun restoreCompactions(messageId: String, entries: List<Pair<SyncAttachmentEntity, JsonObject>>): Boolean {
+        var settled = true
+        val compactionArchives = entries.filter { it.second["role"]?.jsonPrimitive?.contentOrNull == "context_compaction" &&
+            it.second["keyVersion"]?.jsonPrimitive?.longOrNull == 1L }
+            .groupBy { it.second["resourceVersion"] }.values
+        for (parts in compactionArchives) {
+            val metadata = parts.first().second
+            val count = metadata["chunkCount"]?.jsonPrimitive?.intOrNull ?: continue
+            if (parts.size != count || parts.map { it.second["chunkIndex"]?.jsonPrimitive?.intOrNull }.sortedBy { it ?: -1 } != parts.indices.toList()) continue
+            val digest = metadata.getValue("resourceDigest").jsonPrimitive.content
+            val marker = "sync_compaction_restored:$user:$digest"
+            if (settings.getValue(marker) != null) continue
+            require(parts.all { it.second["resourceDigest"] == metadata["resourceDigest"] && it.second["compactionId"] == metadata["compactionId"] })
+            val history = readArchive(parts, messageId, digest)
+            require(history.message.id == messageId && history.message.conversationId == entries.first().first.sessionId)
+            db.withTransaction {
+                val current = chat.getMessageByUuid(messageId)?.takeUnless { it.deleted } ?: return@withTransaction
+                val session = chat.getStoredSession(current.sessionId)?.takeUnless { it.deleted } ?: return@withTransaction
+                require(history.compactions.size == 1)
+                val checkpoint = history.compactions.single()
+                require(checkpoint.id == metadata["compactionId"]?.jsonPrimitive?.content && checkpoint.sessionId == session.uuid &&
+                    checkpoint.status == "COMPLETED" && checkpoint.summary.isNotBlank())
+                suspend fun reference(id: String): String = if (id.startsWith("cloud:")) chat.resolveLocalMessageReference(id) else id
+                val saved = syncJson.parseToJsonElement(checkpoint.retainedTailJson).jsonObject
+                val mapped = saved.toMutableMap()
+                for (key in listOf("source_prefix_ids", "retained_ids")) (saved[key] as? JsonArray)?.let { ids ->
+                    mapped[key] = JsonArray(ids.map { JsonPrimitive(reference(it.jsonPrimitive.content)) })
+                }
+                db.agentDao().insertSyncedCompaction(checkpoint.copy(sessionId = session.id,
+                    summarizedThroughItemId = reference(checkpoint.summarizedThroughItemId), prefixFingerprint = "",
+                    retainedTailJson = JsonObject(mapped).toString()))
+                val uploadMarker = "sync_compaction_uploaded:$user:${checkpoint.id}"
+                if (settings.getValue(uploadMarker) == null) settings.insertSetting(SystemSettingEntity(uploadMarker, "received"))
+                settings.insertSetting(SystemSettingEntity(marker, "true"))
+            }
+            if (settings.getValue(marker) == null) settled = false
+            else deleteConfirmedAttachmentFiles(parts.map { it.first.id })
+        }
+        return settled
+    }
+
+    private enum class ArchiveState { READY, ORIGINAL, PENDING }
+
+    /** 仅恢复最新完整版本；本机原件和云端执行交接仍分别核对。 */
+    private suspend fun restoreMessageArchive(message: MessageEntity, entries: List<Pair<SyncAttachmentEntity, JsonObject>>): ArchiveState {
+        val messageId = message.uuid
+        val versions = entries.filter { it.second["role"]?.jsonPrimitive?.contentOrNull == "message_archive" &&
+            it.second["keyVersion"]?.jsonPrimitive?.longOrNull == 1L }
+            .groupBy { it.second["resourceVersion"] ?: it.second["resourceDigest"] }.values
+        if (versions.isEmpty()) return ArchiveState.READY
+        val archives = versions.map { group ->
+            // 旧版可能给同一块分配多个附件 ID。只有元数据、身份和内容都一致才合并，冲突块不能任取其一。
+            if (group.size == 1) group else group.sortedByDescending { it.first.updatedAt }.distinctBy { (row, meta) ->
+                Triple(row.fileId, row.sha256 to row.size, meta - "clientModifiedAt")
+            }
+        }.filter { group -> group.all { it.second["chunkCount"]?.jsonPrimitive?.intOrNull == group.size } &&
+            group.map { it.second["chunkIndex"]?.jsonPrimitive?.intOrNull }.sortedBy { it ?: -1 } == group.indices.toList() }
+            .maxByOrNull { group -> group.maxOf { it.first.updatedAt } } ?: return ArchiveState.PENDING
+        if (archives.map { it.second["resourceDigest"] }.distinct().size == 1) {
+            val digest = archives.first().second.getValue("resourceDigest").jsonPrimitive.content
+            val marker = "sync_resource_restored:$messageId"
+            // 第 4 版允许真实 CLOUD Run 交接，并保留其账号、游标和 generation。
+            val restoredRevision = "4:$digest"
+            val original = isConfirmedLocalArchive(message, archives)
+            if (!original && settings.getValue(marker) != restoredRevision) {
+                val history = readArchive(archives, messageId, digest)
+                val restored = com.android.everytalk.data.agent.AgentRunStore(db.agentDao())
+                    .repairArchivedExecution(history.message, history.entries)
+                require(restored.id == messageId && restored.conversationId == entries.first().first.sessionId)
+                history.resultFiles.forEach { (path, encoded) ->
+                    val target = safeResultFile(path)
+                    val bytes = SyncCrypto.decodeCanonicalBase64(encoded)
+                    require(bytes.size <= 8 * 1024 * 1024)
+                    target.parentFile?.mkdirs()
+                    val temporary = File(target.parentFile, target.name + ".sync-part")
+                    temporary.writeBytes(bytes)
+                    java.nio.file.Files.move(temporary.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+                db.withTransaction {
+                    val current = chat.getMessageByUuid(messageId)?.takeUnless { it.deleted } ?: return@withTransaction
+                    // 手机生成的本机原件不被覆盖；云端执行的权威归档可恢复原设备占位，但绝不覆盖本机活跃 Run。
+                    val localRun = db.agentDao().getRunByVisibleMessage(current.id)
+                    val cloudOrigin = archives.all { it.second["origin"]?.jsonPrimitive?.contentOrNull == "cloud_agent" }
+                    val cloudOwned = cloudOrigin && when {
+                        localRun == null -> true
+                        localRun.executionOwner == "CLOUD" -> localRun.cloudAccountId == user &&
+                            localRun.cloudRunId == history.run?.id && localRun.id == history.run?.id
+                        else -> localRun.terminalReason == "SYNC_HISTORY_ONLY"
+                    }
+                    // cloud: 只是本机占位命名，不能绕过云任务的账号/run 校验或覆盖真实本机 Run。
+                    val canRestore = cloudOwned || !cloudOrigin && current.id.startsWith("cloud:") &&
+                        (localRun == null || localRun.terminalReason == "SYNC_HISTORY_ONLY")
+                    if (canRestore) {
+                        val next = restored.copy(id = current.id, conversationId = current.sessionId, attachments = current.attachments,
+                            contextUsageSnapshot = restored.contextUsageSnapshot?.copy(messageId = current.id),
+                            executionTrace = restored.executionTrace.map { event -> if (event is ExecutionTraceEvent.UserMessageBoundary)
+                                event.copy(messageId = chat.resolveLocalMessageReference(event.messageId)) else event })
+                        val entity = next.toEntity(current.sessionId).copy(uuid = current.uuid, updatedAt = current.updatedAt,
+                            everSynced = true, syncStatus = SyncStatus.SYNCED)
+                        chat.writeMessages(listOf(entity))
+                        if (cloudOwned) settings.insertSetting(SystemSettingEntity("sync_resource_source:$messageId", "$user:${entity.storageFingerprint}"))
+                        history.run?.let { archivedRun ->
+                            if (cloudOrigin) require(archivedRun.status in setOf("COMPLETED", "FAILED", "CANCELLED"))
+                            val mapped = archivedRun.copy(sessionId = current.sessionId, visibleAssistantMessageId = current.id,
+                                userMessageId = chat.resolveLocalMessageReference(archivedRun.userMessageId),
+                                requestSnapshotJson = null, status = if (archivedRun.status in setOf("COMPLETED", "FAILED", "CANCELLED")) archivedRun.status else "CANCELLED",
+                                terminalReason = "SYNC_HISTORY_ONLY", loopState = "COMPLETED")
+                            val run = if (cloudOwned && localRun?.executionOwner == "CLOUD") localRun.copy(
+                                status = mapped.status, updatedAt = mapped.updatedAt, userMessageId = mapped.userMessageId,
+                                terminalReason = "SYNC_HISTORY_ONLY", loopState = mapped.status,
+                            ) else mapped
+                            db.agentDao().upsertRun(run)
+                            history.requests.forEach { request -> require(request.runId == run.id); db.agentDao().upsertRequest(request) }
+                            history.entries.forEach { entry -> require(entry.runId == run.id); db.agentDao().upsertEntry(entry) }
+                            if (run.executionOwner == "CLOUD") db.agentDao().deleteRunSnapshotChunks(run.id)
+                        }
+                        for (checkpoint in history.compactions) {
+                            require(checkpoint.sessionId == history.message.conversationId && checkpoint.status == "COMPLETED" && checkpoint.summary.isNotBlank())
+                            suspend fun reference(id: String) = if (id.startsWith("cloud:")) chat.resolveLocalMessageReference(id) else id
+                            val saved = syncJson.parseToJsonElement(checkpoint.retainedTailJson).jsonObject
+                            val mapped = saved.toMutableMap()
+                            for (key in listOf("source_prefix_ids", "retained_ids")) (saved[key] as? JsonArray)?.let { ids ->
+                                mapped[key] = JsonArray(ids.map { JsonPrimitive(reference(it.jsonPrimitive.content)) })
+                            }
+                            db.agentDao().insertSyncedCompaction(checkpoint.copy(sessionId = current.sessionId,
+                                summarizedThroughItemId = reference(checkpoint.summarizedThroughItemId), prefixFingerprint = "", retainedTailJson = JsonObject(mapped).toString()))
+                            val uploadMarker = "sync_compaction_uploaded:$user:${checkpoint.id}"
+                            if (settings.getValue(uploadMarker) == null) settings.insertSetting(SystemSettingEntity(uploadMarker, "received"))
+                        }
+                        chat.deleteDrafts(current.sessionId, listOf(current.id))
+                        settings.insertSetting(SystemSettingEntity(marker, restoredRevision))
+                    }
+                }
+            }
+            // 先提交完整历史再清密文。重启可重复清理，绝不在仅收到 terminal/简版消息时回收。
+            val archived = db.agentDao().getRunByVisibleMessage(message.id)
+            if (archived?.executionOwner == "CLOUD" && archived.cloudAccountId == user &&
+                archived.terminalReason == "SYNC_HISTORY_ONLY" && settings.getValue(marker) == restoredRevision) {
+                com.android.everytalk.data.computer.ComputerCredentialStore(context).deleteCloudAgentInput(user, archived.id)
+            }
+            // 原件只算本组归档已就绪，不能伪造云端恢复标记，也不能跳过同消息的工具文件和媒体。
+            if (!original && settings.getValue(marker) != restoredRevision) return ArchiveState.PENDING
+            deleteConfirmedAttachmentFiles(archives.map { it.first.id })
+            if (original) return ArchiveState.ORIGINAL
+        } else return ArchiveState.PENDING
+        return ArchiveState.READY
+    }
+
+    /** 工具文件依赖刚恢复的运行记录，媒体按原始顺序写入；缺块时不能把整组标为已完成。 */
+    private suspend fun restoreMessageFiles(message: MessageEntity, entries: List<Pair<SyncAttachmentEntity, JsonObject>>): Boolean {
+        val messageId = message.uuid
+        var settled = true
+        val toolFiles = entries.filter { it.second["role"]?.jsonPrimitive?.contentOrNull == "tool_result" }
+            .groupBy { it.second.getValue("resultPath").jsonPrimitive.content }
+        val existingEntries = if (toolFiles.isNotEmpty()) {
+            db.agentDao().getRunByVisibleMessage(message.id)?.let { db.agentDao().getEntries(it.id) }.orEmpty()
+        } else emptyList()
+        if (toolFiles.isNotEmpty()) {
+            settled = restoreToolFiles(toolFiles, toolResultAvailability(existingEntries), entries.first().first.sessionId, messageId)
+        }
+        val media = entries.filter { it.second["role"]?.jsonPrimitive?.contentOrNull in setOf(null, "media") && it.first.fileId != null }
+            .groupBy { it.second["mediaId"]?.jsonPrimitive?.contentOrNull ?: it.first.id }
+        // 只有原机已持有全部可读原件时才跳过下载；缺一项仍走主线的补齐与缓存迁移。
+        if (media.isNotEmpty() && !hasReadableMedia(message, media.keys)) {
+            val groups = media.values
+            val items = groups.sortedBy { it.first().first.position }.mapNotNull { parts ->
+                val restored = restoreMedia(parts) ?: return@mapNotNull null
+                if (parts.any { it.second["chunkCount"] != null }) deleteConfirmedAttachmentFiles(parts.map { it.first.id })
+                restored
+            }
+            if (items.size != groups.size) settled = false
+            else db.withTransaction {
+                val current = chat.getMessageByUuid(messageId)?.takeUnless { it.deleted } ?: return@withTransaction
+                // 保留原机路径和保存回执；补齐缺失项，替换已失效或旧版不可共享的缓存路径。
+                val next = if (current.id.startsWith("cloud:")) items else {
+                    val readable = readableAttachments(current)
+                    readable + items.filter { item -> readable.none { it.id == item.id } }
+                }
+                if (current.attachments != next) {
+                    val restored = current.toMessage().copy(attachments = next).toEntity(current.sessionId).copy(
+                        uuid = current.uuid, updatedAt = current.updatedAt, syncStatus = current.syncStatus, everSynced = current.everSynced)
+                    chat.writeMessages(listOf(restored))
+                    // 这里只换成本机可读路径，不代表内容改变；已确认版本跟随新指纹，避免无意义回传。
+                    val sourceKey = "sync_resource_source:$messageId"
+                    if (settings.getValue(sourceKey) == "$user:${current.storageFingerprint}") {
+                        settings.insertSetting(SystemSettingEntity(sourceKey, "$user:${restored.storageFingerprint}"))
+                    }
+                }
+            }
+        }
+        chat.getMessageByUuid(messageId)?.let { current ->
+            if (current.id.startsWith("cloud:")) settings.insertSetting(SystemSettingEntity("sync_resource_source:$messageId", "$user:${current.storageFingerprint}"))
+        }
+        return settled
     }
 
     /** 旧消息可能只有 imageUrls；只有每个云端附件 ID 都有本机原件才无需恢复。 */
@@ -881,7 +1080,7 @@ internal class SyncResourceSynchronizer(
         } else if (fileAttachment) {
             assemble(listOf(SyncFileInfo(requireNotNull(attachment.fileId), attachment.size, attachment.sha256, attachment.mime)),
                 attachment.size, attachment.sha256, directory, staging)
-        } else file(attachment)
+        } else cachedParts(listOf(attachment.fileInfo()), staging).single()
         val mediaId = metadata["mediaId"]?.jsonPrimitive?.contentOrNull ?: attachment.id
         return when (attachment.kind) {
             "image", "thumbnail" -> SelectedMediaItem.ImageFromUri(Uri.fromFile(local), mediaId, attachment.mime, local.absolutePath)
@@ -890,7 +1089,69 @@ internal class SyncResourceSynchronizer(
         }
     }
 
-    private suspend fun file(attachment: SyncAttachmentEntity): File = cached(SyncFileInfo(requireNotNull(attachment.fileId), attachment.size, attachment.sha256, attachment.mime))
+    /** 同消息的短工具输出按批下载，逐份按原路径认证解密。大文件仍走完整的分块拼接校验。 */
+    private suspend fun restoreToolFiles(
+        groups: Map<String, List<Pair<SyncAttachmentEntity, JsonObject>>>,
+        inline: Map<String, Boolean>, sessionId: String, messageId: String,
+    ): Boolean {
+        var complete = true
+        // decryptResult 不是挂起函数，进入工具文件恢复时先确保已取得历史密钥。
+        ensureUnlocked()
+        val pending = mutableListOf<Pair<String, SyncAttachmentEntity>>()
+        suspend fun flush() {
+            if (pending.isEmpty()) return
+            val files = cachedParts(pending.map { it.second.fileInfo() })
+            pending.forEachIndexed { index, (path, _) ->
+                decryptResult(files[index], safeResultFile(path), sessionId, messageId, path)
+            }
+            deleteConfirmedAttachmentFiles(pending.map { it.second.id })
+            pending.clear()
+        }
+        for ((path, parts) in groups) {
+            val metadata = parts.maxBy { it.first.updatedAt }.second
+            // 旧客户端可能用多个附件 ID 发送同一块。按索引合并完全相同的块，不能用重复块抵消缺块。
+            val count = metadata.getValue("chunkCount").jsonPrimitive.int
+            require(count in 1..1024)
+            val matching = parts.filter { it.second["originalDigest"] == metadata["originalDigest"] && it.second["resourceVersion"] == metadata["resourceVersion"] }
+            val byIndex = matching.groupBy { it.second.getValue("chunkIndex").jsonPrimitive.int }
+            require(byIndex.keys.all { it in 0 until count })
+            if (byIndex.size != count) {
+                complete = false
+                continue
+            }
+            val chosen = (0 until count).map { index ->
+                val copies = byIndex.getValue(index)
+                val first = copies.first()
+                require(copies.all { it.first.fileInfo() == first.first.fileInfo() &&
+                    it.second["chunkCount"] == metadata["chunkCount"] && it.second["originalSize"] == metadata["originalSize"] })
+                first
+            }
+            val target = safeResultFile(path)
+            val digest = metadata.getValue("originalDigest").jsonPrimitive.content
+            require(digest.matches(FILE_HASH))
+            if (inline[path] != true && (!target.isFile || target.length() == 0L)) {
+                val size = metadata.getValue("originalSize").jsonPrimitive.long
+                // 单块密文就是完整文件，验证两份描述一致后直接解密，省去拼接副本。
+                if (chosen.size == 1) {
+                    val row = chosen.single().first
+                    require(row.sha256 == digest && row.size == size)
+                    pending += path to row
+                    // 队列按一轮额度收集，实际并发由 cachedParts 控制，空出的下载位不等待同批慢请求。
+                    if (pending.size == RESTORE_DOWNLOADS_PER_RUN) flush()
+                    continue
+                }
+                flush()
+                val encrypted = assemble(chosen.map { it.first.fileInfo() }, size, digest)
+                decryptResult(encrypted, target, sessionId, messageId, path)
+            }
+            File(root, "assembled-$digest").delete()
+            deleteConfirmedAttachmentFiles(chosen.map { it.first.id })
+        }
+        flush()
+        return complete
+    }
+
+    private fun SyncAttachmentEntity.fileInfo() = SyncFileInfo(requireNotNull(fileId), size, sha256, mime)
 
     /** 分块解密写临时压缩文件，GCM 验证完成才解析；解压流计数防止压缩炸弹耗尽内存。 */
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
@@ -898,12 +1159,13 @@ internal class SyncResourceSynchronizer(
         val encrypted = File(root, "receive-$messageId.enc")
         val compressed = File(root, "receive-$messageId.gz")
         try {
+            val parts = entries.sortedBy { it.second.getValue("chunkIndex").jsonPrimitive.int }.map { it.first.fileInfo() }
+            val files = cachedParts(parts)
             encrypted.outputStream().use { output ->
-                for ((attachment, _) in entries.sortedBy { it.second.getValue("chunkIndex").jsonPrimitive.int })
-                    file(attachment).inputStream().use { it.copyTo(output) }
+                files.forEach { file -> file.inputStream().use { it.copyTo(output) } }
             }
             val epoch = 0L
-            val dek = requireNotNull(historyDek).copyOf()
+            val dek = key().copyOf()
             try {
                 encrypted.inputStream().use { input ->
                     val nonce = ByteArray(12); java.io.DataInputStream(input).readFully(nonce)
@@ -926,14 +1188,57 @@ internal class SyncResourceSynchronizer(
                     syncJson.decodeFromStream(SyncHistoryArchive.serializer(), input)
                 }
             }
-            require(hash.digest().joinToString("") { "%02x".format(it) } == digest) { "历史归档校验失败" }
+            require(hash.digest().toHexString() == digest) { "历史归档校验失败" }
             return history
         } finally { encrypted.delete(); compressed.delete() }
     }
-    private suspend fun cached(info: SyncFileInfo, staging: File = root): File {
-        val target = File(staging, "${info.fileId}-${info.sha256}")
-        if (!target.isFile || target.length() != info.size || syncFileHash(target) != info.sha256) { api.downloadFile(info, target); downloads++ }
-        return target
+    /**
+     * 同一文件的重复分块共享缓存路径，必须只启动一次下载，否则会并发写同一个 .part。
+     * 先校验本地块，再逐批扣额度。网络层按大小和哈希验证后原子落盘，返回顺序只看原始清单。
+     */
+    private suspend fun cachedParts(parts: List<SyncFileInfo>, staging: File = root): List<File> {
+        val unique = linkedMapOf<File, SyncFileInfo>()
+        val files = parts.map { info ->
+            require(isCanonicalUuid(info.fileId) && info.size > 0 && info.sha256.matches(FILE_HASH))
+            val target = File(staging, "${info.fileId}-${info.sha256}")
+            val previous = unique.putIfAbsent(target, info)
+            require(previous == null || previous.size == info.size)
+            target
+        }
+        val missing = unique.entries.filter { (target, info) ->
+            !target.isFile || target.length() != info.size || syncFileHash(target) != info.sha256
+        }
+        val selected = missing.take(remainingDownloads)
+        if (selected.isNotEmpty()) downloadMissing(selected.associate { it.toPair() })
+        if (selected.size < missing.size) throw RestoreBatchFull()
+        return files
+    }
+
+    /** 同一份预算和并发限制。跨消息时只隔离永久错误；断网、限流和取消立即停止整批。 */
+    private suspend fun downloadMissing(missing: Map<File, SyncFileInfo>, isolate: Boolean = false): Map<File, Exception> {
+        remainingDownloads -= missing.size
+        val started = System.nanoTime()
+        try {
+            if (missing.size == 1) {
+                val (target, info) = missing.entries.single()
+                api.downloadFile(info, target)
+                return emptyMap()
+            }
+            return coroutineScope {
+                val permits = Semaphore(DOWNLOAD_PARALLELISM)
+                missing.map { (target, info) -> async {
+                    permits.withPermit {
+                        try { api.downloadFile(info, target); null }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (error: Exception) {
+                            if (!isolate) throw error
+                            permanentRestoreError(error) // 暂态错误在这里重新抛出，取消其余请求。
+                            target to error
+                        }
+                    }
+                } }.awaitAll().filterNotNull().toMap()
+            }
+        } finally { downloadNanos += System.nanoTime() - started }
     }
 
     /** 工具输出使用独立 AAD 绑定路径，认证成功后才覆盖文件；失败保留原文件。 */
@@ -969,17 +1274,20 @@ internal class SyncResourceSynchronizer(
 
     /** 所有分块完成且整体哈希一致后才发布原文件，不能把半个文件交给图片或 Skill 加载器。 */
     private suspend fun assemble(parts: List<SyncFileInfo>, size: Long, hash: String, destination: File = root, staging: File = root): File {
-        require(parts.size <= 1024 && size >= 0 && hash.matches(Regex("[0-9a-f]{64}")))
+        require(parts.size <= 1024 && size >= 0 && hash.matches(FILE_HASH))
         require(size == 0L || parts.isNotEmpty())
         val target = File(destination, "assembled-$hash")
         if (target.isFile && target.length() == size && syncFileHash(target) == hash) return target
         destination.mkdirs()
         val temporary = File(staging, "assembled-$hash.part")
         try {
+            // 并发发起前就校验整份清单，避免错误长度触发多余请求或累加溢出。
+            var remaining = size
+            for (part in parts) { require(part.size in 1..remaining); remaining -= part.size }
+            require(remaining == 0L)
+            val files = cachedParts(parts, staging)
             temporary.outputStream().use { output ->
-                var total = 0L
-                for (part in parts) { total += part.size; require(total <= size); cached(part, staging).inputStream().use { it.copyTo(output) } }
-                require(total == size)
+                files.forEach { file -> file.inputStream().use { it.copyTo(output) } }
             }
             require(syncFileHash(temporary) == hash)
             java.nio.file.Files.move(temporary.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
@@ -1024,18 +1332,22 @@ internal class SyncResourceSynchronizer(
     }
 
     private suspend fun restoreSkills() {
-        for (row in settings.getAllUserSettings().filter { it.kind == "skills" && !it.deleted &&
-                settings.getValue("sync_rejected:user_settings:${it.uuid}") != "FILE_NOT_READY" }) {
+        val fileNotReady = settings.getByPrefix("sync_rejected:user_settings:")
+            .filter { it.value == "FILE_NOT_READY" }.mapTo(hashSetOf()) { it.key }
+        val store by lazy { RoomSyncStore(db, SyncSecretManager(context), user) }
+        for (row in settings.getUserSettingsByKinds(listOf("skills")).filter { !it.deleted &&
+                "sync_rejected:user_settings:${it.uuid}" !in fileNotReady }) {
             val skill = db.skillDao().getInstallation(row.key) ?: continue
             isolatedResource("user_settings", row.uuid, "receive:${row.updatedAt}") {
-            val value = RoomSyncStore(db, SyncSecretManager(context), user).decodedSetting(row) ?: return@isolatedResource
+            // 先核对本机目标版本文件是否完整就绪，避免已安装的 Skill 每轮解码配置并重读哈希清单文件。
+            val old = db.skillDao().getVersion(skill.skillId, skill.currentHash)
+            if (old != null && File(old.rootPath).resolve("SKILL.md").isFile) return@isolatedResource
+            val value = store.decodedSetting(row) ?: return@isolatedResource
             val manifest = value["fileManifest"] as? JsonArray ?: value["manifestRef"]?.let {
                 val info = syncJson.decodeFromJsonElement(SyncFileInfo.serializer(), it)
                 require(info.size <= 1024 * 1024) { "Skill 文件清单过大" }
-                syncJson.parseToJsonElement(cached(info).readText()).jsonArray
+                syncJson.parseToJsonElement(cachedParts(listOf(info)).single().readText()).jsonArray
             } ?: return@isolatedResource
-            val old = db.skillDao().getVersion(skill.skillId, skill.currentHash)
-            if (old != null && File(old.rootPath).resolve("SKILL.md").isFile) return@isolatedResource
             val directory = File(root, "skill-${UUID.nameUUIDFromBytes(skill.skillId.toByteArray())}-${skill.currentHash}").apply { mkdirs() }
             for (item in manifest) {
                 val entry = item.jsonObject
@@ -1089,7 +1401,7 @@ internal class SyncResourceSynchronizer(
 
     private suspend fun crypt(bytes: ByteArray, session: String, message: String, encrypt: Boolean): ByteArray {
         val epoch = 0L
-        val dek = requireNotNull(historyDek).copyOf()
+        val dek = key().copyOf()
         try {
             val nonce = if (encrypt) SyncCrypto.randomBytes(12) else bytes.copyOfRange(0, 12)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -1099,7 +1411,7 @@ internal class SyncResourceSynchronizer(
         } finally { dek.fill(0) }
     }
 
-    private fun hashBytes(bytes: ByteArray): String = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+    private fun hashBytes(bytes: ByteArray): String = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
     private fun historyAad(session: String, message: String, epoch: Long): ByteArray =
         JsonArray(listOf("everytalk-history", user, session, message, epoch.toString()).map(::JsonPrimitive)).toString().toByteArray()
     /** 工具结果只允许进入应用的结果归档目录，不能由云端路径写到配置或可执行目录。 */
@@ -1111,6 +1423,9 @@ internal class SyncResourceSynchronizer(
     }
     private companion object {
         const val CHUNK_BYTES = 4L * 1024 * 1024
+        val FILE_HASH = Regex("[0-9a-f]{64}")
+        const val DOWNLOAD_PARALLELISM = 8
+        const val RESTORE_PAGE_SIZE = 128
         const val RESTORE_DOWNLOADS_PER_RUN = 40
         const val RESOURCE_RESTORE_VERSION = 3 // 重试旧版被重复分块挡住的附件。
     }

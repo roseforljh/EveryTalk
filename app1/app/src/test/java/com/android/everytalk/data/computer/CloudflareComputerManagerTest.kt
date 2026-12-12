@@ -72,6 +72,8 @@ class CloudflareComputerManagerTest {
                 account = CloudflareApiAccount("company", "公司"),
             )
             assertEquals(ComputerProvider.CLOUDFLARE, result.provider)
+            assertEquals(result.id, java.util.UUID.fromString(result.id).toString())
+            assertEquals(result.id, result.providerConfigRef)
             coVerify(exactly = 1) { f.dao.saveCloudflareComputer(any(), any(), any()) }
         }
     }

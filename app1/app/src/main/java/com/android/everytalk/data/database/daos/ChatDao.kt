@@ -36,7 +36,19 @@ private const val MESSAGE_FETCH_CHUNK = 16
 
 data class MessageOrderRow(val id: String, val draft: Boolean)
 
+/** 旧版本的系统提示词；没有有效 System 消息时为 null，区别于明确保存的空字符串。 */
+data class LegacySessionPrompt(val id: String, val prompt: String?)
+
 const val MESSAGE_COLUMNS = "id, sessionId, text, contentParts, sender, reasoning, contentStarted, isError, name, timestamp, isPlaceholderName, webSearchResults, currentWebSearchStage, imageUrls, attachments, outputType, parts, executionStatus, executionSteps, executionTrace, executionFinishedAt, enabledToolIds, computerIdSnapshot, workspaceIdSnapshot, modelName, providerName, tokenUsage, contextUsageSnapshot, contextCompressionState, storageFingerprint, uuid, updated_at, deleted, sync_status, ever_synced, is_incomplete"
+
+/** 待发和回执共用同一份白名单，一次查询带回父会话 UUID，避免每条消息重读完整会话。 */
+private const val SYNC_MESSAGE_COLUMNS = """
+    m.id, m.sessionId, s.uuid AS sessionUuid, m.text, m.contentParts AS contentPartsJson, m.sender,
+    m.reasoning, m.contentStarted, m.isError, m.name, m.timestamp, m.outputType,
+    m.executionTrace AS executionTraceJson, m.executionFinishedAt, m.enabledToolIds AS enabledToolIdsJson,
+    m.modelName, m.providerName, m.tokenUsage AS tokenUsageJson, m.contextUsageSnapshot AS contextUsageSnapshotJson,
+    m.uuid, m.updated_at, m.deleted, m.sync_status, m.ever_synced, m.is_incomplete
+"""
 
 @Dao
 interface ChatDao {
@@ -106,16 +118,59 @@ interface ChatDao {
     @Query("SELECT * FROM messages WHERE deleted=0 AND sessionId IN (SELECT id FROM chat_sessions WHERE deleted=0 AND id NOT IN ('last_open_chat_v1','last_open_image_generation_v1')) ORDER BY timestamp DESC, uuid LIMIT :limit OFFSET :offset")
     suspend fun getResourceSyncMessages(limit: Int, offset: Int): List<MessageEntity>
 
-    /** 资源补传先只读身份和内容指纹：绝大多数消息早已传完，不必为了核对把正文和执行轨迹整行读出来。 */
-    @Query("SELECT id, storageFingerprint, uuid, updated_at, deleted, sync_status, ever_synced FROM messages WHERE deleted=0 AND sessionId IN (SELECT id FROM chat_sessions WHERE deleted=0 AND id NOT IN ('last_open_chat_v1','last_open_image_generation_v1')) ORDER BY timestamp DESC, uuid")
-    suspend fun getResourceSyncCandidates(): List<MessageStorageState>
+    /**
+     * 只给用户确认上传时已经在本机的云端消息建立重传清单。旧版全局开关无法区分来源，
+     * 升级时排除已有云端附件的消息，防止用尚未解密的简版消息替换完整归档。
+     */
+    @Query("""
+        INSERT OR REPLACE INTO system_settings (`key`, value)
+        SELECT 'sync_resource_republish:' || uuid, 'true' FROM messages
+        WHERE deleted = 0 AND id GLOB 'cloud:*' AND (:legacy = 0 OR (
+            NOT EXISTS (SELECT 1 FROM system_settings WHERE `key` = 'sync_message_fields:' || messages.uuid)
+            AND uuid NOT IN (SELECT messageId FROM sync_attachments WHERE deleted = 0 AND sync_status = 'SYNCED')
+        ))
+    """)
+    suspend fun snapshotCloudRepublish(legacy: Boolean)
+
+    /**
+     * 按回执主键过滤当前账号已确认或已失败的同版本消息，不把整份历史回执读入内存。
+     * 云端占位仍须明确重传；失效文件修复绕过两种回执，但不能恢复已删除的消息或会话。
+     */
+    @Query("""
+        SELECT id, storageFingerprint, uuid, updated_at, deleted, sync_status, ever_synced FROM messages
+        WHERE deleted = 0 AND sessionId IN (SELECT id FROM chat_sessions WHERE deleted=0 AND id NOT IN ('last_open_chat_v1','last_open_image_generation_v1'))
+          AND (uuid IN (:repairing) OR (
+              (id NOT GLOB 'cloud:*' OR EXISTS (
+                  SELECT 1 FROM system_settings WHERE `key` = 'sync_resource_republish:' || messages.uuid
+              )) AND NOT EXISTS (
+                  SELECT 1 FROM system_settings WHERE `key` = 'sync_resource_source:' || messages.uuid
+                    AND value = :accountId || ':' || messages.storageFingerprint
+              ) AND NOT EXISTS (
+                  SELECT 1 FROM system_settings WHERE `key` = 'sync_resource_failed:' || messages.uuid
+                    AND value = :accountId || ':' || messages.storageFingerprint
+              )
+          ))
+        ORDER BY timestamp DESC, uuid
+    """)
+    suspend fun getResourceSyncCandidates(accountId: String, repairing: List<String>): List<MessageStorageState>
+
+    /** 资源补传扫描的轻量聚合戳：消息或会话任一增删改均变化，用于空轮跳过全表关联子查询。 */
+    @Query("""
+        SELECT (SELECT COUNT(*) || ':' || COALESCE(MAX(rowid), 0) || ':' || COALESCE(SUM(rowid), 0) || ':' || COALESCE(MAX(updated_at), 0) || ':' || COALESCE(SUM(updated_at), 0) || ':' || COALESCE(SUM(deleted), 0) FROM messages)
+            || '|' || (SELECT COUNT(*) || ':' || COALESCE(SUM(deleted), 0) FROM chat_sessions)
+    """)
+    suspend fun resourceUploadStamp(): String
 
     /** 摘要用独立附件同步，挂到压缩时已经存在的正式消息，不能依赖稍后才产生的云端回复。 */
     @Query("SELECT * FROM messages WHERE sessionId = :sessionId AND deleted = 0 AND timestamp <= :createdAt ORDER BY timestamp DESC, uuid LIMIT 1")
     suspend fun getCompactionSyncAnchor(sessionId: String, createdAt: Long): MessageEntity?
-    /** 旧版本提示词仅在 System 消息中，升级时只读取这一列，不解析附件和工具轨迹。 */
-    @Query("SELECT text FROM messages WHERE sessionId = :sessionId AND sender = 'System' AND isPlaceholderName = 0 AND deleted = 0 ORDER BY timestamp DESC LIMIT 1")
-    suspend fun getLegacySystemPrompt(sessionId: String): String?
+    /** 复用消息的会话、时间索引，每个待迁移会话只取最新一条有效的系统提示词。 */
+    @Query("""
+        SELECT s.id, (SELECT m.text FROM messages m WHERE m.sessionId = s.id AND m.sender = 'System'
+            AND m.isPlaceholderName = 0 AND m.deleted = 0 ORDER BY m.timestamp DESC LIMIT 1) AS prompt
+        FROM chat_sessions s WHERE s.id IN (:sessionIds) AND s.deleted = 0
+    """)
+    suspend fun getLegacySystemPrompts(sessionIds: List<String>): List<LegacySessionPrompt>
     @Query("UPDATE chat_sessions SET sync_status = 'LOCAL_ONLY' WHERE isImageGeneration = 0")
     suspend fun keepTextSessionsLocal()
 
@@ -160,6 +215,13 @@ interface ChatDao {
 
     @Query("SELECT id FROM messages WHERE uuid = :uuid LIMIT 1")
     suspend fun getMessageIdByUuid(uuid: String): String?
+
+    /** 只给活跃的云端占位预取附件；本机原件仍逐条核对回执。每批最多 40 个 UUID，不读取正文。 */
+    @Query("""
+        SELECT m.uuid FROM messages m JOIN chat_sessions s ON s.id = m.sessionId
+        WHERE m.uuid IN (:uuids) AND m.deleted = 0 AND s.deleted = 0 AND m.id = 'cloud:' || m.uuid
+    """)
+    suspend fun getCloudRestoreUuids(uuids: List<String>): List<String>
 
     /** 跨设备引用只认同步 UUID；兼容旧归档里的原设备 ID，不重复散列已经是 UUID 的引用。 */
     suspend fun resolveMessageSyncUuid(reference: String): String =
@@ -393,7 +455,13 @@ interface ChatDao {
      * 仅读取同步白名单列；会话删除只上传会话变更，不能再发送其子消息。
      * 本地搜索、附件和工具字段很大，不能在这里使用 SELECT *。
      */
-    @Query("SELECT id, sessionId, text, contentParts AS contentPartsJson, sender, reasoning, contentStarted, isError, name, timestamp, outputType, executionTrace AS executionTraceJson, executionFinishedAt, enabledToolIds AS enabledToolIdsJson, modelName, providerName, tokenUsage AS tokenUsageJson, contextUsageSnapshot AS contextUsageSnapshotJson, uuid, updated_at, deleted, sync_status, ever_synced, is_incomplete FROM messages WHERE sync_status = 'PENDING' AND sender IN ('User', 'AI', 'System', 'Tool') AND isPlaceholderName = 0 AND sessionId IN (SELECT id FROM chat_sessions WHERE deleted = 0 AND id NOT IN ('last_open_chat_v1', 'last_open_image_generation_v1')) ORDER BY timestamp ASC, CASE sender WHEN 'System' THEN 0 WHEN 'User' THEN 1 WHEN 'AI' THEN 2 ELSE 3 END, uuid ASC LIMIT :limit")
+    @Query("""
+        SELECT $SYNC_MESSAGE_COLUMNS FROM messages m JOIN chat_sessions s ON s.id = m.sessionId
+        WHERE m.sync_status = 'PENDING' AND m.sender IN ('User', 'AI', 'System', 'Tool') AND m.isPlaceholderName = 0
+          AND s.deleted = 0 AND s.id NOT IN ('last_open_chat_v1', 'last_open_image_generation_v1')
+        ORDER BY m.timestamp ASC, CASE m.sender WHEN 'System' THEN 0 WHEN 'User' THEN 1 WHEN 'AI' THEN 2 ELSE 3 END,
+                 m.uuid ASC LIMIT :limit
+    """)
     suspend fun getPendingSyncMessageRows(limit: Int = Int.MAX_VALUE): List<SyncMessageRow>
 
     /** 云端任务提交清单的候选：本会话尚未上云的原消息加本轮问题，筛选与常规推送一致；cloud: 来自云端，不回传。 */
@@ -405,7 +473,7 @@ interface ChatDao {
         getPendingSyncMessageRows(limit).map { it.toSyncEntity() }
 
     /** 上传 ACK 后只读取同步白名单，避免为版本确认加载无关的大字段。 */
-    @Query("SELECT id, sessionId, text, contentParts AS contentPartsJson, sender, reasoning, contentStarted, isError, name, timestamp, outputType, executionTrace AS executionTraceJson, executionFinishedAt, enabledToolIds AS enabledToolIdsJson, modelName, providerName, tokenUsage AS tokenUsageJson, contextUsageSnapshot AS contextUsageSnapshotJson, uuid, updated_at, deleted, sync_status, ever_synced, is_incomplete FROM messages WHERE uuid = :uuid LIMIT 1")
+    @Query("SELECT $SYNC_MESSAGE_COLUMNS FROM messages m LEFT JOIN chat_sessions s ON s.id = m.sessionId WHERE m.uuid = :uuid LIMIT 1")
     suspend fun getSyncMessageByUuid(uuid: String): SyncMessageRow?
 
     @Query("SELECT * FROM chat_sessions WHERE sync_status = 'PENDING' AND id NOT IN ('last_open_chat_v1', 'last_open_image_generation_v1') LIMIT :limit")

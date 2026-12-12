@@ -1,5 +1,7 @@
 package com.android.everytalk.data.sync
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -41,7 +43,7 @@ internal object SyncInventoryDiagnostic {
     suspend fun log(database: com.android.everytalk.data.database.AppDatabase) =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             fun tag(value: String): String = java.security.MessageDigest.getInstance("SHA-256")
-                .digest(value.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
+                .digest(value.toByteArray(Charsets.UTF_8)).toHexString(0, 8)
             val rows = mutableListOf<String>()
             // 每行采样最多约 60KB，一次查全表必然撑爆 CursorWindow；按唯一 uuid 分页，每页远低于 2MB。
             var lastUuid = ""
@@ -99,31 +101,32 @@ internal class SyncEngine(
     private val beforePull: suspend () -> Unit = {},
     private val beforeComplete: suspend () -> Unit = {},
     private val beforePullPage: suspend () -> Unit = {},
+    private val duringFirstPull: (suspend () -> Unit)? = null,
 ) {
     suspend fun runOnce(): SyncRunResult = SyncRuntimeLock.mutex.withLock {
         if (!canSync() || !state.isEnabled() || state.epochDecision() != null) return@withLock SyncRunResult.Disabled
         syncTimed("prepare") { store.prepareForSync() }
         syncTimed("beforePull") { beforePull() }
-        syncTimed("pull") { pullAll() }?.let { return@withLock it }
+        syncTimed("pull") { pullAll(duringFirstPull) }?.let { return@withLock it }
         syncTimed("afterPull") { afterPull() }
         var resourcesPrepared = false
         repeat(20) {
             if (!canSync() || !state.isEnabled()) return@withLock SyncRunResult.Disabled
-            val pending = syncTimed("pending") { store.pendingBatch() }
+            var pending = syncTimed("pending") { store.pendingBatch() }
             if (pending.isEmpty()) {
                 // 先确认普通记录，再补文件；文件预约被限流时不能拖住模型凭据和文字回复。
                 // 资源恢复仍在同一把锁内，不能与其他 Worker 或换账号流程同时写入。
                 if (resourcesPrepared) return@withLock SyncRunResult.Completed
                 resourcesPrepared = true
                 syncTimed("beforeComplete") { beforeComplete() }
-                if (!canSync()) return@withLock SyncRunResult.Disabled
-                if (store.pendingBatch(1).isEmpty()) return@withLock SyncRunResult.Completed
-                // 字节 ready 后立即提交引用；每轮只运行一次资源钩子，失败不会在这里忙转。
-                return@repeat
+                if (!canSync() || !state.isEnabled()) return@withLock SyncRunResult.Disabled
+                // 直接复用资源就绪后的整批快照，不先探测一条再重复投影全部配置。
+                pending = syncTimed("pendingAfterResources") { store.pendingBatch() }
+                if (pending.isEmpty()) return@withLock SyncRunResult.Completed
             }
             syncDiagnostic("push items=${pending.size} entities=${pending.groupingBy { it.entity }.eachCount()}")
             store.reservePush(pending)
-            val response = api.push(pending.map { it.change })
+            val response = state.syncRequest { api.push(pending.map { it.change }) }
             syncDiagnostic("push results=${response.results.groupingBy { it.status }.eachCount()}")
             // 仅输出合同错误码及数量，排查逐条拒绝时无需暴露 ID、正文或凭据。
             val rejections = response.results.mapNotNull { it.error?.code }
@@ -137,15 +140,30 @@ internal class SyncEngine(
         SyncRunResult.MoreWork
     }
 
-    private suspend fun pullAll(): SyncRunResult? {
+    private suspend fun pullAll(duringRequest: (suspend () -> Unit)? = null): SyncRunResult? {
+        var capture = duringRequest
         var cursor = state.readCursor()
         var restartedForSecretsEpoch = false
-        do {
+        while (true) {
             if (!canSync() || !state.isEnabled()) return SyncRunResult.Disabled
-            val page = api.pull(cursor.cursor, 500)
+            // 首次 GET 不修改云端，可与本机凭据封存并行。网络失败仍要完成封存；封存失败则
+            // 取消请求，不重置密钥、不写远端页、不推进游标。分页、换代重拉和推送后补拉不重复执行。
+            val local = capture
+            capture = null
+            suspend fun fetchPage() = state.syncRequest { api.pull(cursor.cursor, 500) }
+            val page = if (local == null) fetchPage() else supervisorScope {
+                val response = async { fetchPage() }
+                syncTimed("captureLocal") { local() }
+                response.await()
+            }
             syncDiagnostic("pull since=${cursor.cursor} next=${page.nextCursor} count=${page.changes.size} more=${page.hasMore}")
             if (!canSync()) return SyncRunResult.Disabled
-            require(page.epoch >= 0 && page.nextCursor >= 0)
+            require(page.epoch >= 0 && page.secretsEpoch >= 0 && page.nextCursor >= 0)
+            // 清空云端会同时更换两个代次。先暂停上传，不能让密钥重置覆盖清空前的判断依据。
+            if (cursor.epoch >= 0 && page.epoch != cursor.epoch) {
+                state.requireEpochDecision(page.epoch)
+                return SyncRunResult.PausedForEpoch(page.epoch)
+            }
             val knownSecretsEpoch = state.readSecretsEpoch()
             if (knownSecretsEpoch >= 0 && page.secretsEpoch != knownSecretsEpoch) {
                 if (restartedForSecretsEpoch) {
@@ -156,23 +174,21 @@ internal class SyncEngine(
                 onSecretsEpochChanged()
                 restartedForSecretsEpoch = true
                 cursor = state.readCursor()
+                // 即使旧游标已经到末页，也必须按重置后的游标重新请求。
                 continue
-            }
-            if (cursor.epoch >= 0 && page.epoch != cursor.epoch) {
-                state.requireEpochDecision(page.epoch)
-                return SyncRunResult.PausedForEpoch(page.epoch)
             }
             require(page.nextCursor >= cursor.cursor)
             require(page.changes.all { it.serverSeq > cursor.cursor && it.serverSeq <= page.nextCursor })
             require(page.changes.map { it.serverSeq }.distinct().size == page.changes.size)
             require(!page.hasMore || page.nextCursor > cursor.cursor) { "服务器返回无进展的分页" }
-            // 凭据保存在 Keystore 文件，不能只依赖 Room 投影；每页应用前也要封存最新修改。
-            beforePullPage()
+            // 只有 user_settings 能改写本机凭据。会话和附件页不重复读取整个 Keystore，
+            // 混合页仍在落库前封存网络等待期间的修改；整轮恢复前也会再次核对。
+            if (page.changes.any { it.entity == "user_settings" }) beforePullPage()
             store.applyPullPage(page)
             if (knownSecretsEpoch < 0) state.recordSecretsEpoch(page.secretsEpoch)
+            if (!page.hasMore) return null
             cursor = SyncCursorState(page.nextCursor, page.epoch)
-        } while (page.hasMore)
-        return null
+        }
     }
 }
 

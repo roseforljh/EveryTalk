@@ -156,6 +156,8 @@ data class MessageStorageState(
 data class SyncMessageRow(
     val id: String,
     val sessionId: String,
+    // 仅查询投影使用。单条身份检查允许父会话尚未落库，不改变消息表结构。
+    val sessionUuid: String?,
     val text: String,
     val contentPartsJson: String,
     val sender: String,
@@ -399,29 +401,25 @@ fun Message.toEntity(sessionId: String, converters: Converters = Converters()): 
  */
 private fun Message.storageFingerprint(converters: Converters): String {
     val digest = MessageDigest.getInstance("SHA-256")
-
+    // 每条消息独立复用一块缓冲，长度仍用大端 4 字节（null 为 -1）。每次只提交已填充部分。
+    val buffer = ByteArray(8_192)
+    var size = 0
+    fun flush() {
+        digest.update(buffer, 0, size)
+        size = 0
+    }
     fun update(value: String?) {
-        if (value == null) {
-            digest.update(byteArrayOf(-1, -1, -1, -1))
-            return
+        if (size + 4 > buffer.size) flush()
+        val length = value?.length ?: -1
+        buffer[size++] = (length ushr 24).toByte()
+        buffer[size++] = (length ushr 16).toByte()
+        buffer[size++] = (length ushr 8).toByte()
+        buffer[size++] = length.toByte()
+        value?.forEach { character ->
+            if (size == buffer.size) flush()
+            buffer[size++] = (character.code ushr 8).toByte()
+            buffer[size++] = character.code.toByte()
         }
-        val length = value.length
-        digest.update((length ushr 24).toByte())
-        digest.update((length ushr 16).toByte())
-        digest.update((length ushr 8).toByte())
-        digest.update(length.toByte())
-        val buffer = ByteArray(8_192)
-        var size = 0
-        value.forEach { character ->
-            val code = character.code
-            buffer[size++] = (code ushr 8).toByte()
-            buffer[size++] = code.toByte()
-            if (size == buffer.size) {
-                digest.update(buffer)
-                size = 0
-            }
-        }
-        if (size > 0) digest.update(buffer, 0, size)
     }
 
     update(text)
@@ -452,14 +450,6 @@ private fun Message.storageFingerprint(converters: Converters): String {
     update(converters.fromContextUsageSnapshot(contextUsageSnapshot))
     update(converters.fromContextCompressionState(contextCompressionState))
     update(isIncomplete.toString())
-
-    val bytes = digest.digest()
-    val hex = "0123456789abcdef"
-    return CharArray(bytes.size * 2).also { output ->
-        bytes.forEachIndexed { index, byte ->
-            val value = byte.toInt() and 0xff
-            output[index * 2] = hex[value ushr 4]
-            output[index * 2 + 1] = hex[value and 0x0f]
-        }
-    }.concatToString()
+    flush()
+    return digest.digest().toHexString()
 }

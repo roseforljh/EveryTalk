@@ -1,5 +1,12 @@
 package com.android.everytalk.data.agent
 
+import com.android.everytalk.data.account.AccountUser
+import com.android.everytalk.data.auth.AuthRuntime
+import com.android.everytalk.data.auth.AuthStartupState
+import com.android.everytalk.data.auth.AuthState
+import io.mockk.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -17,6 +24,35 @@ class CloudAgentClientTest {
     private fun view(cursor: Long, status: String = "RUNNING") = CloudRunView(1, id, id, id, id, status, 1, cursor,
         CloudRunSnapshot("回复$cursor", "", emptyList(), null, 1))
     private fun raw(cursor: Long, status: String = "RUNNING") = cloudAgentJson.encodeToString(CloudRunView.serializer(), view(cursor, status))
+
+    @Test fun `冷启动先等本机账号恢复再选择续期入口且不跨账号`() = runBlocking {
+        val startup = MutableStateFlow(AuthStartupState())
+        val state = MutableStateFlow<AuthState>(AuthState.LocalOnly)
+        val runtime = mockk<AuthRuntime> {
+            every { auth.startup } returns startup
+            every { auth.state } returns state
+            coEvery { cloudPermitted(any()) } answers { firstArg<String>() == id }
+        }
+        mockkObject(AuthRuntime.Companion)
+        try {
+            every { AuthRuntime.current() } returns runtime
+            assertNull(CloudAccountClient.current)
+            val result = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                CloudAccountClient.withCredentialClient { true }
+            }
+            assertFalse(result.isCompleted)
+            state.value = AuthState.SignedIn(AccountUser(id))
+            startup.value = AuthStartupState(initialized = true)
+            assertEquals(true, result.await())
+            assertNull(CloudAccountClient.current)
+            state.value = AuthState.SignedIn(AccountUser("another"))
+            assertNull(CloudAccountClient.withCredentialClient { true })
+            state.value = AuthState.LocalOnly
+            assertNull(CloudAccountClient.withCredentialClient { true })
+        } finally {
+            unmockkObject(AuthRuntime.Companion)
+        }
+    }
 
     @Test fun `事件连接携带已落盘游标且取消只退订不停止`() = runBlocking {
         val requests = mutableListOf<String>()
@@ -37,7 +73,7 @@ class CloudAgentClientTest {
     }
 
     @Test fun `401只刷新一次且终态快照结束事件读取`() = runBlocking {
-        val refreshes = mutableListOf<Boolean>()
+        val refreshes = mutableListOf<String?>()
         var calls = 0
         val http = HttpClient(MockEngine {
             calls++
@@ -49,7 +85,7 @@ class CloudAgentClientTest {
             val api = CloudAgentClient("https://example.com", { refreshes += it; "token" }, { true }, http)
             val received = mutableListOf<Long>()
             api.events(id, 0) { received += it.cursor }
-            assertEquals(listOf(false, true), refreshes)
+            assertEquals(listOf(null, "token"), refreshes)
             assertEquals(listOf(21L), received)
             assertEquals(2, calls)
         } finally { http.close() }

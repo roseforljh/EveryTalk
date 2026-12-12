@@ -251,26 +251,24 @@ class McpOAuthManager(
                 return@withLock previous.accessToken
             }
             // 登录账号时续期交给服务器（跨设备只有一个续期者，结果写回账号同步），手机不拿同一个 refresh token 去和服务器竞争。
-            com.android.everytalk.data.agent.CloudAccountClient.current?.let { remote ->
-                val secret = try {
+            val secret = try {
+                com.android.everytalk.data.agent.CloudAccountClient.withCredentialClient { remote ->
                     remote.refreshMcp(provider.key, previous.accessToken, false)
-                } catch (error: kotlinx.coroutines.CancellationException) {
-                    throw error
-                } catch (error: com.android.everytalk.data.agent.CloudAgentHttpException) {
-                    if (error.status == 409) {
-                        secrets.write(rejectedKey, fingerprint)
-                        throw McpAuthorizationRequiredException(provider)
-                    }
-                    // 旧后端没有续期入口才回到本机续期；其它失败（断网、服务忙）交给原有重试，不在本机抢着换。
-                    if (error.status != 404) throw error
-                    null
                 }
-                if (secret != null) {
-                    val refreshed = json.decodeFromString<McpAuthorizationSecret>(secret)
-                    mirror.write("token:${provider.key}", secret)
-                    secrets.remove(rejectedKey)
-                    return@withLock refreshed.accessToken
+            } catch (error: com.android.everytalk.data.agent.CloudAgentHttpException) {
+                if (error.status == 409) {
+                    secrets.write(rejectedKey, fingerprint)
+                    throw McpAuthorizationRequiredException(provider)
                 }
+                // 旧后端没有续期入口才回到本机续期；其它失败（断网、服务忙）交给原有重试，不在本机抢着换。
+                if (error.status != 404) throw error
+                null
+            }
+            if (secret != null) {
+                val refreshed = json.decodeFromString<McpAuthorizationSecret>(secret)
+                mirror.write("token:${provider.key}", secret)
+                secrets.remove(rejectedKey)
+                return@withLock refreshed.accessToken
             }
             val refresh = previous.refreshToken ?: error("授权已过期，请重新登录 ${provider.displayName}")
             val refreshed = try {

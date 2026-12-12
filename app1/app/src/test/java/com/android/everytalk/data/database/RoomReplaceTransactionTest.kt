@@ -97,6 +97,15 @@ class RoomReplaceTransactionTest {
     }
 
     @Test
+    fun `长消息跨缓冲区与旧版存储指纹一致`() {
+        // 表情的两个 UTF-16 码元分属不同块，后面再跟短字段和空值，确保不会把上个字段的残留字节带入摘要。
+        val message = Message(id = "stable", text = "中".repeat(4095) + "😀" + "末尾", sender = Sender.AI,
+            timestamp = 123L, reasoning = "思考", name = "")
+        assertEquals("2ef84d4628eafd4daf2cb10543ca21c70fb7640337d97a6dff6261da72fc441c",
+            message.toEntity("test").storageFingerprint)
+    }
+
+    @Test
     fun `后台下载附件只绑定原消息并保持持久化指纹一致`() = runBlocking {
         val dao = database.chatDao()
         val session = ChatSessionEntity("download-session", 1L, 2L, false)

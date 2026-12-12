@@ -92,13 +92,6 @@ internal class SyncSecretManager(private val context: Context) {
         }
     }
 
-    /**
-     * 本实例已解开过的 DEK，按落盘密文识别；密文一换（换钥、清除）自然失效。
-     * 每个字段的加解密都要取 DEK，而 Keystore 解一次要十几毫秒：几百条配置的一轮投影原先要 3~5 秒，
-     * 一次同步又要投影六七轮，本地修改因此排队半分钟以上才上传。
-     */
-    @Volatile private var unwrappedDek: Pair<String, ByteArray>? = null
-
     fun readCachedDek(userId: String, keyVersion: Long, secretsEpoch: Long): ByteArray? {
         val metadata = preferences.getString(KEY_METADATA, null)?.split('|') ?: return null
         if (metadata.size != 3 || metadata[0] != userId || metadata[1].toLongOrNull() != keyVersion ||
@@ -106,19 +99,21 @@ internal class SyncSecretManager(private val context: Context) {
         val storedNonce = preferences.getString(KEY_NONCE, null) ?: return null
         val storedCiphertext = preferences.getString(KEY_CIPHERTEXT, null) ?: return null
         val identity = "${metadata.joinToString("|")}|$storedNonce|$storedCiphertext"
-        // 调用方用完会把返回的数组清零，所以每次都给副本。
-        unwrappedDek?.takeIf { it.first == identity }?.let { return it.second.copyOf() }
+        // 调用方用完会把返回的数组清零，所以每次都给副本；进程内共用密文标识匹配的缓存，避免重复进 Keystore。
+        cachedDekFor(identity)?.let { return it }
         return runCatching {
             Cipher.getInstance("AES/GCM/NoPadding").apply {
                 init(Cipher.DECRYPT_MODE, deviceKey(), GCMParameterSpec(128, decodeUrlBase64(storedNonce)))
                 updateAAD(metadata.joinToString("|").toByteArray(Charsets.UTF_8))
             }.doFinal(decodeUrlBase64(storedCiphertext))
-        }.getOrNull()?.also { require(it.size == 32); unwrappedDek = identity to it.copyOf() }
+        }.getOrNull()?.also { require(it.size == 32); storeDekCache(identity, it) }
     }
 
     /** secrets_epoch 变化时必须丢掉旧 DEK，避免旧密文再次入队。 */
-    fun clearCachedDek() = preferences.edit()
-        .remove(KEY_METADATA).remove(KEY_NONCE).remove(KEY_CIPHERTEXT).apply()
+    fun clearCachedDek() {
+        preferences.edit().remove(KEY_METADATA).remove(KEY_NONCE).remove(KEY_CIPHERTEXT).apply()
+        clearProcessDekCache()
+    }
 
     /** 用于构造 user_settings.value 中的密文字段。调用者负责及时清零返回的 DEK。 */
     fun encryptField(
@@ -189,6 +184,23 @@ internal class SyncSecretManager(private val context: Context) {
         const val KEY_METADATA = "metadata"
         const val KEY_NONCE = "nonce"
         const val KEY_CIPHERTEXT = "ciphertext"
+        // 进程内按完整密文标识共享已解开的 DEK；换号、换代或清除时立即清零失效。
+        private val dekLock = Any()
+        private var unwrappedDek: Pair<String, ByteArray>? = null
+
+        private fun cachedDekFor(identity: String): ByteArray? = synchronized(dekLock) {
+            unwrappedDek?.takeIf { it.first == identity }?.second?.copyOf()
+        }
+
+        private fun storeDekCache(identity: String, dek: ByteArray) = synchronized(dekLock) {
+            unwrappedDek?.second?.fill(0)
+            unwrappedDek = identity to dek.copyOf()
+        }
+
+        private fun clearProcessDekCache() = synchronized(dekLock) {
+            unwrappedDek?.second?.fill(0)
+            unwrappedDek = null
+        }
     }
 }
 
@@ -225,11 +237,36 @@ internal fun syncDecodeSettings(
     }
 }
 
+/** 仅验证所有已有密文信封可正常解密，不复制整棵 JSON 树，避免大批量配置投影产生多余对象。 */
+internal fun syncCanDecodeSettings(
+    value: kotlinx.serialization.json.JsonElement,
+    kind: String,
+    key: String,
+    secrets: SyncSecretManager?,
+    user: String?,
+    epoch: Long,
+    pointer: String = "",
+): Boolean = when (value) {
+    is kotlinx.serialization.json.JsonObject -> {
+        if (syncLooksEncrypted(value)) {
+            secrets != null && user != null && secrets.decryptField(user, kind, key, pointer, epoch, value) != null
+        } else {
+            value.all { (name, child) ->
+                syncCanDecodeSettings(child, kind, key, secrets, user, epoch, "$pointer/${syncPointerPart(name)}")
+            }
+        }
+    }
+    is kotlinx.serialization.json.JsonArray -> value.withIndex().all { (index, child) ->
+        syncCanDecodeSettings(child, kind, key, secrets, user, epoch, "$pointer/$index")
+    }
+    else -> true
+}
+
 internal fun syncPointerPart(name: String) = name.replace("~", "~0").replace("/", "~1")
 
 /** 兼容旧版漏写标记的信封，但普通 JSON 对象不能冒充损坏凭据。 */
 internal fun syncLooksEncrypted(value: kotlinx.serialization.json.JsonElement): Boolean =
-    value is kotlinx.serialization.json.JsonObject && ("\$enc" in value || setOf("nonce", "ct", "keyVersion").all { it in value })
+    value is kotlinx.serialization.json.JsonObject && ("\$enc" in value || ("nonce" in value && "ct" in value && "keyVersion" in value))
 
 internal class SyncSettingProtectionException(val code: String) : IllegalStateException(code)
 
@@ -247,21 +284,23 @@ internal fun syncProtectSettings(
 ): kotlinx.serialization.json.JsonElement {
     if (pointer.isEmpty()) {
         // 敏感容器可能整体加密，先认证所有已有信封，不能把坏信封包在里面伪装有效。
-        if (syncDecodeSettings(value, kind, key, secrets, user, epoch) == null) throw SyncSettingProtectionException(
+        if (!syncCanDecodeSettings(value, kind, key, secrets, user, epoch)) throw SyncSettingProtectionException(
             if (user == null || secrets?.hasCachedDek(user, epoch + 1, epoch) != true) "ACCOUNT_KEY_UNAVAILABLE" else "CREDENTIAL_DECRYPTION_FAILED")
     }
     fun decrypt(element: kotlinx.serialization.json.JsonElement) =
         if (user != null && secrets != null) secrets.decryptField(user, kind, key, pointer, epoch, element) else null
-    val plain = if (syncLooksEncrypted(value)) {
+    val wasEncrypted = syncLooksEncrypted(value)
+    val plain = if (wasEncrypted) {
         val decoded = decrypt(value) ?: throw SyncSettingProtectionException(
             if (user == null || secrets?.hasCachedDek(user, epoch + 1, epoch) != true) "ACCOUNT_KEY_UNAVAILABLE" else "CREDENTIAL_DECRYPTION_FAILED")
         if (SyncContractSanitizer.isValidEnvelope(value)) return value
         decoded
     } else value
-    val wasEncrypted = syncLooksEncrypted(value)
     val sensitiveEndpoint = (plain as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.let { raw ->
+        // 摘要、提示词往往不是合法 URI，不让普通文本走异常路径。其他敏感值仍由下方合同扫描处理。
+        if (!raw.startsWith("https:", ignoreCase = true) && !raw.startsWith("http:", ignoreCase = true)) return@let false
         val uri = runCatching { java.net.URI(raw) }.getOrNull()
-        uri?.scheme?.lowercase() in setOf("http", "https") && !uri?.host.isNullOrBlank() && syncSafeEndpoint(raw) == null
+        !uri?.host.isNullOrBlank() && syncSafeEndpoint(raw) == null
     } == true
     if (force || wasEncrypted || sensitiveEndpoint || SyncContractSanitizer.containsSecret(plain)) {
         if (previous != null && syncLooksEncrypted(previous)) {

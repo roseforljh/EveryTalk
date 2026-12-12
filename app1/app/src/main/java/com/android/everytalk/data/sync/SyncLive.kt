@@ -36,6 +36,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,8 +48,10 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -114,6 +117,7 @@ internal object LiveSync {
 
     private val client by lazy {
         HttpClient(OkHttp) {
+            engine { config { connectionPool(syncConnectionPool) } }
             followRedirects = false
             expectSuccess = false
             install(HttpTimeout) { requestTimeoutMillis = 15_000; connectTimeoutMillis = 15_000 }
@@ -121,30 +125,32 @@ internal object LiveSync {
         }
     }
 
-    private fun signedIn() = app?.let { AuthRuntime.get(it).auth.state.value is AuthState.SignedIn } == true
+    private fun activeAccount(): String? = (AuthRuntime.current()?.auth?.state?.value as? AuthState.SignedIn)?.user?.id
+    private fun signedIn() = activeAccount() != null
 
-    private suspend fun allowed(): Boolean = runCatching { permitted() }.getOrDefault(false)
+    private suspend fun allowed(accountId: String): Boolean = try {
+        AuthRuntime.current()?.cloudPermitted(accountId) == true
+    } catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Exception) { false }
 
-    private suspend fun permitted(): Boolean {
-        val context = app ?: return false
-        if (!syncServerConfigured(base)) return false
-        val runtime = AuthRuntime.get(context)
-        val user = (runtime.auth.state.value as? AuthState.SignedIn)?.user ?: return false
-        return !runtime.account.state.value.sessionExpired && runtime.binding.readBoundAccountId() == user.id &&
-            SyncStateStore(AppDatabase.getDatabase(context)).isEnabled()
-    }
-
-    /** 401 时强制刷新一次 token 重试。 */
-    private suspend fun authorized(block: suspend (String) -> HttpResponse): HttpResponse {
+    /** 重试只针对本次被拒的令牌。换号后不允许把旧快照、结束或停止请求发给新账号。 */
+    private suspend fun authorized(accountId: String, block: suspend (String) -> HttpResponse): HttpResponse {
         val account = AuthRuntime.get(requireNotNull(app)).account
-        val first = block(account.accessTokenForOwnedServer(false) ?: error("缺少登录会话"))
-        if (first.status.value != 401) return first
-        return block(account.accessTokenForOwnedServer(true) ?: error("缺少登录会话"))
+        suspend fun send(rejected: String?): Pair<String, HttpResponse> {
+            check(activeAccount() == accountId)
+            val token = account.accessTokenForOwnedServer(rejectedToken = rejected) ?: error("缺少登录会话")
+            check(allowed(accountId))
+            val response = block(token)
+            check(activeAccount() == accountId)
+            return token to response
+        }
+        val (token, first) = send(null)
+        return if (first.status.value == 401) send(token).second else first
     }
 
     // ---------- 运行端：上报 ----------
 
-    private class Publisher(val messageUuid: String) {
+    private class Publisher(val messageUuid: String, val accountId: String) {
         @Volatile var snapshot: LiveSnapshot? = null
         @Volatile var stillRunning: () -> Boolean = { true }
         @Volatile var cancelForwarded = false
@@ -166,11 +172,12 @@ internal object LiveSync {
      */
     fun publish(context: Context, sessionUuid: String, messageUuid: String, message: Message, terminal: Boolean, stillRunning: () -> Boolean) {
         app = context.applicationContext
+        val accountId = activeAccount() ?: return
         val publisher = synchronized(publishers) {
-            val existing = publishers[sessionUuid]?.takeIf { it.messageUuid == messageUuid }
+            val existing = publishers[sessionUuid]?.takeIf { it.messageUuid == messageUuid && it.accountId == accountId }
             // 终态可能先于缓冲中的旧增量到达，不能让旧增量重新启动已结束的回复。
             if (existing?.snapshot?.running == false && !terminal) return
-            val publisher = existing ?: Publisher(messageUuid)
+            val publisher = existing ?: Publisher(messageUuid, accountId)
             val finalMessage = if (terminal) message.copy(
                 executionStatus = null,
                 executionFinishedAt = message.executionFinishedAt ?: System.currentTimeMillis(),
@@ -204,14 +211,15 @@ internal object LiveSync {
                     withTimeoutOrNull(interval) { publisher.wake.receive() }
                     continue
                 }
-                if (!allowed()) { delay(5_000L); continue }
+                if (activeAccount() != publisher.accountId) break
+                if (!allowed(publisher.accountId)) { delay(5_000L); continue }
                 if (publishers[session] !== publisher) break
                 val current = publisher.snapshot ?: break
                 lastSentAt = System.currentTimeMillis()
                 try {
                     val wireMessage = mapLiveMessageReferences(current.message, AppDatabase.getDatabase(requireNotNull(app)).chatDao()::resolveMessageSyncUuid)
                     val body = encode(current.copy(message = wireMessage.copy(id = current.messageUuid, conversationId = session)))
-                    val response = authorized { token ->
+                    val response = authorized(publisher.accountId) { token ->
                         client.put("$base/live/sessions/$session") {
                             bearerAuth(token); header("X-EveryTalk-Device", deviceId)
                             contentType(ContentType.Application.Json)
@@ -236,7 +244,7 @@ internal object LiveSync {
             publishers.remove(session, publisher)
             // 结束带运行身份，旧任务的 finally 不能结束同会话的新任务。
             if (lastSent != null) scope.launch {
-                runCatching { authorized { token ->
+                runCatching { authorized(publisher.accountId) { token ->
                     client.delete("$base/live/sessions/$session") {
                         bearerAuth(token); header("X-EveryTalk-Device", deviceId)
                         parameter("runId", publisher.messageUuid)
@@ -315,8 +323,9 @@ internal object LiveSync {
     }
 
     fun requestRemoteStop(sessionUuid: String) {
+        val accountId = activeAccount() ?: return
         scope.launch {
-            runCatching { authorized { token -> client.post("$base/live/sessions/$sessionUuid/cancel") { bearerAuth(token) } } }
+            runCatching { authorized(accountId) { token -> client.post("$base/live/sessions/$sessionUuid/cancel") { bearerAuth(token) } } }
         }
     }
 
@@ -332,25 +341,87 @@ internal object LiveSync {
 
     private var remoteAccountId: String? = null
 
+    @Serializable
+    private data class LiveCheckpoint(
+        @kotlinx.serialization.SerialName("last_seq") val cursor: Long,
+        val epoch: Long,
+        @kotlinx.serialization.SerialName("secrets_epoch") val secretsEpoch: Long,
+    )
+
+    /**
+     * 服务端先注册实时通知再读取进度，恰好覆盖握手间隙。只比较，不从心跳推进本地游标。
+     * 已知进度不一致就走正常同步；旧服务器或格式不完整时仍用单条 pull 核对。
+     */
+    internal suspend fun caughtUp(state: SyncStateStore, api: SyncApi, checkpoint: String? = null): Boolean {
+        val since = state.readCursor()
+        val secretsEpoch = state.readSecretsEpoch()
+        if (since.epoch < 0 || secretsEpoch < 0) return false
+        if (!checkpoint.isNullOrEmpty()) {
+            val head = runCatching { json.decodeFromString<LiveCheckpoint>(checkpoint) }.getOrNull()
+            if (head != null && head.cursor >= 0 && head.epoch >= 0 && head.secretsEpoch >= 0) {
+                return head == LiveCheckpoint(since.cursor, since.epoch, secretsEpoch)
+            }
+        }
+        val page = try { state.syncRequest { api.pull(since.cursor, 1) } }
+        catch (_: SyncHttpException) { return false }
+        return page.changes.isEmpty() && !page.hasMore && page.nextCursor == since.cursor &&
+            page.epoch == since.epoch && page.secretsEpoch == secretsEpoch
+    }
+
+    /** 独立于 SSE 读取，不能因等同步锁而阻塞新事件。普通 changed 和 end 通知仍直接调度。 */
+    private fun catchUpOnConnect(accountId: String, runtime: AuthRuntime, firstPing: CompletableDeferred<String>?) {
+        val context = requireNotNull(app)
+        // 旧服务器不支持实时游标协商且当前没有在途同步，直接调度完整同步。
+        if (firstPing == null && SyncScheduler.activeWorkers.get() == 0) return SyncScheduler.request(context)
+        scope.launch {
+            // 首个心跳与正在进行的同步并行等待；没有协商能力的服务器不多等一毫秒。
+            val checkpoint = firstPing?.let { withTimeoutOrNull(2_000) { it.await() } }
+            val current = try {
+                SyncRuntimeLock.mutex.withLock {
+                    if (!allowed(accountId)) return@launch
+                    val state = SyncStateStore(AppDatabase.getDatabase(context))
+                    KtorSyncApi(base, runtime.account, isLocalOnly = { activeAccount() != accountId },
+                        canRequest = { allowed(accountId) }).use { api ->
+                        syncTimed("liveCatchUp") { caughtUp(state, api, checkpoint) }
+                    }
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { false }
+            if (activeAccount() != accountId) return@launch
+            if (!current) SyncScheduler.request(context)
+            // 远端游标已齐平但离线期间可能有本机待传，无在途 Worker 时仅做本机待传快检。
+            else if (SyncScheduler.activeWorkers.get() == 0) SyncScheduler.request(context, dataChanged = true)
+        }
+    }
+
     private suspend fun connectLoop() {
         var backoff = 2_000L
+        var rejectedToken: String? = null
+        val runtime = AuthRuntime.get(requireNotNull(app))
+        runtime.auth.startup.first { it.initialized }
         while (wanted()) {
-            val accountId = (app?.let { AuthRuntime.get(it).auth.state.value } as? AuthState.SignedIn)?.user?.id
+            val accountId = activeAccount()
             if (remoteAccountId != accountId) {
                 _remote.value = emptyMap()
                 remoteAccountId = accountId
+                rejectedToken = null
             }
-            if (!allowed()) { _remote.value = emptyMap(); delay(30_000); continue }
+            if (accountId == null || !allowed(accountId)) { _remote.value = emptyMap(); delay(30_000); continue }
             try {
-                val token = AuthRuntime.get(requireNotNull(app)).account.accessTokenForOwnedServer(backoff > 2_000L) ?: error("缺少登录会话")
+                // 断网、超时、5xx 只需重连，不能因为退避时间增加就反复刷新账号。
+                val token = runtime.account.accessTokenForOwnedServer(rejectedToken = rejectedToken) ?: error("缺少登录会话")
+                rejectedToken = null
+                if (activeAccount() != accountId) continue
                 client.prepareGet("$base/live/events") {
-                    parameter("device", deviceId); bearerAuth(token)
+                    parameter("device", deviceId); parameter("checkpoint", 1); bearerAuth(token)
                     timeout { requestTimeoutMillis = Long.MAX_VALUE; socketTimeoutMillis = 60_000 }
                 }.execute { response ->
+                    if (response.status.value == 401) rejectedToken = token
                     check(response.status.isSuccess()) { "实时通道 ${response.status.value}" }
+                    check(activeAccount() == accountId)
                     backoff = 2_000L
-                    // 断线期间可能错过 changed，重连成功先补拉一次。
-                    SyncScheduler.request(requireNotNull(app))
+                    val firstPing = if (response.headers["X-EveryTalk-Live-Checkpoint"] == "1") CompletableDeferred<String>() else null
+                    catchUpOnConnect(accountId, runtime, firstPing)
                     val reader = BoundedSseLineReader(response.bodyAsChannel(), maxEventBytes = 4L shl 20, maxStreamBytes = Long.MAX_VALUE)
                     var event = ""
                     val data = StringBuilder()
@@ -359,12 +430,19 @@ internal object LiveSync {
                         while (true) {
                             val line = reader.readLine() ?: break
                             when {
-                                line.isEmpty() -> { dispatch(event, data.toString()); event = ""; data.clear() }
+                                line.isEmpty() -> {
+                                    if (activeAccount() != accountId) break
+                                    if (event == "ping") firstPing?.complete(data.toString()) else dispatch(event, data.toString())
+                                    event = ""; data.clear()
+                                }
                                 line.startsWith("event:") -> event = line.substring(6).trim()
                                 line.startsWith("data:") -> data.append(line.substring(5).removePrefix(" "))
                             }
                         }
-                    } finally { connected = false }
+                    } finally {
+                        connected = false
+                        firstPing?.complete("")
+                    }
                 }
             } catch (error: CancellationException) {
                 throw error

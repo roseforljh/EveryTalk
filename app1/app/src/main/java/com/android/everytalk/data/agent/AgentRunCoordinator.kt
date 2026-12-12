@@ -344,12 +344,8 @@ class AgentRunCoordinator(
     private val cloudViews = ConcurrentHashMap<String, CloudRunView>()
 
     /** 授权只属于当前账号；账号切换取消的是订阅，不是服务器上的任务。 */
-    private suspend fun cloudPermitted(accountId: String): Boolean {
-        val auth = com.android.everytalk.data.auth.AuthRuntime.get(appContext)
-        val state = com.android.everytalk.data.sync.SyncStateStore(database)
-        return (auth.auth.state.value as? com.android.everytalk.data.auth.AuthState.SignedIn)?.user?.id == accountId &&
-            !auth.account.state.value.sessionExpired && auth.binding.readBoundAccountId() == accountId && state.isEnabled()
-    }
+    private suspend fun cloudPermitted(accountId: String): Boolean =
+        com.android.everytalk.data.auth.AuthRuntime.get(appContext).cloudPermitted(accountId)
 
     private suspend fun projectCloudSnapshot(accountId: String, view: CloudRunView, message: com.android.everytalk.data.DataClass.Message) {
         if (!cloudPermitted(accountId)) return
@@ -382,7 +378,7 @@ class AgentRunCoordinator(
                 }) return@collectLatest
                 kotlinx.coroutines.coroutineScope {
                     val client = CloudAgentClient(com.android.everytalk.BuildConfig.EVERYTALK_SYNC_BASE_URL,
-                        token = { auth.account.accessTokenForOwnedServer(it) }, permitted = { cloudPermitted(accountId) })
+                        token = { auth.account.accessTokenForOwnedServer(rejectedToken = it) }, permitted = { cloudPermitted(accountId) })
                     val coordinator = CloudAgentCoordinator(accountId, database, client, interventionCredentialStore, this,
                         permitted = { cloudPermitted(accountId) },
                         onSnapshot = { view, message -> projectCloudSnapshot(accountId, view, message) },

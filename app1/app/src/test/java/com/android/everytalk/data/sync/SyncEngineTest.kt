@@ -6,6 +6,8 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.work.ExistingWorkPolicy
+import androidx.work.WorkInfo
 import com.android.everytalk.data.DataClass.Message
 import com.android.everytalk.data.DataClass.MessageContentPart
 import com.android.everytalk.data.DataClass.MessageQuoteReference
@@ -51,6 +53,39 @@ class SyncEngineTest {
         val controls = dao.observeSyncControl().first()
         assertEquals(setOf(SyncStateStore.KEY_LAST_SYNC_AT, SyncStateStore.KEY_EPOCH_DECISION,
             SyncStateStore.KEY_RESET_PAUSED, "sync_rejected:attachments:test"), controls.map { it.key }.toSet())
+    }
+
+    @Test fun `清单按字面范围翻页与删除且失败标记不误匹配相似键`() = runBlocking {
+        val dao = device().settingsDao()
+        val prefix = "a_%[*]?😀"
+        val keys = listOf(prefix) + (0..255).map { "$prefix${it.toString().padStart(3, '0')}" }
+        val keep = listOf("a_%[*]?😁", "syncXrejected:x", "SYNC_REJECTED:y")
+        (keys + keep + "sync_rejected:z").forEach { dao.insertSetting(SystemSettingEntity(it, "v")) }
+        assertEquals(keys, dao.getByPrefix(prefix).map { it.key })
+        assertEquals(1, dao.syncRejectedCount())
+        dao.clearSyncRejections()
+        dao.deleteByPrefix(prefix)
+        assertTrue(runCatching { dao.deleteByPrefix("") }.isFailure)
+        assertEquals(keep.sorted(), dao.getByPrefix("").map { it.key })
+    }
+
+    @Test fun `相同设置修复拒绝只重排一次且保留旧版指纹格式`() = runBlocking {
+        val db = device(); val dao = db.settingsDao()
+        dao.insertSetting(SystemSettingEntity("memory_enabled", "true"))
+        val projector = SyncSettingsProjector(db, userId = "user", background = true)
+        projector.refresh()
+        val row = dao.getUserSetting("memory_switches", "default")!!
+        val retry = "sync_setting_protection_retry:${row.uuid}"
+        assertNull(dao.getValue(retry))
+        dao.insertSetting(SystemSettingEntity("sync_rejected:user_settings:${row.uuid}", "INVALID_ENVELOPE"))
+        repeat(2) { attempt ->
+            dao.upsertUserSettings(listOf(row.copy(syncStatus = SyncStatus.LOCAL_ONLY)))
+            projector.refresh(onlyRejected = true)
+            assertEquals(if (attempt == 0) SyncStatus.PENDING else SyncStatus.LOCAL_ONLY,
+                dao.getUserSettingByUuid(row.uuid)?.syncStatus)
+        }
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(row.value.toByteArray())
+        assertEquals("1:" + hash.joinToString("") { "%02x".format(it) }, dao.getValue(retry))
     }
 
     @Test fun `已删除父消息的附件不再排队且清理旧失败提示保留存活附件`() = runBlocking {
@@ -481,6 +516,25 @@ class SyncEngineTest {
         assertEquals(4, api.rows.size)
     }
 
+    @Test fun `跨会话打包500条新消息保留父会话和顺序`() = runBlocking {
+        val db = device()
+        val parents = listOf(seed(db, "left", 250), seed(db, "right", 250))
+        parents.forEach { db.chatDao().markSessionSyncedIfVersion(it.uuid, it.updatedAt) }
+        val store = RoomSyncStore(db)
+        store.prepareForSync()
+        val expected = parents.associate { it.id to it.uuid }
+        val times = List(7) {
+            val start = System.nanoTime()
+            val batch = store.pendingBatch()
+            val elapsed = System.nanoTime() - start
+            assertEquals(500, batch.size)
+            assertEquals(batch.map { it.change.id }.sorted(), batch.map { it.change.id })
+            batch.forEach { assertEquals(expected.getValue(it.localId.substringBefore('-')), it.change.payload.getValue("sessionId").jsonPrimitive.content) }
+            elapsed
+        }
+        println("Room 500 messages median ns=${times.sorted()[3]}")
+    }
+
     @Test fun `500条分批断网后新引擎续传不重复正文不跳序号`() = runBlocking {
         val db = device(); seed(db, count = 1001)
         val api = FakeSyncApi().apply { failPushNumber = 2 }
@@ -591,6 +645,114 @@ class SyncEngineTest {
         assertTrue(store.pendingBatch().isEmpty())
         assertEquals(1, db.settingsDao().syncRejectedCount())
         assertNull(db.chatDao().getStoredMessage("local-0", ""))
+    }
+
+    @Test fun `云端同时清空记录和密钥必须先暂停上传`() = runBlocking {
+        val db = device(); val api = FakeSyncApi()
+        seed(db); run(db, api)
+        db.chatDao().updateSessionTitle("local", "本机变更")
+        val pushes = api.pushes
+        api.clearCloud()
+        val reset = object : SyncApi by api {
+            override suspend fun pull(since: Long, limit: Int) = api.pull(since, limit).copy(secretsEpoch = 1)
+        }
+        assertEquals(SyncRunResult.PausedForEpoch(1), run(db, reset))
+        assertEquals(pushes, api.pushes)
+        assertEquals(1L, SyncStateStore(db).epochDecision())
+    }
+
+    @Test fun `首次只读请求可与封存并行但封存失败不得应用任何页`() = runBlocking {
+        val db = device(); val state = SyncStateStore(db); val cloud = FakeSyncApi()
+        cloud.pageSize = 1
+        val first = session("first"); val second = session("second")
+        cloud.push(listOf(SyncPayloadMapper.session(first), SyncPayloadMapper.session(second)))
+        val responseReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val api = object : SyncApi by cloud {
+            override suspend fun pull(since: Long, limit: Int) = cloud.pull(since, limit).also { responseReady.complete(Unit) }
+        }
+        val store = RoomSyncStore(db)
+        val failure = runCatching {
+            SyncEngine(api, store, state, duringFirstPull = {
+                // 串行实现会在这里超时；即使网络已返回，落库仍必须等到封存成功。
+                kotlinx.coroutines.withTimeout(3000) { responseReady.await() }
+                error("capture failed")
+            }).runOnce()
+        }.exceptionOrNull()
+        assertEquals("capture failed", failure?.message)
+        assertNull(db.chatDao().getSessionByUuid(first.uuid))
+        assertEquals(0L, state.readCursor().cursor)
+        var captures = 0
+        val retry = SyncEngine(api, store, state, duringFirstPull = { captures++ })
+        assertEquals(SyncRunResult.Completed, retry.runOnce())
+        assertEquals(1, captures)
+        assertNotNull(db.chatDao().getSessionByUuid(second.uuid))
+        assertEquals(cloud.seq, state.readCursor().cursor)
+
+        // 网络先失败也不能取消本机封存，仍按原异常类型交给 Worker 退避。
+        val offline = object : SyncApi by cloud {
+            override suspend fun pull(since: Long, limit: Int): PullResponse = throw java.io.IOException("offline")
+        }
+        val error = runCatching {
+            SyncEngine(offline, store, state, duringFirstPull = { kotlinx.coroutines.yield(); captures++ }).runOnce()
+        }.exceptionOrNull()
+        assertTrue(error is java.io.IOException)
+        assertEquals(2, captures)
+        assertEquals(cloud.seq, state.readCursor().cursor)
+    }
+
+    @Test fun `空页与附件页不重复读凭据且混合设置页仍封存凭据`() = runBlocking {
+        val db = device(); val api = FakeSyncApi(); val state = SyncStateStore(db)
+        var pages = 0
+        val engine = SyncEngine(api, RoomSyncStore(db), state, beforePullPage = { pages++ })
+        repeat(2) { assertEquals(SyncRunResult.Completed, engine.runOnce()) }
+        assertEquals(0, pages)
+        assertEquals(SyncCursorState(0, 0), state.readCursor())
+        assertEquals(0L, state.readSecretsEpoch())
+        val attachment = SyncAttachmentEntity(UUID.randomUUID().toString(), session().uuid, UUID.randomUUID().toString(),
+            "test", "text/plain", 3, "a".repeat(64), kind = "file", updatedAt = 1)
+        api.push(listOf(SyncPayloadMapper.attachment(attachment)))
+        assertEquals(SyncRunResult.Completed, engine.runOnce())
+        assertEquals(0, pages)
+        assertEquals(SyncStatus.SYNCED, db.syncAttachmentDao().get(attachment.id)?.syncStatus)
+        seed(db)
+        db.settingsDao().insertSetting(SystemSettingEntity("memory_enabled", "true"))
+        assertEquals(SyncRunResult.Completed, engine.runOnce())
+        assertEquals(1, pages)
+        assertEquals(SyncCursorState(api.seq, 0), state.readCursor())
+    }
+
+    @Test fun `附件中间页不重建设置且末页仍保护本地修改并保留相同附件回执`() = runBlocking {
+        val db = device(); val store = RoomSyncStore(db); val settings = db.settingsDao()
+        val row = SyncAttachmentEntity(UUID.randomUUID().toString(), session().uuid, UUID.randomUUID().toString(),
+            "test", "text/plain", 3, "a".repeat(64), kind = "file", updatedAt = 1)
+        val change = SyncPayloadMapper.attachment(row)
+        settings.insertSetting(SystemSettingEntity("memory_enabled", "true"))
+        store.applyPullPage(page(change).copy(hasMore = true))
+        assertNull(settings.getUserSetting("memory_switches", "default"))
+        val marker = "sync_resource_received:${row.messageId}"
+        settings.insertSetting(SystemSettingEntity(marker, "ok"))
+        store.applyPullPage(page(change, since = 1))
+        assertEquals(SyncStatus.PENDING, settings.getUserSetting("memory_switches", "default")?.syncStatus)
+        assertEquals("ok", settings.getValue(marker))
+        // 基础列不变而归档扩展字段变化，仍必须重新恢复，不能复用旧回执。
+        store.applyPullPage(page(change.copy(payload = JsonObject(change.payload + ("resourceVersion" to JsonPrimitive("v2")))), since = 2))
+        assertNull(settings.getValue(marker))
+        assertEquals(SyncCursorState(3, 0), SyncStateStore(db).readCursor())
+    }
+
+    @Test fun `仅密钥变化即使末页为空也从零重拉并保留数据代次`() = runBlocking {
+        val db = device(); val api = FakeSyncApi()
+        seed(db); run(db, api)
+        val cursors = mutableListOf<Long>()
+        val reset = object : SyncApi by api {
+            override suspend fun pull(since: Long, limit: Int): PullResponse {
+                cursors += since
+                return api.pull(since, limit).copy(secretsEpoch = 1)
+            }
+        }
+        assertEquals(SyncRunResult.Completed, run(db, reset))
+        assertEquals(listOf(api.seq, 0L), cursors)
+        assertEquals(SyncCursorState(api.seq, 0), SyncStateStore(db).readCursor())
     }
 
     @Test fun `epoch变更先暂停绝不push同意才重新上传否则关闭保留本地`() = runBlocking {
@@ -781,6 +943,24 @@ class SyncEngineTest {
         assertEquals(setOf("conversationIds"), (value as JsonObject).keys)
     }
 
+    @Test fun `首条正好装满一兆时不多算逗号且超一字节不阻塞队列`() = runBlocking {
+        val db = device(); val store = RoomSyncStore(db)
+        val limit = 1024 * 1024
+        fun bytes(changes: List<PushChange>) = syncJson.encodeToString(PushRequest.serializer(), PushRequest(changes)).toByteArray().size
+        val base = session("boundary").copy(title = "中\"文")
+        val padding = limit - bytes(listOf(SyncPayloadMapper.session(base)))
+        val exact = base.copy(title = base.title + "a".repeat(padding))
+        db.chatDao().writeSession(exact)
+        val first = store.pendingBatch(1)
+        assertEquals(limit, bytes(first.map { it.change }))
+        db.chatDao().writeSession(exact.copy(title = exact.title + "a", updatedAt = exact.updatedAt + 1))
+        assertTrue(store.pendingBatch(1).isEmpty())
+        assertEquals(1, db.settingsDao().syncRejectedCount())
+        val next = session("small")
+        db.chatDao().writeSession(next)
+        assertEquals(next.uuid, store.pendingBatch(1).single().change.id)
+    }
+
     @Test fun `单条超限停止重试并报告失败数量`() = runBlocking {
         val db = device(); val s = seed(db)
         db.chatDao().writeMessages(listOf(message("large", s, "字".repeat(30000))))
@@ -940,6 +1120,33 @@ class SyncEngineTest {
         assertEquals(SyncStatus.PENDING, local.syncStatus)
     }
 
+    @Test fun `拉取被限流后排队同步与实时补查共用截止时间且过期可续传`() = runBlocking {
+        val db = device()
+        val state = SyncStateStore(db)
+        state.saveCursor(0, 0)
+        state.recordSecretsEpoch(0)
+        var requests = 0
+        val api = object : SyncApi by FakeSyncApi() {
+            override suspend fun pull(since: Long, limit: Int): PullResponse {
+                requests++
+                if (requests == 1) throw SyncHttpException(429, 60, message = "模拟限流")
+                return PullResponse(emptyList(), since, false, 0)
+            }
+        }
+        suspend fun attempt() = runCatching { SyncEngine(api, RoomSyncStore(db), state).runOnce() }
+        assertEquals(429, (attempt().exceptionOrNull() as SyncHttpException).statusCode)
+        val deadline = state.retryAt()
+        assertTrue(deadline > System.currentTimeMillis())
+        assertFalse(LiveSync.caughtUp(state, api))
+        assertEquals(429, (attempt().exceptionOrNull() as SyncHttpException).statusCode)
+        assertEquals(1, requests)
+        assertEquals(deadline, state.retryAt())
+        db.settingsDao().insertSetting(SystemSettingEntity(SyncStateStore.KEY_RETRY_AT, "1"))
+        assertEquals(SyncRunResult.Completed, attempt().getOrThrow())
+        assertEquals(2, requests)
+        assertEquals(0L, state.retryAt())
+    }
+
     @Test fun `失败整页不推进游标RetryAfter跨实例持久化`() = runBlocking {
         val db = device(); val store = RoomSyncStore(db); val s = session()
         val bad = PushChange("unknown", UUID.randomUUID().toString(), false)
@@ -985,12 +1192,48 @@ class SyncEngineTest {
         assertEquals(msg.uuid, payload["sourceMessageId"]!!.jsonPrimitive.content)
     }
 
+    @Test fun `实时拉取不被本机写入降级或推迟且退出取消防抖`() = kotlinx.coroutines.test.runTest {
+        val debounce = com.android.everytalk.service.SyncDebounce(this)
+        val checks = mutableListOf<Boolean>()
+        fun request(local: Boolean) = debounce.request(local) { checks += it }
+        request(false)
+        kotlinx.coroutines.delay(900)
+        request(true)
+        kotlinx.coroutines.delay(101)
+        assertEquals(listOf(false), checks)
+        request(true); request(false)
+        kotlinx.coroutines.delay(1_001)
+        assertEquals(listOf(false, false), checks)
+        request(true); request(true)
+        kotlinx.coroutines.delay(1_001)
+        assertEquals(listOf(false, false, true), checks)
+        request(false); debounce.cancel()
+        kotlinx.coroutines.delay(1_001)
+        assertEquals(3, checks.size)
+        request(false); debounce.onPullStarting()
+        kotlinx.coroutines.delay(1_001)
+        assertEquals(3, checks.size)
+        request(false)
+        kotlinx.coroutines.delay(1_001)
+        assertEquals(listOf(false, false, true, false), checks)
+        val scheduler = com.android.everytalk.service.SyncScheduler
+        val running = listOf(WorkInfo.State.RUNNING)
+        assertEquals(ExistingWorkPolicy.APPEND_OR_REPLACE, scheduler.immediatePolicy(running, false))
+        assertEquals(ExistingWorkPolicy.KEEP, scheduler.immediatePolicy(running + WorkInfo.State.BLOCKED, false))
+        assertEquals(ExistingWorkPolicy.KEEP, scheduler.immediatePolicy(running, true))
+        assertEquals(ExistingWorkPolicy.REPLACE, scheduler.immediatePolicy(listOf(WorkInfo.State.ENQUEUED), false))
+    }
+
     @Test fun `WorkRequest联网约束退避且LocalOnly不创建任何同步工作`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val request = com.android.everytalk.service.SyncScheduler.immediateWork(120000)
         assertEquals(androidx.work.NetworkType.CONNECTED, request.workSpec.constraints.requiredNetworkType)
         assertEquals(androidx.work.BackoffPolicy.EXPONENTIAL, request.workSpec.backoffPolicy)
         assertEquals(120000L, request.workSpec.initialDelay)
+        val periodic = com.android.everytalk.service.SyncScheduler.periodicWork().workSpec
+        assertEquals(900_000L, periodic.intervalDuration)
+        assertEquals(periodic.intervalDuration, periodic.initialDelay)
+        assertEquals(androidx.work.NetworkType.CONNECTED, periodic.constraints.requiredNetworkType)
         runCatching { androidx.work.WorkManager.initialize(context, androidx.work.Configuration.Builder().build()) }
         com.android.everytalk.service.SyncScheduler.scheduleIfEnabled(context)
         val manager = androidx.work.WorkManager.getInstance(context)
@@ -1015,13 +1258,22 @@ class SyncEngineTest {
         assertNotNull(b.chatDao().getSessionByUuid(session.uuid))
         assertEquals(1, b.chatDao().getMessagesForSession(b.chatDao().getSessionByUuid(session.uuid)!!.id).size)
         assertTrue(RoomSyncStore(a).pendingBatch().isEmpty())
-        val result = SyncEngine(api, RoomSyncStore(a), SyncStateStore(a), beforeComplete = {
+        val room = RoomSyncStore(a)
+        val store = object : SyncStore by room {
+            override suspend fun pendingBatch(maxItems: Int): List<PendingChangeSnapshot> {
+                assertEquals("资源就绪后不应再额外探测一条", 500, maxItems)
+                return room.pendingBatch(maxItems)
+            }
+        }
+        val result = SyncEngine(api, store, SyncStateStore(a), beforeComplete = {
             a.settingsDao().insertSetting(SystemSettingEntity("memory_enabled", "false"))
         }).runOnce()
         assertEquals(SyncRunResult.Completed, result)
-        assertEquals(SyncRunResult.Completed, run(a, api))
+        // 不在 A 上补跑第二轮，B 必须立刻能读到资源阶段产生的改动。
+        assertTrue(room.pendingBatch().isEmpty())
         run(b, api)
         assertEquals("false", b.settingsDao().getValue("memory_enabled"))
+        assertEquals(SyncRunResult.Completed, run(a, api))
     }
 
     @Test fun `限流续传保留截止时间且创建新尝试不累计指数退避`() = runBlocking {
@@ -1185,6 +1437,92 @@ class SyncEngineTest {
         assertEquals(JsonNull, change.payload.getValue("value").jsonObject["computerId"])
     }
 
+    @Test fun `重复解锁整批置顶分组和服务器选择不回写也不刷新界面`() = runBlocking {
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Context>(), AppDatabase::class.java)
+            .setQueryCallback({ sql, _ ->
+                if (sql.startsWith("SELECT", ignoreCase = true)) reads.incrementAndGet()
+            }, java.util.concurrent.Executor { it.run() }).build().also(databases::add)
+        val store = RoomSyncStore(db); val dao = db.settingsDao()
+        val sessions = List(260) { session("replay-$it") }
+        val computer = UUID.randomUUID().toString()
+        val group = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString("项目".toByteArray())
+        fun setting(kind: String, key: String, value: String) = UserSettingEntity(kind, key, value, updatedAt = 100, syncStatus = SyncStatus.SYNCED)
+        db.withTransaction {
+            sessions.forEach { db.chatDao().writeSession(it) }
+            dao.upsertUserSettings(sessions.flatMap { s -> listOf(
+                setting("conversation_settings", s.uuid, """{"computerId":"$computer"}"""),
+                setting("pinned_items", s.uuid, "{}"),
+                setting("memory_documents", s.uuid, """{"content":"会话摘要","generatedAt":100}"""),
+                setting("computer_workspaces", UUID.randomUUID().toString(),
+                    """{"computerId":"$computer","sessionId":"${s.uuid}","createdAt":100}"""),
+                setting("group_members", "$group.${s.uuid}", """{"conversationId":"${s.uuid}"}"""),
+            ) } + listOf(
+                setting("computers", computer, """{"displayName":"远端","host":"example.org","username":"user"}"""),
+                setting("selected_models", "text", """{"configId":"current"}"""),
+                setting("memory_switches", "default", """{"memoryEnabled":true}"""),
+                setting("mcp_servers", UUID.randomUUID().toString(), """{"localId":"mcp-test","endpoint":"https://example.org/mcp"}"""),
+                setting("web_search_configs", "a", "{}"), setting("web_search_configs", "b", "{}"),
+            ))
+        }
+        val before = SyncLocalChanges.revision.value
+        store.restoreUnlockedSettings()
+        assertEquals(before + 1, SyncLocalChanges.revision.value)
+        assertEquals(260, db.computerDao().getAllSelectionsSnapshot().size)
+        assertEquals(260, dao.getPinnedIds(false).size)
+        assertEquals(260, dao.getConversationGroups().single().conversationIds.size)
+        assertEquals(260, db.computerDao().getAllWorkspacesSnapshot().size)
+        assertEquals(260, db.memoryDao().getDocuments(MemoryDocumentEntity.KIND_CONVERSATION).size)
+        val times = List(5) {
+            reads.set(0)
+            kotlin.system.measureTimeMillis { store.restoreUnlockedSettings() }
+        }
+        val replayReads = reads.get()
+        println("replay260Ms=${times.sorted()[2]} reads=$replayReads notifications=${SyncLocalChanges.revision.value - before - 1}")
+        assertEquals(before + 1, SyncLocalChanges.revision.value)
+        val projector = SyncSettingsProjector(db, background = true)
+        val projection = List(4) {
+            reads.set(0)
+            kotlin.system.measureTimeMillis { projector.refresh() }
+        }
+        println("settings260Ms=${projection.sorted()[2]} reads=${reads.get()}")
+        assertTrue("解锁逐行查询：$replayReads", replayReads in 1 until sessions.size)
+        assertTrue("投影逐行查询：${reads.get()}", reads.get() in 1 until sessions.size)
+        dao.upsertUserSettings(listOf(setting("selected_models", "text", """{"configId":"next"}""")))
+        store.restoreUnlockedSettings()
+        assertEquals("next", dao.getValue("selected_api_config_id"))
+        assertEquals(before + 2, SyncLocalChanges.revision.value)
+    }
+
+    @Test fun `满额模型和语音配置重复解锁只更新变化的行`() = runBlocking {
+        val db = device(); val store = RoomSyncStore(db)
+        val models = List(200) { i -> UserSettingEntity("api_configs", "model-$i",
+            """{"model":"m$i","imageConfig":${i >= 160}}""", syncStatus = SyncStatus.SYNCED) }
+        val voices = List(50) { i -> UserSettingEntity("voice_configs", UUID.randomUUID().toString(),
+            """{"name":"voice-$i"}""", syncStatus = SyncStatus.SYNCED) }
+        db.settingsDao().upsertUserSettings(models + voices)
+        store.restoreUnlockedSettings()
+        val config = db.apiConfigDao().getTextConfig("model-0")!!
+        db.apiConfigDao().insertConfigs(listOf(config.copy(key = "local-only", isValid = true)))
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("CREATE TEMP TABLE config_writes (name TEXT)")
+        for (table in listOf("api_configs", "voice_backend_configs")) {
+            sql.execSQL("CREATE TEMP TRIGGER count_$table AFTER INSERT ON $table BEGIN INSERT INTO config_writes VALUES ('$table'); END")
+        }
+        repeat(3) {
+            val elapsed = kotlin.system.measureTimeMillis { store.restoreUnlockedSettings() }
+            println("restore 200 models + 50 voices: $elapsed ms")
+        }
+        db.settingsDao().upsertUserSettings(listOf(models.first().copy(value = """{"model":"updated"}""")))
+        store.restoreUnlockedSettings()
+        assertEquals(config.copy(model = "updated", key = "local-only", isValid = true), db.apiConfigDao().getTextConfig("model-0"))
+        assertEquals(40, db.apiConfigDao().getConfigs(true).size)
+        assertEquals(50, db.voiceConfigDao().getAll().size)
+        sql.query("SELECT COUNT(*) FROM config_writes").use { cursor ->
+            assertTrue(cursor.moveToFirst()); assertEquals(1, cursor.getInt(0))
+        }
+    }
+
     @Test fun `解锁重放先恢复服务器再恢复会话选择和工作区`() = runBlocking {
         val db = device(); val s = session(); db.chatDao().writeSession(s.copy(syncStatus = SyncStatus.SYNCED))
         val computerId = UUID.randomUUID().toString()
@@ -1200,6 +1538,48 @@ class SyncEngineTest {
         assertNotNull(db.computerDao().getWorkspace(computerId, s.id))
         val unlockedPending = store.pendingBatch()
         assertTrue(unlockedPending.toString(), unlockedPending.isEmpty())
+        // 两步删除之间业务行还存在，但不能再把会话绑定到已删除的服务器。
+        SyncSettingsProjector(db).markDeleted("computers", computerId)
+        val computer = db.computerDao().getComputer(computerId)!!
+        db.computerDao().upsertComputer(computer.copy(status = "DELETED"))
+        store.restoreUnlockedSettings()
+        assertNull(db.computerDao().getSelectedComputerId(s.id))
+    }
+
+    @Test fun `同页会话偏好每张表只写一次并保留本机字段且重放不重复写`() = runBlocking {
+        val db = device(); val dao = db.settingsDao(); val store = RoomSyncStore(db)
+        val models = "conversation_api_config_ids"
+        val toggles = "conversation_function_toggle_states"
+        dao.insertSetting(SystemSettingEntity(models, """{"other":"keep","s0":"old"}"""))
+        dao.insertSetting(SystemSettingEntity(toggles, """{"s0":{"localOnly":true}}"""))
+        val changes = (0 until 100).map { i ->
+            val session = seed(db, "s$i", count = 0)
+            PushChange("user_settings", UUID.randomUUID().toString(), false, buildJsonObject {
+                put("kind", "conversation_settings"); put("key", session.uuid); put("clientModifiedAt", 1000)
+                put("value", buildJsonObject {
+                    put("modelId", if (i == 0) JsonNull else JsonPrimitive("m$i")); put("mcpEnabled", true)
+                })
+            })
+        }
+        db.withTransaction {
+            // 用真实写入次数做断言，不受测试机器速度影响。
+            val sql = db.openHelper.writableDatabase
+            sql.execSQL("CREATE TEMP TABLE preference_writes (name TEXT)")
+            sql.execSQL("""CREATE TEMP TRIGGER count_preference_writes AFTER INSERT ON system_settings
+                WHEN NEW.`key` IN ('$models','$toggles') BEGIN INSERT INTO preference_writes VALUES(NEW.`key`); END""")
+            repeat(2) { store.applyPullPage(page(*changes.toTypedArray())) }
+            sql.query("SELECT COUNT(*), COUNT(DISTINCT name) FROM preference_writes").use {
+                assertTrue(it.moveToFirst()); assertEquals(2, it.getInt(0)); assertEquals(2, it.getInt(1))
+            }
+        }
+        val ids = syncJson.parseToJsonElement(dao.getValue(models)!!).jsonObject
+        assertEquals(100, ids.size); assertFalse("s0" in ids); assertEquals(JsonPrimitive("keep"), ids["other"])
+        val switches = syncJson.parseToJsonElement(dao.getValue(toggles)!!).jsonObject
+        assertEquals(JsonPrimitive(true), switches.getValue("s0").jsonObject["localOnly"])
+        for (i in 0 until 100) {
+            if (i > 0) assertEquals(JsonPrimitive("m$i"), ids["s$i"])
+            assertEquals(JsonPrimitive(true), switches.getValue("s$i").jsonObject["mcpEnabled"])
+        }
     }
 
     @Test fun `配置和会话设置先于引用到达后自动生效且不回传`() = runBlocking {
@@ -1410,6 +1790,33 @@ class SyncEngineTest {
         assertTrue(RoomSyncStore(db).pendingBatch().any { it.change.deleted && it.change.id == tombstone.uuid })
     }
 
+    @Test fun `旧版 Cloudflare 连接拒绝后只补传一次且删除沿用原键`() = runBlocking {
+        val db = device(); val dao = db.settingsDao()
+        val id = "cloudflare_${UUID.randomUUID()}"
+        val computer = com.android.everytalk.data.computer.Computer(
+            id = id, displayName = "CF", host = "cloudflare", port = 443, username = "cloudflare",
+            provider = com.android.everytalk.data.computer.ComputerProvider.CLOUDFLARE,
+            authKind = com.android.everytalk.data.computer.ComputerAuthKind.PASSWORD,
+            runMode = com.android.everytalk.data.computer.ComputerRunMode.DIRECT,
+        ).toEntity(syncJson)
+        db.computerDao().upsertComputer(computer)
+        val projector = SyncSettingsProjector(db, userId = "test", background = true)
+        projector.refresh()
+        val row = requireNotNull(dao.getUserSetting("computers", id))
+        dao.insertSetting(SystemSettingEntity("sync_rejected:user_settings:${row.uuid}", "INVALID_USER_SETTING"))
+        repeat(2) { attempt ->
+            dao.upsertUserSettings(listOf(row.copy(syncStatus = SyncStatus.LOCAL_ONLY)))
+            projector.refresh(onlyRejected = true)
+            assertEquals(if (attempt == 0) SyncStatus.PENDING else SyncStatus.LOCAL_ONLY, dao.getUserSettingByUuid(row.uuid)?.syncStatus)
+        }
+        projector.markDeleted("computers", id)
+        val deletion = RoomSyncStore(db).pendingBatch().single { it.change.id == row.uuid }.change
+        assertTrue(deletion.deleted)
+        assertEquals(id, deletion.payload["key"]?.jsonPrimitive?.content)
+        assertEquals(JsonObject(emptyMap()), deletion.payload["value"])
+        assertNotEquals(id, syncStableSettingKey("mcp_servers", id))
+    }
+
     @Test fun `删除旧版非 UUID 服务器使用稳定同步 key`() = runBlocking {
         val db = device()
         val legacyId = "cloudflare_legacy-server"
@@ -1499,6 +1906,50 @@ class SyncEngineTest {
         }
         assertEquals(1, api.pushes)
         assertTrue(RoomSyncStore(db).pendingBatch().isEmpty())
+    }
+
+    @Test fun `批量投影会话保留删除和显式空提示词且下一轮读取最新值`() = runBlocking {
+        // 只计 SQL 模板，不记录配置内容。批量刷新不应随着会话数增加逐条回查设置。
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Context>(), AppDatabase::class.java)
+            .setQueryCallback({ sql, _ ->
+                if (sql.startsWith("SELECT", ignoreCase = true)) reads.incrementAndGet()
+            }, java.util.concurrent.Executor { it.run() })
+            .build().also(databases::add)
+        val settings = db.settingsDao(); val store = RoomSyncStore(db)
+        val sessions = List(260) { session("batch-$it") }
+        sessions.forEach { db.chatDao().writeSession(it) }
+        val rows = sessions.mapIndexed { i, session ->
+            UserSettingEntity("conversation_settings", session.uuid, if (i == 1) """{"systemPrompt":""}""" else "{}",
+                deleted = i == 0, syncStatus = SyncStatus.SYNCED)
+        }
+        settings.upsertUserSettings(rows)
+        db.chatDao().writeMessages(sessions.take(3).flatMap { s ->
+            (1..3).map { n -> Message(id = "${s.id}-$n", text = "旧提示$n", sender = Sender.System,
+                timestamp = n.toLong()).toEntity(s.id).copy(deleted = n == 3) }
+        })
+        // 没有会话实体的直写配置也要受保护，不能因为本轮没有业务投影而跳过。
+        val detached = UserSettingEntity("conversation_settings", session("late").uuid, """{"systemPrompt":"晚到"}""")
+        settings.upsertUserSettings(listOf(detached))
+        val projector = SyncSettingsProjector(db, background = true)
+        repeat(3) {
+            reads.set(0)
+            val elapsed = kotlin.system.measureTimeMillis { projector.refresh() }
+            val count = reads.get()
+            println("settings260Ms=$elapsed reads=$count")
+            assertTrue("不应按会话逐条查库：$count", count in 1 until sessions.size)
+            store.restoreUnlockedSettings()
+        }
+        assertEquals(detached, settings.getUserSetting(detached.kind, detached.key))
+        settings.upsertUserSettings(listOf(detached.copy(value = """{"systemPrompt":"https://example.org/?token=private"}""")))
+        SyncSettingsProjector(db, userId = "user", background = true).refresh()
+        assertEquals("ACCOUNT_KEY_UNAVAILABLE", settings.getValue("sync_rejected:user_settings:${detached.uuid}"))
+        suspend fun current(i: Int) = settings.getUserSetting("conversation_settings", sessions[i].uuid)!!
+        assertEquals(rows[0], current(0)); assertEquals(rows[1], current(1))
+        assertEquals("旧提示2", syncJson.parseToJsonElement(current(2).value).jsonObject["systemPrompt"]!!.jsonPrimitive.content)
+        val edited = rows[2].copy(value = """{"systemPrompt":"编辑后"}""")
+        settings.upsertUserSettings(listOf(edited)); projector.refresh()
+        assertEquals(edited, current(2))
     }
 
     @Test fun `旧提示词回填后编辑或清空跨设备保留且功能标签不回传`() = runBlocking {
@@ -1642,5 +2093,46 @@ class SyncEngineTest {
         assertEquals(listOf("tool-name"), b.chatDao().getMessageByUuid(original.uuid)!!.enabledToolIds)
         assertEquals(literal, api.rows.getValue("messages" to original.uuid).payload["displaySegments"])
         assertTrue(RoomSyncStore(a).pendingBatch().isEmpty())
+    }
+
+    @Test fun `空同步同轮不重复全量投影且中途本地改配置立即重新封存`() = runBlocking {
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Context>(), AppDatabase::class.java)
+            .setQueryCallback({ sql, _ ->
+                if (sql.contains("FROM user_settings", ignoreCase = true) && !sql.contains("sync_status = 'PENDING'", ignoreCase = true)) {
+                    reads.incrementAndGet()
+                }
+            }, java.util.concurrent.Executor { it.run() }).build().also(databases::add)
+        val store = RoomSyncStore(db)
+        db.apiConfigDao().insertConfigs(listOf(com.android.everytalk.data.DataClass.ApiConfig(
+            "https://example.org/v1", "", "m1", "OpenAI", "cfg-1", "模型",
+        ).toEntity()))
+        store.prepareForSync()
+        val afterPrepare = reads.get()
+        assertTrue(afterPrepare > 0)
+        // 空拉取页和两次待上传检查期间没有任何写库，不能重复全表投影。
+        reads.set(0)
+        store.applyPullPage(PullResponse(emptyList(), 0, false, 1, 0))
+        assertEquals(0, reads.get())
+        assertTrue(store.pendingBatch().isNotEmpty())
+        assertEquals(0, reads.get())
+        // 模拟网络等待期间本机修改了配置：空页不写远端记录，无需提前投影；紧随其后的 pendingBatch 必须立刻封存新值。
+        db.apiConfigDao().insertConfigs(listOf(com.android.everytalk.data.DataClass.ApiConfig(
+            "https://example.org/v1", "", "m2", "OpenAI", "cfg-1", "模型",
+        ).toEntity()))
+        store.applyPullPage(PullResponse(emptyList(), 0, false, 1, 0))
+        assertEquals(0, reads.get())
+        val pending = store.pendingBatch().single { it.change.entity == "user_settings" && it.change.payload["key"]?.jsonPrimitive?.content == "cfg-1" }
+        assertTrue(reads.get() > 0)
+        assertEquals("m2", pending.change.payload.getValue("value").jsonObject["model"]?.jsonPrimitive?.content)
+        // 非空 user_settings 页到达前若本机又有新修改，必须先投影封存，防止被较旧的远端页覆盖。
+        reads.set(0)
+        db.apiConfigDao().insertConfigs(listOf(com.android.everytalk.data.DataClass.ApiConfig(
+            "https://example.org/v1", "", "m3", "OpenAI", "cfg-1", "模型",
+        ).toEntity()))
+        val remote = SyncPayloadMapper.userSetting(UserSettingEntity("api_configs", "cfg-1", """{"model":"stale"}""", updatedAt = 1))
+        store.applyPullPage(page(remote, since = 0))
+        assertTrue(reads.get() > 0)
+        assertEquals("m3", db.apiConfigDao().getTextConfig("cfg-1")!!.model)
     }
 }

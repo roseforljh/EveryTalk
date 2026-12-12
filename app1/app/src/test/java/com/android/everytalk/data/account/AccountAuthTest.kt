@@ -24,12 +24,18 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
 import java.net.URI
 import java.net.URLDecoder
 import java.util.Base64
 
-/** 不依赖真实账号，直接验证出站请求、回调边界和加密存储边界的状态变化。 */
+/**
+ * 不依赖真实账号，直接验证出站请求、回调边界和加密存储边界的状态变化。
+ * Debug 构建的失败路径会写 android.util.Log，因此需要 Robolectric 提供平台日志实现。
+ */
 @OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(androidx.test.ext.junit.runners.AndroidJUnit4::class)
+@org.robolectric.annotation.Config(sdk = [34], application = android.app.Application::class)
 class AccountAuthTest {
     private val config = AccountAuthConfig("https://example.supabase.co", "sb_publishable_test-public-key", "everytalk://oauth/account")
     private val user = AccountUser("user-1", "hello@example.com", "2026-10-09T00:00:00Z")

@@ -144,16 +144,17 @@ internal object ModelStreamRelay {
 
     /** 创建失败一律回退直连。ponytail: 创建成功但响应丢失时后端会多跑一次，等同用户重发。 */
     private suspend fun create(client: HttpClient, account: AccountManager, base: String, envelope: Envelope): Run? {
+        var rejectedToken: String? = null
         for (attempt in 0..1) {
             try {
-                val token = account.accessTokenForOwnedServer(forceRefresh = attempt > 0) ?: return null
+                val token = account.accessTokenForOwnedServer(rejectedToken = rejectedToken) ?: return null
                 val response = client.preparePost("$base/v1/chat/runs") {
                     header(HttpHeaders.Authorization, "Bearer $token")
                     contentType(ContentType.Application.Json)
                     setBody(envelope.json)
                     timeout { connectTimeoutMillis = 15_000; requestTimeoutMillis = 120_000; socketTimeoutMillis = 120_000 }
                 }.execute { response -> response.status.value to response.bodyAsText() }
-                if (response.first == 401 && attempt == 0) continue
+                if (response.first == 401 && attempt == 0) { rejectedToken = token; continue }
                 if (response.first != 200) {
                     Log.w(TAG, "relay unavailable status=${response.first}, falling back to direct")
                     return null
@@ -219,12 +220,12 @@ internal object ModelStreamRelay {
         var offset = 0L
         var failingSince = 0L
         var backoff = 1_000L
-        var forceRefresh = false
+        var rejectedToken: String? = null
         val buffer = ByteArray(8 * 1024)
         while (true) {
             try {
-                val token = account.accessTokenForOwnedServer(forceRefresh) ?: throw RunGoneException("登录已失效，云端任务无法续接")
-                forceRefresh = false
+                val token = account.accessTokenForOwnedServer(rejectedToken = rejectedToken) ?: throw RunGoneException("登录已失效，云端任务无法续接")
+                rejectedToken = null
                 val finished = client.prepareGet("$base/v1/chat/runs/${run.id}/stream") {
                     parameter("offset", offset)
                     header(HttpHeaders.Authorization, "Bearer $token")
@@ -246,7 +247,7 @@ internal object ModelStreamRelay {
                             }
                             true
                         }
-                        401 -> { forceRefresh = true; false }
+                        401 -> { rejectedToken = token; false }
                         404, 410 -> throw RunGoneException("云端任务已失败或过期")
                         else -> false
                     }

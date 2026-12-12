@@ -114,6 +114,8 @@ internal class BoundedByteLineReader(
     }
 
     private val readBuffer = ByteArray(8192)
+    // 一条连接只保留一块短行缓冲。超长行临时扩容，读完即释放，不让大响应常驻。
+    private val shortLine = ByteArray(minOf(maxLineBytes, readBuffer.size.toLong()).toInt())
     private var readOffset = 0
     private var readLimit = 0
     private var skipLfAfterCr = false
@@ -122,17 +124,22 @@ internal class BoundedByteLineReader(
         private set
 
     suspend fun readLine(absoluteByteLimit: Long, reportedLimit: Long): String? {
-        var line = ByteArray(minOf(maxLineBytes, 8192L).toInt())
+        var line = shortLine
         var lineSize = 0
 
         while (true) {
-            val value = readNextByte() ?: run {
-                skipLfAfterCr = false
-                return line.takeIf { lineSize > 0 }?.let {
-                    String(it, 0, lineSize, Charsets.UTF_8)
+            // 只在缓冲区耗尽时挂起，避免每个字节都进入挂起函数并装箱。
+            if (readOffset >= readLimit) {
+                currentCoroutineContext().ensureActive()
+                readLimit = source.readAvailable(readBuffer)
+                readOffset = 0
+                if (readLimit < 0) {
+                    skipLfAfterCr = false
+                    return if (lineSize == 0) null else String(line, 0, lineSize, Charsets.UTF_8)
                 }
+                if (readLimit == 0) continue
             }
-
+            val value = readBuffer[readOffset++].toInt() and 0xff
             totalBytesRead++
             if (totalBytesRead > absoluteByteLimit) {
                 val error = ResponseBodyTooLargeException(reportedLimit)
@@ -158,24 +165,12 @@ internal class BoundedByteLineReader(
                         throw error
                     }
                     if (lineSize == line.size) {
-                        line = line.copyOf(minOf(maxLineBytes.toInt(), line.size * 2))
+                        line = line.copyOf(minOf(maxLineBytes, line.size * 2L).toInt())
                     }
                     line[lineSize++] = value.toByte()
                 }
             }
         }
-    }
-
-    private suspend fun readNextByte(): Int? {
-        while (readOffset >= readLimit) {
-            currentCoroutineContext().ensureActive()
-            val read = source.readAvailable(readBuffer)
-            if (read < 0) return null
-            if (read == 0) continue
-            readOffset = 0
-            readLimit = read
-        }
-        return readBuffer[readOffset++].toInt() and 0xff
     }
 }
 

@@ -638,7 +638,7 @@ private fun addMessageInternal(message: Message, isImageGeneration: Boolean) {
 
         val buffer = StreamingBuffer(
             messageId = messageId,
-            onUpdate = { _, delta ->
+            onUpdate = { delta ->
                 if (delta.isNotEmpty()) {
                     streamingMessageStateManager.appendText(messageId, delta)
                     // 有序正文跟随同一缓冲批次落入消息，避免每个模型 token 都触发整表重算。

@@ -454,7 +454,10 @@ class ComputerCredentialStore private constructor(private val context: Context, 
 
     /** 只记录修改时刻；恢复远端凭据时关闭此记录，避免把下载当成新的本地编辑。 */
     private fun recordMutation(scope: String) {
-        if (!recordSyncChanges || scope.startsWith("oauth-verifier:")) return
+        // PKCE 草稿和失效指纹只属于本机。清理这些标记不能再唤醒一次同步，正式授权和撤销仍登记。
+        if (!recordSyncChanges || scope.startsWith("oauth-verifier:") ||
+            scope.startsWith("agent-authorization:mcp:pending:") ||
+            scope.startsWith("agent-authorization:mcp:rejected-token:")) return
         val mutations = context.getSharedPreferences("sync_credential_mutations", Context.MODE_PRIVATE)
         check(mutations.edit().putLong(scope, maxOf(System.currentTimeMillis(), mutations.getLong(scope, 0) + 1)).commit())
         com.android.everytalk.service.SyncScheduler.request(context)
@@ -516,7 +519,7 @@ class ComputerCredentialStore private constructor(private val context: Context, 
     private fun fileForScope(scope: String): File {
         val name = MessageDigest.getInstance("SHA-256")
             .digest(scope.toByteArray(Charsets.UTF_8))
-            .joinToString("") { byte -> "%02x".format(byte) }
+            .toHexString()
         return File(rootDirectory, "$name.bin")
     }
 
