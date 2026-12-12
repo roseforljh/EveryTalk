@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.34.0](https://github.com/roseforljh/EveryTalk/compare/v1.33.0...v1.34.0) (2026-12-12)
+
+
+### Features
+
+* **android:** 左侧栏分组上方新增可折叠最近十条会话区域 ([21271c4](https://github.com/roseforljh/EveryTalk/commit/21271c4be9a35dbcc71578058ccd0a681a3d97a3))
+
+
+### Bug Fixes
+
+* **android:** 优化云同步、连接复用、凭据与附件恢复及启动加载性能 ([d5f83e2](https://github.com/roseforljh/EveryTalk/commit/d5f83e283c055aecb66b35c3bb105a0939278905))
+* **android:** 修复冷启动状态栏闪回、开屏硬切与误弹骨架屏 ([4e622d5](https://github.com/roseforljh/EveryTalk/commit/4e622d553a5b8601499110a1d62a60ce92dc71e3))
+
 ## [1.33.0](https://github.com/roseforljh/EveryTalk/compare/v1.32.1...v1.33.0) (2026-11-30)
 
 
