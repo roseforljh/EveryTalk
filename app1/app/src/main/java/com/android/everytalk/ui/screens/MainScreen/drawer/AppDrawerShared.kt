@@ -57,6 +57,7 @@ import com.android.everytalk.ui.components.dialog.appDialogTextFieldColors
 
 // Helper data class for processed items
 internal data class ProcessedDrawerItems(
+    val recent: List<FilteredConversationItem>,
     val pinned: List<FilteredConversationItem>,
     val custom: Map<String, List<FilteredConversationItem>>,
     val ungrouped: List<FilteredConversationItem>

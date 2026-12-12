@@ -419,6 +419,7 @@
     <string name="drawer_clear_history">清空记录</string>
     <string name="drawer_text_generation">文本生成</string>
     <string name="drawer_image_generation">图像生成</string>
+    <string name="drawer_recent">最近</string>
     <string name="drawer_groups">分组</string>
     <string name="drawer_create_group">创建分组</string>
     <string name="drawer_no_groups">暂无分组</string>

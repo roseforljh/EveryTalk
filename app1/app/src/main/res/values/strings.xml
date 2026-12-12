@@ -420,6 +420,7 @@
     <string name="drawer_clear_history">Clear history</string>
     <string name="drawer_text_generation">Text generation</string>
     <string name="drawer_image_generation">Image generation</string>
+    <string name="drawer_recent">Recent</string>
     <string name="drawer_groups">Groups</string>
     <string name="drawer_create_group">Create group</string>
     <string name="drawer_no_groups">No groups yet</string>

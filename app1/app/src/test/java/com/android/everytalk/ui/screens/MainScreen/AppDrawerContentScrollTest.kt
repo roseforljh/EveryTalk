@@ -154,4 +154,84 @@ class AppDrawerContentScrollTest {
             }
         }
     }
+
+    @Test
+    fun `最近区域位于分组上方支持展开收起并按最新顺序显示最多十个会话`() {
+        stopKoin()
+        val conversations = List(15) { index ->
+            listOf(Message(id = "session_$index", text = "Session $index", sender = Sender.User))
+        }
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val recentLabel = context.getString(R.string.drawer_recent)
+        val groupsLabel = context.getString(R.string.drawer_groups)
+        var expandedGroups by mutableStateOf(emptySet<String>())
+        var clickedSessionId by mutableStateOf<String?>(null)
+
+        composeRule.setContent {
+            MaterialTheme {
+                AppDrawerContent(
+                    historicalConversations = conversations,
+                    loadedHistoryIndex = null,
+                    currentConversationId = "",
+                    onConversationSearchClick = {},
+                    onConversationClick = { _, sessionId -> clickedSessionId = sessionId },
+                    onImageGenerationConversationClick = { _, _ -> },
+                    onNewChatClick = {},
+                    onRenameRequest = { _, _ -> },
+                    onDeleteRequest = {},
+                    onClearAllConversationsRequest = {},
+                    onClearAllImageGenerationConversationsRequest = {},
+                    showClearImageHistoryDialog = false,
+                    onShowClearImageHistoryDialog = {},
+                    onDismissClearImageHistoryDialog = {},
+                    getPreviewForIndex = { index -> "Recent Item $index" },
+                    getFullTextForIndex = { index -> "Recent Item $index" },
+                    onAppInfoClick = {},
+                    onImageGenerationClick = {},
+                    isLoadingHistoryData = false,
+                    isImageGenerationMode = false,
+                    expandedItemIndex = null,
+                    onExpandItem = {},
+                    pinnedIds = setOf("session_1"),
+                    onTogglePin = {},
+                    // 将前 12 条会话都放进分组中，验证不展开分组时“最近”仍能直达最新 10 条。
+                    conversationGroups = mapOf("项目A" to (0 until 12).map { "session_$it" }),
+                    onCreateGroup = {},
+                    onRenameGroup = { _, _ -> },
+                    onDeleteGroup = {},
+                    onMoveConversationToGroup = { _, _, _ -> },
+                    expandedGroups = expandedGroups,
+                    onToggleGroup = { key ->
+                        expandedGroups = if (key in expandedGroups) expandedGroups - key else expandedGroups + key
+                    },
+                    modifier = Modifier.height(1200.dp),
+                )
+            }
+        }
+
+        val recentTop = composeRule.onNodeWithText(recentLabel).assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top
+        val groupsTop = composeRule.onNodeWithText(groupsLabel).assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top
+        org.junit.Assert.assertTrue("最近区域必须位于分组上方", recentTop < groupsTop)
+        // 默认收起：分组内的第 0 条不在列表中。
+        assertEquals(0, composeRule.onAllNodesWithText("Recent Item 0").fetchSemanticsNodes().size)
+
+        // 点击展开“最近”：显示最新 10 条（0..9），第 0 条最靠上，第 10 条不在最近内。
+        composeRule.onNodeWithText(recentLabel).performClick()
+        composeRule.waitForIdle()
+        val itemTops = (0 until 10).map { i ->
+            composeRule.onNodeWithText("Recent Item $i").fetchSemanticsNode().positionInRoot.y
+        }
+        composeRule.onNodeWithText("Recent Item 0").assertIsDisplayed()
+        org.junit.Assert.assertTrue("最新的会话必须在最上面", itemTops.zipWithNext().all { (a, b) -> a < b })
+        assertEquals(0, composeRule.onAllNodesWithText("Recent Item 10").fetchSemanticsNodes().size)
+
+        // 点击最近条目可正常切换会话。
+        composeRule.onNodeWithText("Recent Item 0").performTouchInput { click() }
+        composeRule.runOnIdle { assertEquals("session_0", clickedSessionId) }
+
+        // 再次点击“最近”收起。
+        composeRule.onNodeWithText(recentLabel).performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, composeRule.onAllNodesWithText("Recent Item 0").fetchSemanticsNodes().size)
+    }
 }

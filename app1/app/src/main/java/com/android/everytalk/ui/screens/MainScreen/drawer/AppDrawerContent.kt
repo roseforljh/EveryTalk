@@ -106,6 +106,8 @@ fun AppDrawerContent(
     var showDeleteConfirm by remember(sessionKey) { mutableStateOf(false) }
     var showClearAllConfirm by remember(sessionKey) { mutableStateOf(false) }
     var longPressPosition by remember(sessionKey) { mutableStateOf<Offset?>(null) } // 长按位置，用于定位弹出菜单
+    // 同一会话可同时出现在“最近”与“分组/会话”中，记录触发长按的区域键以避免同时弹出两个菜单。
+    var expandedItemSection by remember(sessionKey) { mutableStateOf<String?>(null) }
     var renamingIndex by remember(sessionKey) { mutableStateOf<Int?>(null) }
     var showCreateGroupDialog by remember(sessionKey) { mutableStateOf(false) }
     var showMoveToGroupDialog by remember(sessionKey) { mutableStateOf<Int?>(null) }
@@ -123,6 +125,7 @@ fun AppDrawerContent(
     LaunchedEffect(expandedItemIndex) {
         if (expandedItemIndex == null) {
             longPressPosition = null
+            expandedItemSection = null
         }
     }
     // 解析会话稳定ID的辅助函数（与 AppViewModel 中的逻辑一致）
@@ -153,7 +156,9 @@ fun AppDrawerContent(
                     }
                 }
             }
-            ProcessedDrawerItems(pinned, custom, ungrouped)
+            // historicalConversations 已按最后操作时间倒序排列（含分组内、已置顶与未分组），直接取前 10 条。
+            val recent = baseItems.take(DRAWER_RECENT_LIMIT)
+            ProcessedDrawerItems(recent, pinned, custom, ungrouped)
         }
     }.value
     // 先只渲染最新 10 个未分组会话；当前会话更靠后时多渲染到它为止。底部顶着阻尼拉过一段松手再加 10 个。
@@ -169,8 +174,15 @@ fun AppDrawerContent(
         onLoad = { ungroupedPageLimit = ungroupedLimit + DRAWER_PAGE_SIZE },
     )
     @Composable
-    fun ConversationItem(itemData: FilteredConversationItem, modifier: Modifier = Modifier) {
+    fun ConversationItem(
+        itemData: FilteredConversationItem,
+        sectionKey: String,
+        modifier: Modifier = Modifier,
+    ) {
         val isPinned = itemData.stableId in pinnedIds
+        val effectiveExpandedIndex = expandedItemIndex?.takeIf {
+            expandedItemSection == null || expandedItemSection == sectionKey
+        }
         Box(
             modifier = modifier
                 .fillMaxWidth()
@@ -203,15 +215,18 @@ fun AppDrawerContent(
                 },
                 isPinned = isPinned,
                 isRunning = itemData.stableId in runningConversationIds,
-                expandedItemIndex = expandedItemIndex,
+                expandedItemIndex = effectiveExpandedIndex,
                 onExpandItem = { index, position ->
-                    val newIndex = if (expandedItemIndex == index) null else index
+                    val isClosing = expandedItemIndex == index && expandedItemSection == sectionKey
+                    val newIndex = if (isClosing) null else index
+                    expandedItemSection = if (newIndex != null) sectionKey else null
                     onExpandItem(newIndex)
                     if (newIndex != null) {
                         longPressPosition = position
                     }
                 },
                 onCollapseMenu = {
+                    expandedItemSection = null
                     onExpandItem(null)
                 },
                 longPressPositionForMenu = longPressPosition,
@@ -296,12 +311,59 @@ fun AppDrawerContent(
                         onImageGenerationClick = onImageGenerationClick,
                     )
                 }
+                // --- "最近" 区域（位于分组/项目上方，样式与展开收起交互保持一致） ---
+                item(key = "drawer_recent_section") {
+                    val isRecentSectionExpanded = expandedGroups.contains(RECENT_SECTION_EXPANDED_KEY)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 8.dp, top = 16.dp, bottom = 8.dp)
+                                .heightIn(min = 32.dp)
+                                .clickable { onToggleGroup(RECENT_SECTION_EXPANDED_KEY) },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.drawer_recent),
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = isRecentSectionExpanded,
+                            enter = expandVertically(animationSpec = tween(300)) + fadeIn(animationSpec = tween(300)),
+                            exit = shrinkVertically(animationSpec = tween(300)) + fadeOut(animationSpec = tween(300)),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (!isLoadingHistoryData && processedItems.recent.isEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 12.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            stringResource(R.string.drawer_no_chat_history),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                } else {
+                                    processedItems.recent.forEach { itemData ->
+                                        ConversationItem(itemData = itemData, sectionKey = RECENT_SECTION_EXPANDED_KEY)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // --- "分组" 标题行 ---
                 item(key = "drawer_group_section_header") {
                     Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 8.dp, top = 16.dp, bottom = 8.dp)
+                    .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp)
                     .clickable {
                         isAddGroupButtonVisible = !isGroupSectionExpanded
                         onToggleGroupSection()
@@ -397,7 +459,7 @@ fun AppDrawerContent(
                                                 Column(modifier = Modifier.fillMaxWidth()) {
                                                     if (groupItems.isNotEmpty()) {
                                                         groupItems.forEach { itemData ->
-                                                            ConversationItem(itemData)
+                                                            ConversationItem(itemData = itemData, sectionKey = "group:$groupName")
                                                         }
                                                     } else {
                                                         Box(
@@ -479,7 +541,7 @@ fun AppDrawerContent(
                                 ) {
                                     Column(modifier = Modifier.fillMaxWidth()) {
                                         processedItems.pinned.forEach { itemData ->
-                                            ConversationItem(itemData)
+                                            ConversationItem(itemData = itemData, sectionKey = "pinned")
                                         }
                                     }
                                 }
@@ -492,6 +554,7 @@ fun AppDrawerContent(
                         ) { itemData ->
                             ConversationItem(
                                 itemData = itemData,
+                                sectionKey = "ungrouped",
                                 modifier = Modifier.animateItem(placementSpec = tween(300)),
                             )
                         }
@@ -691,3 +754,5 @@ fun AppDrawerContent(
 }
 
 private const val DRAWER_PAGE_SIZE = 10
+private const val DRAWER_RECENT_LIMIT = 10
+private const val RECENT_SECTION_EXPANDED_KEY = "__section_recent__"
