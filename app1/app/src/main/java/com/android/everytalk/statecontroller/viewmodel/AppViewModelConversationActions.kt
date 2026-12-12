@@ -156,8 +156,8 @@ import java.util.TimeZone
         restoredMessageDraft.value?.let(::consumeRestoredMessageDraft)
         dismissSourcesDialog()
         apiHandler.detachTextConversationUi()
-        val loadGeneration = stateHolder._historyLoadGeneration.value + 1L
-        stateHolder._historyLoadGeneration.value = loadGeneration
+        val loadToken = ++textHistoryLoadToken
+        stateHolder._historyLoadGeneration.value += 1L
         stateHolder._isLoadingHistory.value = true
         val previousHistoryLoadJob = textHistoryLoadJob
         textHistoryLoadJob?.cancel()
@@ -180,17 +180,17 @@ import java.util.TimeZone
                     historyBeforeSave = historyBeforeSave,
                     historyAfterSave = stateHolder._historicalConversations.value,
                 )
-                if (resolvedIndex < 0 || !isCurrentHistoryLoad(loadGeneration, stateHolder._historyLoadGeneration.value)) return@launch
+                if (resolvedIndex < 0 || !isCurrentHistoryLoad(loadToken, textHistoryLoadToken)) return@launch
                 historyController.loadTextHistory(resolvedIndex)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("AppViewModel", "Error preparing text history load", e)
-                if (isCurrentHistoryLoad(loadGeneration, stateHolder._historyLoadGeneration.value)) {
+                if (isCurrentHistoryLoad(loadToken, textHistoryLoadToken)) {
                     showSnackbar("加载文本历史对话失败: ${e.message}")
                 }
             } finally {
-                if (isCurrentHistoryLoad(loadGeneration, stateHolder._historyLoadGeneration.value)) {
+                if (isCurrentHistoryLoad(loadToken, textHistoryLoadToken)) {
                     stateHolder._isLoadingHistory.value = false
                 }
             }

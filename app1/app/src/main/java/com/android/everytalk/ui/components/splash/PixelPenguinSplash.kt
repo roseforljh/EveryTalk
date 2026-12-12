@@ -33,26 +33,21 @@ private const val MAX_SPLASH_DISPLAY_MS = 2_000L
 @Composable
 fun PixelPenguinSplash(
     modifier: Modifier = Modifier,
-    onFinalFrameVisible: () -> Unit,
+    onImageReady: () -> Unit,
     onFinished: () -> Unit,
 ) {
     val context = LocalContext.current
     val isDarkTheme = isSystemInDarkTheme()
-    val currentOnFinalFrameVisible = rememberUpdatedState(onFinalFrameVisible)
     val currentOnFinished = rememberUpdatedState(onFinished)
     val animationFinished = remember { mutableStateOf(false) }
-    val mainContentStarted = remember { mutableStateOf(false) }
     val splashFinished = remember { mutableStateOf(false) }
+    val isFadingOut = remember { mutableStateOf(false) }
     val splashAlpha = remember { Animatable(1f) }
 
-    /** 确保主界面和启动屏完成回调都只执行一次。 */
+    /** 正常结束、加载失败和超时只关闭一次；失败时由宿主直接显示主界面。 */
     fun finishSplash() {
         if (splashFinished.value) return
         splashFinished.value = true
-        if (!mainContentStarted.value) {
-            mainContentStarted.value = true
-            currentOnFinalFrameVisible.value()
-        }
         currentOnFinished.value()
     }
 
@@ -65,24 +60,31 @@ fun PixelPenguinSplash(
             .build()
     }
 
-    // 部分厂商系统可能不触发 GIF 结束回调。超过上限后直接进入主界面，避免永久白屏。
+    // 部分厂商系统可能不触发 GIF 结束回调。超过上限时若尚未进入淡出则平滑淡出退出，
+    // 已在淡出中则等待淡出完成，避免半透明阶段被硬切移除造成闪烁。
     LaunchedEffect(Unit) {
         delay(MAX_SPLASH_DISPLAY_MS)
-        finishSplash()
-    }
-
-    LaunchedEffect(animationFinished.value) {
-        if (animationFinished.value && !splashFinished.value) {
-            if (!mainContentStarted.value) {
-                mainContentStarted.value = true
-                currentOnFinalFrameVisible.value()
-            }
-            delay(FINISHED_FRAME_HOLD_MS)
+        if (!isFadingOut.value && !splashFinished.value) {
+            isFadingOut.value = true
             splashAlpha.animateTo(
                 targetValue = 0f,
                 animationSpec = tween(durationMillis = FADE_OUT_DURATION_MS),
             )
             finishSplash()
+        }
+    }
+
+    LaunchedEffect(animationFinished.value) {
+        if (animationFinished.value && !splashFinished.value && !isFadingOut.value) {
+            delay(FINISHED_FRAME_HOLD_MS)
+            if (!isFadingOut.value && !splashFinished.value) {
+                isFadingOut.value = true
+                splashAlpha.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = FADE_OUT_DURATION_MS),
+                )
+                finishSplash()
+            }
         }
     }
 
@@ -113,6 +115,8 @@ fun PixelPenguinSplash(
             } else {
                 null
             },
+            // 图片就绪后主界面可与动画并行加载，不依赖厂商是否回调 GIF 播放结束。
+            onSuccess = { onImageReady() },
             onError = { finishSplash() },
         )
     }

@@ -196,14 +196,13 @@ class LauncherIconResourceTest {
             "GIF splash must have a two-second fail-safe",
             splashSourceText.contains("MAX_SPLASH_DISPLAY_MS = 2_000L") &&
                 splashSourceText.contains("delay(MAX_SPLASH_DISPLAY_MS)") &&
-                splashSourceText.contains("currentOnFinalFrameVisible.value()") &&
+                splashSourceText.contains("onError = { finishSplash() }") &&
                 splashSourceText.contains("currentOnFinished.value()"),
         )
         assertFalse("GIF playback must not use a fixed main-content delay", splashSourceText.contains("MAIN_CONTENT_START_DELAY_MS"))
         assertTrue(
-            "Main UI warm-up must start only after the final animation frame is visible",
-            splashSourceText.indexOf("currentOnFinalFrameVisible.value()") in
-                0 until splashSourceText.indexOf("delay(FINISHED_FRAME_HOLD_MS)"),
+            "Main UI warm-up must start when the GIF is ready without waiting for playback to end",
+            splashSourceText.contains("onSuccess = { onImageReady() }"),
         )
         assertTrue("GIF splash must hold its finished frame for 0.2 seconds", splashSourceText.contains("200L"))
         val normalCompletionBranch = splashSourceText
@@ -228,7 +227,9 @@ class LauncherIconResourceTest {
         )
         assertTrue(
             "Main content must start only after the splash becomes visible",
-            mainActivityText.contains("onFinalFrameVisible = { mainContentStarted = true }") &&
+            mainActivityText.contains("mainContentStarted by remember { mutableStateOf(!showAnimatedSplash) }") &&
+                mainActivityText.contains("onImageReady = { mainContentStarted = true }") &&
+                mainActivityText.substringAfter("onFinished = {").substringBefore("}").contains("mainContentStarted = true") &&
                 mainActivityText.indexOf("PixelPenguinSplash(") in 0 until mainActivityText.indexOf("if (mainContentStarted)"),
         )
         assertFalse(
@@ -257,6 +258,11 @@ class LauncherIconResourceTest {
         assertTrue(
             "Dark splash background must be black",
             darkColors.readText().contains("<color name=\"splash_screen_background\">#FF000000</color>"),
+        )
+        assertTrue(
+            "Dark-mode splash must keep light system bar icons instead of hiding them during splash",
+            !mainActivityText.contains("showAnimatedSplash || !isDarkTheme") &&
+                mainActivityText.contains("val useDarkSystemBarIcons = !isDarkTheme"),
         )
         assertTrue(
             "GIF splash must invert its content in dark mode",

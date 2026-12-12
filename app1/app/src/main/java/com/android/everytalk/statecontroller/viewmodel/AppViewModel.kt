@@ -1141,9 +1141,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
        defaultNameFactory = ::localizedDefaultConversationName,
    )
    internal var textHistoryLoadJob: Job? = null
+   // 仅用于失效在途的历史加载协程；与触发界面骨架屏的 _historyLoadGeneration 解耦，避免新建会话或冷启动误弹骨架屏。
+   internal var textHistoryLoadToken: Long = 0L
 
    internal fun cancelPendingTextHistoryLoad() {
-       stateHolder._historyLoadGeneration.value++
+       textHistoryLoadToken++
        textHistoryLoadJob?.cancel()
        textHistoryLoadJob = null
        stateHolder._isLoadingHistory.value = false

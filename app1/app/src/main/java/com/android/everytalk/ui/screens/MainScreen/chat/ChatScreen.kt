@@ -640,6 +640,10 @@ fun ChatScreen(
                 contentAlignment = Alignment.BottomCenter
             ) {
                 when {
+                    // 初始历史与上次会话仍在加载时保持底色占位，避免先闪出欢迎页再跳到上次对话。
+                    messages.isEmpty() && isLoadingHistoryData -> {
+                        Box(modifier = Modifier.fillMaxSize())
+                    }
                     messages.isEmpty() && !isHistoryLoadingOverlayVisible -> {
                         EmptyChatView(
                             onNavigateToImageGen = { showModelSelectionBottomSheet = true },
@@ -728,7 +732,16 @@ fun ChatScreen(
                     enter = fadeIn(animationSpec = tween(durationMillis = 90)),
                     exit = fadeOut(animationSpec = tween(durationMillis = 120)),
                 ) {
-                    HistoryConversationLoadingOverlay()
+                    // 仅点击历史会话加载时显示聊天气泡骨架；冷启动首屏已有开屏动画，用纯底色遮罩避免开屏淡出时闪出灰色骨架。
+                    if (isHistoryLoadingOverlayVisible) {
+                        HistoryConversationLoadingOverlay()
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background),
+                        )
+                    }
                 }
             }
 

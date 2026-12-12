@@ -84,6 +84,12 @@ class AppViewModelHistoryLoadTest {
                 .substringBefore("fun startNewImageGeneration()")
                 .contains("cancelPendingTextHistoryLoad()")
         )
+        assertFalse(
+            appViewModelSource
+                .substringAfter("internal fun cancelPendingTextHistoryLoad()")
+                .substringBefore("internal val mediaController")
+                .contains("_historyLoadGeneration")
+        )
         assertTrue(historyControllerSource.contains("suspend fun loadTextHistory(index: Int)"))
         assertFalse(textLoadFunction.contains("scope.launch"))
     }

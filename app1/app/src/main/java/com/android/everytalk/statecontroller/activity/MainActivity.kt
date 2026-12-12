@@ -5,7 +5,6 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import androidx.profileinstaller.ProfileInstaller
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -26,6 +25,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -176,6 +176,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 部分系统只输出首帧时间。冷进程调试时从进程创建计时，不记录账号或会话内容。
+        if (com.android.everytalk.BuildConfig.DEBUG) {
+            fullyDrawnReporter.addOnReportDrawnListener {
+                val elapsed = android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()
+                android.util.Log.i("EveryTalkStartup", "fullyDrawnSinceProcessMs=$elapsed")
+            }
+        }
         // 两台手机都停在前台时也要获知对方的更改；原先只能等回前台或后台 15 分钟任务。
         // 后台立即停止轮询；调度层继续校验登录、联网、限流和唯一任务，本地模式不会发请求。
         lifecycleScope.launch {
@@ -196,16 +203,22 @@ class MainActivity : AppCompatActivity() {
             if (com.android.everytalk.data.account.AccountOAuthCallbackBus.publish(uri)) openAccountAfterCallback = true
         }
         
-        // 异步初始化ProfileInstaller
-        lifecycleScope.launch(Dispatchers.IO) {
-            ProfileInstaller.writeProfile(this@MainActivity)
-        }
-        
         // 处理分享过来的内容（首次启动）
         handleIncomingShareIntent(intent)
         
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        enableEdgeToEdge()
+        // 首帧即按当前深浅色配置透明系统栏样式，避免无参 enableEdgeToEdge 默认遮罩与后续 Compose 图标切换产生闪烁。
+        val isNightMode = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val transparentBarStyle = if (isNightMode) {
+            androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        } else {
+            androidx.activity.SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        }
+        enableEdgeToEdge(
+            statusBarStyle = transparentBarStyle,
+            navigationBarStyle = transparentBarStyle,
+        )
         
         // 强制设置导航栏完全透明
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
@@ -216,21 +229,22 @@ class MainActivity : AppCompatActivity() {
             App1Theme(dynamicColor = false, accentColor = accentState.value) {
                 // 根据当前主题动态设置状态栏和导航栏图标颜色
                 var showAnimatedSplash by remember { mutableStateOf(savedInstanceState == null) }
-                // 主界面与开屏动画并行初始化，避免等待 GIF 播完才创建 ViewModel 与加载首屏数据。
-                var mainContentStarted by remember { mutableStateOf(true) }
+                // 冷启动等 GIF 解码成功再加载聊天页，避免抢占开屏首帧；恢复时直接挂载主界面。
+                var mainContentStarted by remember { mutableStateOf(!showAnimatedSplash) }
                 val isDarkTheme = isSystemInDarkTheme()
                 val windowInsetsController = WindowInsetsControllerCompat(window, window.decorView)
-                val useDarkSystemBarIcons = showAnimatedSplash || !isDarkTheme
+                // 深色模式下开屏背景为纯黑，系统栏图标全程跟随主题，不在开屏期间切黑并在退出时闪回白色。
+                val useDarkSystemBarIcons = !isDarkTheme
                 SideEffect {
                     windowInsetsController.isAppearanceLightNavigationBars = useDarkSystemBarIcons
                     windowInsetsController.isAppearanceLightStatusBars = useDarkSystemBarIcons
                 }
 
-                Box(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                     if (showAnimatedSplash) {
                         PixelPenguinSplash(
                             modifier = Modifier.zIndex(1f),
-                            onFinalFrameVisible = { mainContentStarted = true },
+                            onImageReady = { mainContentStarted = true },
                             onFinished = {
                                 showAnimatedSplash = false
                                 mainContentStarted = true
@@ -251,7 +265,7 @@ class MainActivity : AppCompatActivity() {
                         )
                     )
                     val currentAccent by appViewModel.accentColor.collectAsStateWithLifecycle()
-                    SideEffect { accentState.value = currentAccent }
+                    LaunchedEffect(currentAccent) { accentState.value = currentAccent }
                     val downloadPermission by appViewModel.computerManager.downloadPermissionRequest.collectAsStateWithLifecycle()
                     val downloadPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                         appViewModel.computerManager.downloadPermissionRequest.value?.complete(granted)
@@ -295,6 +309,8 @@ class MainActivity : AppCompatActivity() {
                         manager = appViewModel.accountManager,
                         authRepository = appViewModel.authRepository,
                     ) {
+                    // 系统首帧可能只是开屏。账号入口放行、开屏消失且历史加载结束后，才报告主界面绘制完成。
+                    androidx.activity.compose.ReportDrawnWhen { !showAnimatedSplash && !isLoadingHistoryData }
                     Scaffold(
                         modifier = Modifier.fillMaxSize(),
                         containerColor = MaterialTheme.colorScheme.background,
@@ -1084,8 +1100,11 @@ class MainActivity : AppCompatActivity() {
    
    override fun onStart() {
        super.onStart()
-       // 回到前台时也拉取其他设备的数据，不必等待后台的 15 分钟周期任务。
-       com.android.everytalk.service.SyncScheduler.request(applicationContext)
+       // 实时通道持续在线时，对方设备的变更已通过 changed 事件推送；切回前台仅检查本机待传，避免重复空拉。
+       com.android.everytalk.service.SyncScheduler.request(
+           applicationContext,
+           dataChanged = com.android.everytalk.data.sync.LiveSync.connected,
+       )
        // 前台时接收其他设备的运行状态和云端变更通知。
        com.android.everytalk.data.sync.LiveSync.setForeground(applicationContext, true)
        // 先立即禁止新的事件通知，再在后台清理通知栏。
@@ -1106,7 +1125,7 @@ class MainActivity : AppCompatActivity() {
        if (this::appViewModel.isInitialized) {
            appViewModel.onAppStop()
        }
-       com.android.everytalk.service.SyncScheduler.requestNow(applicationContext)
+       com.android.everytalk.service.SyncScheduler.flushPending(applicationContext)
        com.android.everytalk.data.sync.LiveSync.setForeground(applicationContext, false)
    }
    
