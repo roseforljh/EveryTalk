@@ -156,7 +156,7 @@ class AppDrawerContentScrollTest {
     }
 
     @Test
-    fun `最近区域位于分组上方支持展开收起并按最新顺序显示最多十个会话`() {
+    fun `最近区域位于分组上方支持展开收起并按最新顺序显示最多五个会话`() {
         stopKoin()
         val conversations = List(15) { index ->
             listOf(Message(id = "session_$index", text = "Session $index", sender = Sender.User))
@@ -194,7 +194,7 @@ class AppDrawerContentScrollTest {
                     onExpandItem = {},
                     pinnedIds = setOf("session_1"),
                     onTogglePin = {},
-                    // 将前 12 条会话都放进分组中，验证不展开分组时“最近”仍能直达最新 10 条。
+                    // 将前 12 条会话都放进分组中，验证不展开分组时“最近”仍能直达最新 5 条。
                     conversationGroups = mapOf("项目A" to (0 until 12).map { "session_$it" }),
                     onCreateGroup = {},
                     onRenameGroup = { _, _ -> },
@@ -215,15 +215,15 @@ class AppDrawerContentScrollTest {
         // 默认收起：分组内的第 0 条不在列表中。
         assertEquals(0, composeRule.onAllNodesWithText("Recent Item 0").fetchSemanticsNodes().size)
 
-        // 点击展开“最近”：显示最新 10 条（0..9），第 0 条最靠上，第 10 条不在最近内。
+        // 展开后只显示索引 0..4，第六条会话不应出现。
         composeRule.onNodeWithText(recentLabel).performClick()
         composeRule.waitForIdle()
-        val itemTops = (0 until 10).map { i ->
+        val itemTops = (0 until 5).map { i ->
             composeRule.onNodeWithText("Recent Item $i").fetchSemanticsNode().positionInRoot.y
         }
         composeRule.onNodeWithText("Recent Item 0").assertIsDisplayed()
         org.junit.Assert.assertTrue("最新的会话必须在最上面", itemTops.zipWithNext().all { (a, b) -> a < b })
-        assertEquals(0, composeRule.onAllNodesWithText("Recent Item 10").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithText("Recent Item 5").fetchSemanticsNodes().size)
 
         // 点击最近条目可正常切换会话。
         composeRule.onNodeWithText("Recent Item 0").performTouchInput { click() }

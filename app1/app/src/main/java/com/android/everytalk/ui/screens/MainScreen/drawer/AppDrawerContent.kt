@@ -156,7 +156,7 @@ fun AppDrawerContent(
                     }
                 }
             }
-            // historicalConversations 已按最后操作时间倒序排列（含分组内、已置顶与未分组），直接取前 10 条。
+            // 历史会话已按最后操作时间倒序排列，“最近”包含分组内、已置顶和未分组的会话。
             val recent = baseItems.take(DRAWER_RECENT_LIMIT)
             ProcessedDrawerItems(recent, pinned, custom, ungrouped)
         }
@@ -754,5 +754,5 @@ fun AppDrawerContent(
 }
 
 private const val DRAWER_PAGE_SIZE = 10
-private const val DRAWER_RECENT_LIMIT = 10
+private const val DRAWER_RECENT_LIMIT = 5
 private const val RECENT_SECTION_EXPANDED_KEY = "__section_recent__"
