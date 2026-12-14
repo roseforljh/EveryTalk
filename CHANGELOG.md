@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.34.1](https://github.com/roseforljh/EveryTalk/compare/v1.34.0...v1.34.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **android:** 修复网页预览裁切和卡片高度逐帧增长 ([d71a0d2](https://github.com/roseforljh/EveryTalk/commit/d71a0d239b6fe5d884c84cfcbd4e02eda087c0e4))
+* **android:** 将侧栏最近会话上限调整为五条 ([2251a90](https://github.com/roseforljh/EveryTalk/commit/2251a90e8fa613e22a9e45f50c6b1baeba3d8558))
+
 ## [1.34.0](https://github.com/roseforljh/EveryTalk/compare/v1.33.0...v1.34.0) (2026-12-12)
 
 
