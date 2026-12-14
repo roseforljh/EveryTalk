@@ -10,6 +10,7 @@ import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.MotionEvent
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.WebResourceError
@@ -261,6 +262,12 @@ fun WebPreviewContent(
         AndroidView(
             factory = { ctx ->
                 WebView(ctx).apply {
+                    // Compose 决定卡片或全屏的实际尺寸。默认 WRAP_CONTENT 会让 Chromium
+                    // 按零高度布局百分比页面，导致垂直居中的画面有一半落在视口上方。
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
                     previewWebView = this
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true

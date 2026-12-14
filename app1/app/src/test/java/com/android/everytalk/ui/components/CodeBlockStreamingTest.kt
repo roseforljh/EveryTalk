@@ -7,8 +7,11 @@ import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
+import android.view.ViewGroup
+import android.webkit.WebView
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.SideEffect
@@ -17,9 +20,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.dp
+import androidx.core.view.allViews
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.android.everytalk.ui.components.content.CodeBlockCard
@@ -38,6 +44,27 @@ import org.robolectric.annotation.Config
 class CodeBlockStreamingTest {
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun `百分比高度的居中动画使用预览容器的实际视口`() {
+        lateinit var root: android.view.View
+        composeRule.setContent {
+            root = LocalView.current.rootView
+            WebPreviewContent(
+                code = """<html><style>html,body{height:100%;margin:0}body{display:flex;align-items:center;overflow:hidden}</style>
+                    <body><div style="width:100%"><svg viewBox="0 0 800 500"></svg></div></body></html>""",
+                language = "html",
+                modifier = Modifier.size(320.dp, 160.dp).testTag("preview"),
+            )
+        }
+        // Robolectric 不渲染网页；分别验证 Compose 宿主尺寸和 Chromium 判断零高度所用的布局参数。
+        composeRule.onNodeWithTag("preview").assertHeightIsEqualTo(160.dp)
+        composeRule.runOnIdle {
+            val webView = root.allViews.filterIsInstance<WebView>().single()
+            assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, webView.layoutParams.height)
+            assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, webView.layoutParams.width)
+        }
+    }
 
     @Test
     fun `长代码预览始终显示最新原文并在布局后滚到底部`() {

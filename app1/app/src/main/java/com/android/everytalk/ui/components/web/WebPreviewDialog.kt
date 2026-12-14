@@ -308,7 +308,8 @@ $WEB_PREVIEW_DIAGNOSTICS_SCRIPT_TAG
     // 页面解析、图片/字体加载及布局变化都会触发测量，首次打开无需再点一次按钮。
     // 不使用 documentElement.scrollHeight：它至少等于视口高度，会把原生容器高度反馈回来。
     var sizeFramePending = false;
-    var lastSize = '';
+    var lastWidth = 0;
+    var lastHeight = 0;
     function reportSize() {
         if (sizeFramePending) return;
         sizeFramePending = true;
@@ -317,12 +318,27 @@ $WEB_PREVIEW_DIAGNOSTICS_SCRIPT_TAG
             var body = document.body;
             if (!body || !window.innerWidth) return;
             var style = getComputedStyle(body);
-            var height = Math.ceil(Math.max(body.scrollHeight, body.getBoundingClientRect().height) +
+            var bounds = body.getBoundingClientRect();
+            var contentHeight = Math.max(body.scrollHeight, bounds.height);
+            // 初始卡片可能比居中的画布矮。scrollHeight 不包括溢出到顶部的部分，
+            // 直接取画布所在布局项的完整高度，避免按残缺高度反复调整卡片。
+            if (style.display === 'flex' || style.display === 'grid') {
+                for (var child of body.children) {
+                    if (child.offsetHeight > contentHeight && child.getBoundingClientRect().top < bounds.top) {
+                        contentHeight = child.offsetHeight;
+                    }
+                }
+            }
+            // WebView 的 CSS 尺寸可能带小数。向上取整会把 202.00001 变成 203，
+            // 再把原生端的新高度当作内容高度，逐帧长到上限。宽度不变时忽略 1px 内的舍入差，
+            // 与上次实际发出的高度比较，图片加载等累积变化仍会触发更新。
+            var height = Math.round(contentHeight +
                 (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
-            var size = window.innerWidth + ':' + height;
-            if (height > 0 && size !== lastSize) {
-                lastSize = size;
-                reportConsole('$WEB_PREVIEW_SIZE_SIGNAL_PREFIX' + completionToken + ':' + size);
+            var width = window.innerWidth;
+            if (height > 0 && (width !== lastWidth || Math.abs(height - lastHeight) > 1)) {
+                lastWidth = width;
+                lastHeight = height;
+                reportConsole('$WEB_PREVIEW_SIZE_SIGNAL_PREFIX' + completionToken + ':' + width + ':' + height);
             }
         });
     }
