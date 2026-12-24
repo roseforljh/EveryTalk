@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.35.0](https://github.com/roseforljh/EveryTalk/compare/v1.34.1...v1.35.0) (2026-12-24)
+
+
+### Features
+
+* **web:** 对话、设置与安卓端对齐并精简首屏 ([99da2cd](https://github.com/roseforljh/EveryTalk/commit/99da2cddf0bc5e789c07fed63c15f716b4931973))
+
 ## [1.34.1](https://github.com/roseforljh/EveryTalk/compare/v1.34.0...v1.34.1) (2026-12-14)
 
 
