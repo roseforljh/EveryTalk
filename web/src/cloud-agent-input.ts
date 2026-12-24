@@ -2,6 +2,7 @@ import { selectAgentSkills, type AgentSkillVersion } from './cloud-agent-skills'
 import { unbase64 } from './crypto'
 import { modelCapabilities } from './model-capabilities'
 import { modelRequest, withNativeWebSearch, type ModelAttachment } from './model'
+import { messageApiText } from './message-segments'
 import { isObject } from './sync-core'
 import type { JsonObject, StoredRecord, SyncState } from './types'
 import type { ModelTools } from './model-tools'
@@ -130,7 +131,7 @@ export function cloudAgentInput(input: {
   const maxTokens = Number(body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens ?? generation.maxOutputTokens) || 4096
   const files: Record<string, { name: string; mimeType: string; data: string }> = {}
   if (input.attachments.length > 100) throw new Error('一次云端任务最多支持 100 个附件')
-  const attachmentBlocks = input.attachments.flatMap(file => {
+  const blocksOf = (messageId: string) => input.attachments.filter(file => (file.messageId ?? lastUser.id) === messageId).flatMap(file => {
     const id = crypto.randomUUID()
     const data = file.dataUrl.slice(file.dataUrl.indexOf(',') + 1)
     files[id] = { name: file.name || 'attachment', mimeType: file.mime, data }
@@ -138,10 +139,11 @@ export function cloudAgentInput(input: {
     return [block, { type: 'text', text: `附件 ${files[id].name} 的 attachment_id: ${id}` }]
   })
   const timestamp = Date.now()
-  const messages = [...(system ? [{ role: 'system', content: system, timestamp }] : []), ...history.filter(row => !row.deleted && !row.payload.isError).map(row => ({
-    role: row.payload.sender === 'User' ? 'user' : 'assistant', timestamp: Number(row.payload.timestamp) || timestamp,
-    content: row.id === lastUser.id && attachmentBlocks.length ? [{ type: 'text', text: text(row.payload.text) }, ...attachmentBlocks] : text(row.payload.text),
-  }))]
+  const messages = [...(system ? [{ role: 'system', content: system, timestamp }] : []), ...history.filter(row => !row.deleted && !row.payload.isError).map(row => {
+    const blocks = blocksOf(row.id)
+    return { role: row.payload.sender === 'User' ? 'user' : 'assistant', timestamp: Number(row.payload.timestamp) || timestamp,
+      content: blocks.length ? [{ type: 'text', text: messageApiText(row.payload) }, ...blocks] : messageApiText(row.payload) }
+  })]
   const tools = [...input.tools]
   for (const definition of input.definitions) {
     const binding = definition.name === 'get_current_datetime' ? { kind: 'time' } : definition.name === 'webfetch' ? { kind: 'webfetch' } :

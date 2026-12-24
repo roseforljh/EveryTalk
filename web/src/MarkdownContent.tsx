@@ -1,15 +1,12 @@
 'use client'
 
-import { Fragment, memo, useMemo, useState, type ReactNode } from 'react'
-import { Check, ChevronRight, Copy, ExternalLink } from 'lucide-react'
+import { Fragment, memo, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Check, ChevronRight, Copy, ExternalLink, Image as ImageIcon } from 'lucide-react'
 import { CodeBlockCard, type FullscreenCodeRequest } from './CodeBlockCard'
 import { MessageFileText, messageFileParts } from './MessageFileLink'
 import type { StoredRecord } from './types'
 
-/**
- * 轻量数学公式文本格式化器：将常见 LaTeX 符号与上下标转成清晰易读的数学排印。
- * 无外部运行时依赖，确保安全可控。
- */
+/** 公式库加载前或公式写错时的文字回退：把常见 LaTeX 符号换成可读字符。 */
 const TEX_SYMBOLS: Record<string, string> = {
   alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
   zeta: 'ζ', eta: 'η', theta: 'θ', iota: 'ι', kappa: 'κ', lambda: 'λ',
@@ -36,18 +33,64 @@ function formatTeXPreview(raw: string): string {
     .trim()
 }
 
+let katexModule: typeof import('katex').default | undefined
+/** 公式库只在真正遇到公式时下载；输出浏览器原生 MathML，不需要额外字体和样式。 */
+const loadKatex = () => import('katex').then(module => (katexModule = module.default))
+
+/** trust 关闭、限制宏展开；KaTeX 会转义输入，生成内容不能注入 HTML。 */
+const MathView = memo(function MathView({ tex, block = false }: { tex: string; block?: boolean }) {
+  const [katex, setKatex] = useState(() => katexModule)
+  useEffect(() => {
+    if (katex) return
+    let alive = true
+    void loadKatex().then(value => alive && setKatex(() => value)).catch(() => undefined)
+    return () => { alive = false }
+  }, [katex])
+  const html = useMemo(() => {
+    if (!katex) return ''
+    try {
+      return katex.renderToString(tex, { output: 'mathml', displayMode: block, throwOnError: true, strict: 'ignore', trust: false, maxExpand: 200 })
+    } catch {
+      return ''
+    }
+  }, [katex, tex, block])
+  const Tag = block ? 'div' : 'span'
+  const className = block ? 'et-md-math-block' : 'et-md-inline-math'
+  return html
+    ? <Tag className={`${className} is-rendered`} title={tex} dangerouslySetInnerHTML={{ __html: html }} />
+    : <Tag className={className} title={tex}>{formatTeXPreview(tex)}</Tag>
+})
+
+/** 外部图片点击后才加载：回复内容不可信，自动加载会把访问地址和参数泄露给第三方。 */
+function ExternalImage({ src, alt }: { src: string; alt: string }) {
+  const [state, setState] = useState<'idle' | 'shown' | 'failed'>('idle')
+  // eslint-disable-next-line @next/next/no-img-element
+  if (state === 'shown') return <a href={src} target="_blank" rel="noreferrer"><img className="et-md-image" src={src} alt={alt} loading="lazy" referrerPolicy="no-referrer" onError={() => setState('failed')} /></a>
+  if (state === 'failed') return <a href={src} target="_blank" rel="noreferrer" className="et-md-link"><span>{alt || '图片'}（加载失败，点击打开）</span></a>
+  return (
+    <button type="button" className="et-md-image-btn" title={src} onClick={() => setState('shown')}>
+      <ImageIcon size={14} />
+      <span>显示图片{alt ? `：${alt}` : ''}</span>
+    </button>
+  )
+}
+
+interface MdListItem { text: string; checked?: boolean; children: MdBlock[] }
 type MdBlock =
   | { kind: 'heading'; level: number; text: string }
   | { kind: 'code'; language: string; code: string }
   | { kind: 'math'; content: string }
   | { kind: 'hr' }
   | { kind: 'blockquote'; lines: string[] }
-  | { kind: 'list'; ordered: boolean; items: Array<{ level: number; text: string; checked?: boolean }> }
+  | { kind: 'list'; ordered: boolean; start: number; items: MdListItem[] }
   | { kind: 'table'; headers: string[]; rows: string[][] }
   | { kind: 'details'; summary: string; body: string }
   | { kind: 'paragraph'; text: string }
 
-function parseMarkdownBlocks(raw: string): MdBlock[] {
+const LIST_MARKER = /^(\s*)(?:([-*+])|(\d{1,9})[.)])(\s+)(.*)$/
+const indentOf = (line: string): number => /^\s*/.exec(line)![0].replace(/\t/g, '    ').length
+
+export function parseMarkdownBlocks(raw: string): MdBlock[] {
   const lines = raw.replace(/\r\n/g, '\n').split('\n')
   const blocks: MdBlock[] = []
   let i = 0
@@ -125,6 +168,9 @@ function parseMarkdownBlocks(raw: string): MdBlock[] {
       const summary = summaryMatch ? summaryMatch[1].replace(/<[^>]+>/g, '').trim() : '展开详情'
       const body = joined
         .replace(/^[\s\S]*?<summary[^>]*>[\s\S]*?<\/summary>/i, '')
+        // 没有摘要或流式还没写完时也必须去掉开头标签，否则正文会再次解析成折叠块并无限嵌套。
+        .replace(/^\s*<details[^>]*>?/i, '')
+        .replace(/^\s*<summary[^>]*>?/i, '')
         .replace(/<\/details>\s*$/i, '')
         .trim()
       blocks.push({ kind: 'details', summary, body })
@@ -177,30 +223,52 @@ function parseMarkdownBlocks(raw: string): MdBlock[] {
       continue
     }
 
-    // 8. 无序或有序列表（支持嵌套缩进与任务列表）
-    const ulMatch = /^(\s*)([-*+])\s+(.*)$/.exec(line)
-    const olMatch = /^(\s*)(\d+)[.)]\s+(.*)$/.exec(line)
-    if (ulMatch || olMatch) {
-      const ordered = Boolean(olMatch)
-      const items: Array<{ level: number; text: string; checked?: boolean }> = []
+    // 8. 列表：条目之间允许空行，缩进内容（子列表、代码块、段落）归属上一条目并递归解析
+    const first = LIST_MARKER.exec(line)
+    if (first) {
+      const ordered = first[3] !== undefined
+      const baseIndent = indentOf(line)
+      const items: MdListItem[] = []
       while (i < lines.length) {
-        const m = ordered
-          ? /^(\s*)(\d+)[.)]\s+(.*)$/.exec(lines[i])
-          : /^(\s*)([-*+])\s+(.*)$/.exec(lines[i])
-        if (!m) break
-        const indent = m[1].replace(/\t/g, '  ').length
-        const level = Math.floor(indent / 2)
-        let text = m[3]
+        const m = LIST_MARKER.exec(lines[i])
+        if (!m || (m[3] !== undefined) !== ordered || indentOf(lines[i]) > baseIndent + 1 || indentOf(lines[i]) < baseIndent - 1) break
+        let text = m[5]
         let checked: boolean | undefined
-        const taskMatch = /^\[( |x|X)\]\s+(.*)$/.exec(text)
-        if (taskMatch) {
-          checked = taskMatch[1].toLowerCase() === 'x'
-          text = taskMatch[2]
+        const task = /^\[( |x|X)\]\s+(.*)$/.exec(text)
+        if (task) {
+          checked = task[1].toLowerCase() === 'x'
+          text = task[2]
         }
-        items.push({ level, text, checked })
         i++
+        const body: string[] = []
+        while (i < lines.length) {
+          const next = lines[i]
+          if (!next.trim()) {
+            // 空行只有在后面仍是本条目的缩进内容时才属于条目。
+            let ahead = i + 1
+            while (ahead < lines.length && !lines[ahead].trim()) ahead++
+            if (ahead >= lines.length || indentOf(lines[ahead]) < baseIndent + 2) break
+            body.push('')
+            i++
+            continue
+          }
+          if (indentOf(next) >= baseIndent + 2) body.push(next)
+          else if (body.length === 0 && !startsBlock(next)) text += `\n${next.trim()}`
+          else break
+          i++
+        }
+        const filled = body.filter(item => item.trim())
+        const strip = filled.length ? Math.min(...filled.map(indentOf)) : 0
+        const children = filled.length ? parseMarkdownBlocks(body.map(item => item.replace(/\t/g, '    ').slice(strip)).join('\n')) : []
+        // 紧跟在条目文字后的缩进文字是同一段的续行。
+        if (body[0]?.trim() && children[0]?.kind === 'paragraph') text += `\n${(children.shift() as { text: string }).text}`
+        items.push({ text, checked, children })
+        // 条目间的空行：后面还是同类条目就继续，否则列表结束。
+        let ahead = i
+        while (ahead < lines.length && !lines[ahead].trim()) ahead++
+        if (ahead < lines.length && LIST_MARKER.test(lines[ahead])) i = ahead
       }
-      blocks.push({ kind: 'list', ordered, items })
+      blocks.push({ kind: 'list', ordered, start: ordered ? Number(first[3]) : 1, items })
       continue
     }
 
@@ -209,20 +277,7 @@ function parseMarkdownBlocks(raw: string): MdBlock[] {
     i++
     while (i < lines.length) {
       const next = lines[i]
-      const nextTrim = next.trim()
-      if (
-        !nextTrim ||
-        /^(`{3,}|~{3,})/.test(nextTrim) ||
-        /^(#{1,6})\s+/.test(nextTrim) ||
-        /^(?:---+|\*\*\*+|___+)\s*$/.test(nextTrim) ||
-        /^\s*>\s?/.test(next) ||
-        /^(\s*)([-*+]|\d+[.)])\s+/.test(next) ||
-        nextTrim.startsWith('$$') ||
-        nextTrim.startsWith('\\[') ||
-        /^<details(?:\s|>)/i.test(nextTrim)
-      ) {
-        break
-      }
+      if (!next.trim() || startsBlock(next)) break
       paraLines.push(next)
       i++
     }
@@ -230,6 +285,13 @@ function parseMarkdownBlocks(raw: string): MdBlock[] {
   }
 
   return blocks
+}
+
+/** 这一行是否开始新的块；段落与列表续行遇到它就结束。 */
+function startsBlock(line: string): boolean {
+  const trimmed = line.trim()
+  return /^(`{3,}|~{3,})/.test(trimmed) || /^(#{1,6})\s+/.test(trimmed) || /^(?:---+|\*\*\*+|___+)\s*$/.test(trimmed) || trimmed.startsWith('>') ||
+    LIST_MARKER.test(line) || trimmed.startsWith('$$') || trimmed.startsWith('\\[') || /^<details(?:\s|>)/i.test(trimmed)
 }
 
 function isSafeExternalHref(url: string): boolean {
@@ -241,8 +303,13 @@ function isSafeExternalHref(url: string): boolean {
   }
 }
 
-/** 渲染行内 Markdown：粗体、斜体、删除线、行内代码、行内公式、链接与内联文件附件。 */
-function InlineMarkdown({
+// 默认值必须是固定引用，否则每次渲染都会让下面的 memo 失效。
+const NO_ATTACHMENTS: StoredRecord[] = []
+const NO_FILE = (): ReactNode => null
+const NO_FULLSCREEN = (): void => undefined
+
+/** 渲染行内 Markdown：粗体、斜体、删除线、行内代码、行内公式、链接与内联文件附件；流式输出时已完成的段落不重复解析。 */
+const InlineMarkdown = memo(function InlineMarkdown({
   text,
   attachments,
   renderFile,
@@ -256,7 +323,7 @@ function InlineMarkdown({
 
   const renderInlineTokens = (source: string, keyPrefix: string): ReactNode[] => {
     const pattern =
-      /(`[^`\n]+`|\$\$?[^$\n]+?\$\$?|\\\([^)\n]+?\\\)|\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|\[[^\]\n]+\]\([^)\s]+\)|https?:\/\/[^\s<>()]+)/g
+      /(`[^`\n]+`|\$\$[^$\n]+?\$\$|\$(?![\s$])(?:[^$\n]*?[^\s$\\])\$(?!\d)|!\[[^\]\n]*\]\([^)\s]+\)|\\\([^)\n]+?\\\)|\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|\[[^\]\n]+\]\([^)\s]+\)|https?:\/\/[^\s<>()]+)/g
     const nodes: ReactNode[] = []
     let lastIndex = 0
 
@@ -277,10 +344,11 @@ function InlineMarkdown({
       } else if ((token.startsWith('$') && token.endsWith('$')) || (token.startsWith('\\(') && token.endsWith('\\)'))) {
         const inner = token.startsWith('\\(') ? token.slice(2, -2) : token.replace(/^\$+|\$+$/g, '')
         nodes.push(
-          <span key={key} className="et-md-inline-math" title={inner}>
-            {formatTeXPreview(inner)}
-          </span>
+          <MathView key={key} tex={inner} />
         )
+      } else if (token.startsWith('![')) {
+        const m = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(token)
+        nodes.push(m && /^https:/i.test(m[2]) && isSafeExternalHref(m[2]) ? <ExternalImage key={key} src={m[2]} alt={m[1]} /> : token)
       } else if (token.startsWith('***') && token.endsWith('***')) {
         nodes.push(
           <strong key={key}>
@@ -334,7 +402,7 @@ function InlineMarkdown({
       )}
     </>
   )
-}
+})
 
 function MarkdownTableBlock({
   headers,
@@ -440,8 +508,8 @@ function MarkdownDetails({
  */
 export const MarkdownContent = memo(function MarkdownContent({
   text,
-  attachments = [],
-  renderFile = () => null,
+  attachments = NO_ATTACHMENTS,
+  renderFile = NO_FILE,
   isStreaming = false,
   onOpenFullscreen,
 }: {
@@ -452,10 +520,24 @@ export const MarkdownContent = memo(function MarkdownContent({
   onOpenFullscreen?: (item: FullscreenCodeRequest) => void
 }) {
   const blocks = useMemo(() => parseMarkdownBlocks(text), [text])
-  const openFullscreen = onOpenFullscreen ?? (() => {})
-
   return (
     <div className="et-markdown">
+      <MarkdownBlocks blocks={blocks} level={0} attachments={attachments} renderFile={renderFile} isStreaming={isStreaming} openFullscreen={onOpenFullscreen ?? NO_FULLSCREEN} />
+    </div>
+  )
+})
+
+/** 渲染一组块；列表条目里的子内容递归使用，level 只影响圆点样式。 */
+function MarkdownBlocks({ blocks, level, attachments, renderFile, isStreaming, openFullscreen }: {
+  blocks: MdBlock[]
+  level: number
+  attachments: StoredRecord[]
+  renderFile: (attachment: StoredRecord, label?: string) => ReactNode
+  isStreaming: boolean
+  openFullscreen: (item: FullscreenCodeRequest) => void
+}) {
+  return (
+    <>
       {blocks.map((block, idx) => {
         switch (block.kind) {
           case 'code':
@@ -470,9 +552,7 @@ export const MarkdownContent = memo(function MarkdownContent({
             )
           case 'math':
             return (
-              <div key={`math-${idx}`} className="et-md-math-block" title={block.content}>
-                {formatTeXPreview(block.content)}
-              </div>
+              <MathView key={`math-${idx}`} tex={block.content} block />
             )
           case 'heading': {
             const Tag = (`h${Math.min(6, Math.max(1, block.level))}` as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6')
@@ -498,11 +578,11 @@ export const MarkdownContent = memo(function MarkdownContent({
             return (
               <ul key={`list-${idx}`} className={`et-md-list ${block.ordered ? 'is-ordered' : ''}`}>
                 {block.items.map((item, li) => {
-                  const markerClass = item.level % 3 === 0 ? 'is-filled' : item.level % 3 === 1 ? 'is-hollow' : 'is-triangle'
+                  const markerClass = level % 3 === 0 ? 'is-filled' : level % 3 === 1 ? 'is-hollow' : 'is-triangle'
                   return (
-                    <li key={li} className="et-md-list-item" style={{ paddingLeft: `${item.level * 18}px` }}>
+                    <li key={li} className="et-md-list-item">
                       {block.ordered ? (
-                        <span className="et-md-list-num">{li + 1}.</span>
+                        <span className="et-md-list-num">{block.start + li}.</span>
                       ) : item.checked !== undefined ? (
                         <span className={`et-md-task-box ${item.checked ? 'is-checked' : ''}`}>
                           {item.checked && <Check size={11} />}
@@ -510,9 +590,14 @@ export const MarkdownContent = memo(function MarkdownContent({
                       ) : (
                         <span className={`et-md-list-bullet ${markerClass}`} aria-hidden="true" />
                       )}
-                      <span className="et-md-list-text">
+                      <div className="et-md-list-text">
                         <InlineMarkdown text={item.text} attachments={attachments} renderFile={renderFile} />
-                      </span>
+                        {item.children.length > 0 && (
+                          <div className="et-md-list-children">
+                            <MarkdownBlocks blocks={item.children} level={level + 1} attachments={attachments} renderFile={renderFile} isStreaming={isStreaming && idx === blocks.length - 1 && li === block.items.length - 1} openFullscreen={openFullscreen} />
+                          </div>
+                        )}
+                      </div>
                     </li>
                   )
                 })}
@@ -547,9 +632,9 @@ export const MarkdownContent = memo(function MarkdownContent({
             )
         }
       })}
-    </div>
+    </>
   )
-})
+}
 
 /** 渲染可能含内联文件与 Markdown 的消息（用于普通文件、纯文本或报错回退）。 */
 export function PlainOrFileText({

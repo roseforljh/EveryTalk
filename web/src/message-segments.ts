@@ -7,6 +7,7 @@ export interface DisplaySegment { type: 'content' | 'reasoning'; text: string }
 export type BodySegment =
   | { type: 'text'; text: string }
   | { type: 'skill'; skillId: string; displayName: string; sourceType: string }
+  | { type: 'quote'; quotedText: string; sourceQuestion: string; sourceConversationId: string; sourceMessageId: string }
 
 /** 归档回填后用于显示的完整内容。 */
 export interface ArchiveDisplay { text: string; reasoning: string; segments?: DisplaySegment[] }
@@ -46,8 +47,28 @@ export function bodySegments(payload: JsonObject): BodySegment[] | undefined {
       displayName: typeof item.displayName === 'string' ? item.displayName : '',
       sourceType: typeof item.sourceType === 'string' ? item.sourceType : '',
     })
+    else if (item.type === 'quote' && typeof item.quotedText === 'string' && item.quotedText.trim()) segments.push({
+      type: 'quote', quotedText: item.quotedText,
+      sourceQuestion: typeof item.sourceQuestion === 'string' ? item.sourceQuestion : '',
+      sourceConversationId: typeof item.sourceConversationId === 'string' ? item.sourceConversationId : '',
+      sourceMessageId: typeof item.sourceMessageId === 'string' ? item.sourceMessageId : '',
+    })
   }
   return segments.length ? segments : undefined
+}
+
+/** 发给模型的正文：引用片段按安卓 toApiText 的格式放在问题前面，否则模型不知道用户在问哪段话。 */
+export function messageApiText(payload: JsonObject): string {
+  const text = typeof payload.text === 'string' ? payload.text : ''
+  const quotes = (bodySegments(payload) ?? []).filter(part => part.type === 'quote')
+  if (!quotes.length) return text
+  const context = quotes.map(quote => [
+    '<quoted_context>',
+    ...(quote.sourceQuestion.trim() ? [`<source_question>\n${quote.sourceQuestion}\n</source_question>`] : []),
+    `<quoted_text>\n${quote.quotedText}\n</quoted_text>`,
+    '</quoted_context>',
+  ].join('\n')).join('\n')
+  return `用户引用了此前 AI 回复中的片段，source_question 是当时用户的提问：\n${context}${text.trim() ? `\n\n${text}` : ''}`
 }
 
 /**

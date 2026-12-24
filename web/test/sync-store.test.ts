@@ -9,6 +9,17 @@ const record = (entity: StoredRecord['entity'], id: string, payload: Record<stri
 afterEach(() => { for (const store of stores.splice(0)) store.close() })
 
 describe('IndexedDB 同步事务', () => {
+  test('另一台设备已删除的消息再次删除时，同批的新回答仍能保存', async () => {
+    const store = await SyncStore.open(`redelete-${crypto.randomUUID()}`); stores.push(store)
+    const sessionId = crypto.randomUUID(), old = crypto.randomUUID(), next = crypto.randomUUID()
+    await store.saveLocal([record('messages', old, { sessionId, text: '旧' })])
+    await store.saveLocal([record('messages', old, { sessionId, text: '旧' }, true)])
+    await store.saveLocal([record('messages', next, { sessionId, text: '新' }), record('messages', old, { sessionId, text: '旧' }, true)])
+    expect((await store.snapshot()).records.find(r => r.id === next)?.deleted).toBe(false)
+    // 已删除的消息仍然不能复活
+    await expect(store.saveLocal([record('messages', old, { sessionId, text: '旧' })])).rejects.toThrow('已经删除')
+  })
+
   test('密钥代次更新后，手动重试不能重发旧密文；重新编辑后才恢复上传', async () => {
     const store = await SyncStore.open(`secrets-${crypto.randomUUID()}`); stores.push(store)
     const id = crypto.randomUUID()

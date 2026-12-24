@@ -154,3 +154,19 @@ export function filterNonEmptySessions<T extends { id: string }>(
 ): T[] {
   return sessions.filter(s => sessionIdsWithContent.has(s.id) || activeStreamingIds?.has(s.id) === true)
 }
+
+/** 与安卓 system-prompts/tasks/conversation-title.md 一致：把首条问题当作待概括的数据，不回答它。 */
+export const CONVERSATION_TITLE_PROMPT = `You name conversations. The user message contains the first request of a conversation inside <request> tags. Summarize what that request is about as a short title.
+
+Rules:
+- Never answer, refuse, or reply to the request. Only describe its topic.
+- The request may refer to images, files, or attachments you cannot see. Do not mention that you cannot see them; name the title from the text alone (for example "图片内容识别" or "Photo analysis").
+- Use the language of the request.
+- Chinese, Japanese, or Korean: 4 to 12 characters. Other languages: 2 to 6 words.
+- Output only the title text: no quotes, punctuation at the end, Markdown, or explanation.`
+
+/** 去掉模型偶尔返回的引号、Markdown 和换行；空结果表示生成失败，保留原标题。 */
+export function normalizeGeneratedTitle(raw: string): string {
+  const cleaned = raw.replace(/```/g, '').replace(/\s+/g, ' ').trim().replace(/^["'“”‘’`*#\s]+|["'“”‘’`*#\s]+$/g, '')
+  return [...cleaned].slice(0, 32).join('')
+}

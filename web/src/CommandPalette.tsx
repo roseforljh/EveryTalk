@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { MessageSquare, Moon, Plus, Search, Settings, Sparkles, Sun, User, X } from 'lucide-react'
 import type { SettingsTab } from './SettingsPanel'
 import type { StoredRecord } from './types'
@@ -70,8 +70,10 @@ export function CommandPalette({
     [onNewChat, onOpenSettings, onOpenAppInfo, onOpenSystemPrompt]
   )
 
+  // 全文扫描可延后并可中断，输入框本身始终即时响应。
+  const deferredQuery = useDeferredValue(query)
   const searchHits = useMemo<SearchHit[]>(() => {
-    const q = query.trim().toLowerCase()
+    const q = deferredQuery.trim().toLowerCase()
     if (!q) return []
     const hits: SearchHit[] = []
     const messagesBySession = new Map<string, StoredRecord[]>()
@@ -110,7 +112,7 @@ export function CommandPalette({
       if (hits.length >= 24) break
     }
     return hits
-  }, [query, sessions, records])
+  }, [deferredQuery, sessions, records])
 
   const filteredCommands = useMemo(() => {
     const q = query.trim().toLowerCase()

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, Copy, Play, Terminal } from 'lucide-react'
 import { tokenizeCodeLine } from './syntax-highlight'
 
@@ -39,16 +39,27 @@ export function buildCodePreviewSrcDoc(language: string, code: string, isLight =
   return `${styleTag}${code}`
 }
 
-/** 在浏览器新标签页直接打开 HTML 或 SVG 独立实时预览。 */
+/**
+ * 在浏览器新标签页打开 HTML 或 SVG 独立实时预览。
+ * blob 页面与本站同源，代码必须再套一层无 allow-same-origin 的沙盒，不能让生成内容读到登录令牌和本地数据库。
+ */
 export function openCodePreviewInNewTab(language: string, code: string, isLight = false): void {
   if (typeof window === 'undefined') return
   const lang = (language || '').trim().toLowerCase()
-  const isSvg = lang === 'svg' || (lang === 'xml' && code.trimStart().startsWith('<svg'))
-  const content = isSvg ? code : buildCodePreviewSrcDoc(lang, code, isLight)
-  const mime = isSvg ? 'image/svg+xml;charset=utf-8' : 'text/html;charset=utf-8'
-  const blobUrl = URL.createObjectURL(new Blob([content], { type: mime }))
+  const blobUrl = URL.createObjectURL(new Blob([buildSandboxedPreviewPage(lang, code, isLight)], { type: 'text/html;charset=utf-8' }))
   window.open(blobUrl, '_blank', 'noopener,noreferrer')
   window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000)
+}
+
+/** 卡片内预览：沙盒没有同源权限，只能由内容自己上报高度，父页面按来源窗口核对。 */
+function buildInlinePreviewDoc(language: string, code: string, isLight: boolean): string {
+  return `${buildCodePreviewSrcDoc(language, code, isLight)}<script>(()=>{const send=()=>parent.postMessage({everytalkPreviewHeight:Math.max(document.documentElement.offsetHeight,document.body?document.body.scrollHeight:0)},'*');new ResizeObserver(send).observe(document.documentElement);addEventListener('load',send);send()})()</script>`
+}
+
+/** 新标签页外壳：预览内容只存在于沙盒 iframe 的 srcdoc 中，拿到的是独立的空来源。 */
+export function buildSandboxedPreviewPage(language: string, code: string, isLight = false): string {
+  const srcDoc = buildCodePreviewSrcDoc(language, code, isLight).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EveryTalk 预览</title><style>html,body,iframe{margin:0;width:100%;height:100%;border:0;display:block}</style></head><body><iframe sandbox="allow-scripts" srcdoc="${srcDoc}"></iframe></body></html>`
 }
 
 /**
@@ -56,7 +67,7 @@ export function openCodePreviewInNewTab(language: string, code: string, isLight 
  * 顶部仅保留大写语言标签 + 纯图标复制钮（可预览代码附带双格滑动代码/预览切换胶囊）；
  * 单击代码主体即可进入全屏查看。
  */
-export function CodeBlockCard({
+export const CodeBlockCard = memo(function CodeBlockCard({
   language,
   code,
   isStreaming = false,
@@ -73,6 +84,21 @@ export function CodeBlockCard({
   const [copiedCode, setCopiedCode] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [isLightTheme, setIsLightTheme] = useState(false)
+  const previewFrame = useRef<HTMLIFrameElement>(null)
+  const [previewHeight, setPreviewHeight] = useState(280)
+  const previewing = previewMode && canPreview
+  const previewDoc = useMemo(() => (previewing ? buildInlinePreviewDoc(normalizedLang, code, isLightTheme) : ''), [previewing, normalizedLang, code, isLightTheme])
+  useEffect(() => {
+    if (!previewing) return
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== previewFrame.current?.contentWindow) return
+      const height = Number((event.data as { everytalkPreviewHeight?: unknown } | null)?.everytalkPreviewHeight)
+      // 与安卓 CodeBlockCard 相同的 160–450 范围；忽略 2px 内的抖动，避免高度互相触发。
+      if (Number.isFinite(height)) setPreviewHeight(old => { const next = Math.min(450, Math.max(160, Math.ceil(height))); return Math.abs(next - old) > 2 ? next : old })
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [previewing])
 
   useEffect(() => {
     const syncTheme = () => {
@@ -151,12 +177,14 @@ export function CodeBlockCard({
         </div>
       </div>
 
-      {previewMode && canPreview ? (
+      {previewing ? (
         <iframe
+          ref={previewFrame}
           title={`${normalizedLang} 预览`}
           className="et-code-preview-frame"
-          sandbox=""
-          srcDoc={buildCodePreviewSrcDoc(normalizedLang, code, isLightTheme)}
+          style={{ height: previewHeight }}
+          sandbox="allow-scripts"
+          srcDoc={previewDoc}
         />
       ) : (
         <div
@@ -223,4 +251,4 @@ export function CodeBlockCard({
       )}
     </div>
   )
-}
+})

@@ -149,7 +149,7 @@ describe('客户端固定目录保存', () => {
   test('错误入口直接打开文件保存页，包含当前目录与恢复授权入口', () => {
     const noop = async () => {}
     const html = renderToStaticMarkup(createElement(SettingsPanel, {
-      records: [], onClose: () => {}, saveSetting: noop, saveMemory: noop, error: '', reportError: () => {}, initialTab: 'files',
+      records: [], onClose: () => {}, saveSetting: noop, saveMemory: noop, error: '', reportError: () => {}, initialTab: 'files', decodeSetting: async () => ({}), saveAccountName: async () => {}, installSkill: async () => {}, readSkill: async () => ({ files: [], markdown: '' }),
       downloads: {
         preferences: { directory: directory().handle, id: 'd', enabled: true, since: 1, saved: {} },
         status: '', error: '等待目录授权', supported: true, choose: noop, authorize: noop, toggle: noop, save: async () => true, savedPaths: {},

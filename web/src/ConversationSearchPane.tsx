@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronRight, Search, X } from 'lucide-react'
 import { cleanConversationTitle } from './conversation-title'
 import { bodySegments, displaySegments } from './message-segments'
@@ -116,7 +116,7 @@ function extractMessageSearchText(payload: JsonObject): string {
   if (isUser) {
     const body = bodySegments(payload)
     if (body?.length) {
-      const joined = body.map(item => (item.type === 'text' ? item.text : item.displayName || item.skillId)).join(' ')
+      const joined = body.map(item => (item.type === 'text' ? item.text : item.type === 'quote' ? item.quotedText : item.displayName || item.skillId)).join(' ')
       if (joined && joined !== plainText) parts.push(joined)
     }
   } else {
@@ -262,7 +262,8 @@ export function ConversationSearchPane(props: {
   const inputRef = useRef<HTMLInputElement>(null)
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
 
-  const normalizedQuery = normalizeSearchText(query)
+  // 全文扫描可延后并可中断，输入框本身始终即时响应。
+  const normalizedQuery = normalizeSearchText(useDeferredValue(query))
   const results = useMemo(
     () => buildConversationSearchResults(sessions, records, normalizedQuery),
     [sessions, records, normalizedQuery]

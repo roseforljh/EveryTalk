@@ -35,14 +35,14 @@ export function messageFileParts(text: string, attachments: StoredRecord[]): Fil
     if (name) names.set(name, [...names.get(name) ?? [], file])
   }
   const uniqueNames = [...names].filter(([, matches]) => matches.length === 1).map(([name]) => name).sort((a, b) => b.length - a.length)
-  const pattern = new RegExp('```[^]*?(?:```|$)|~~~[^]*?(?:~~~|$)|`[^`\\n]*`|\\[[^\\]\\n]*\\]\\([^\\s)]*\\)|https?://[^\\s]+|' + (uniqueNames.map(escapeRegex).join('|') || '(?!)'), 'g')
+  const pattern = new RegExp('```[^]*?(?:```|$)|~~~[^]*?(?:~~~|$)|`[^`\\n]*`|!?\\[[^\\]\\n]*\\]\\([^\\s)]*\\)|https?://[^\\s]+|' + (uniqueNames.map(escapeRegex).join('|') || '(?!)'), 'g')
   const result: FileTextPart[] = []
   let offset = 0
   for (const match of text.matchAll(pattern)) {
     result.push({ text: text.slice(offset, match.index) })
     const token = match[0]
     let file: StoredRecord | undefined, label = token
-    const link = /^\[([^\]]*)\]\(([^)]*)\)$/.exec(token)
+    const link = /^!?\[([^\]]*)\]\(([^)]*)\)$/.exec(token)
     if (link) {
       const destination = link[2]
       if (destination.startsWith('everytalk-file:')) {

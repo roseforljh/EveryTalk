@@ -128,6 +128,8 @@ export class SyncStore {
       const deletedMessages = new Set<string>();
       for (const candidate of records) {
         const old = await read(table.get(candidate.key)) as StoredRecord | undefined;
+        // 另一台设备可能刚删掉同一条；目标状态已达成，不能让整批保存回滚。
+        if (old?.deleted && candidate.deleted && candidate.entity !== "user_settings") continue;
         if (old?.deleted && candidate.entity !== "user_settings") throw new Error("这条记录已经删除，不能恢复旧版本");
         if (candidate.entity === "messages" && old && !candidate.deleted) throw new Error("修改消息必须创建新消息，不能覆盖原记录");
         // 若父会话或父消息已在本地删除，则直接以墓碑落库，不再入队上传。

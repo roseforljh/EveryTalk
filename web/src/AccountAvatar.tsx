@@ -81,6 +81,17 @@ export function prepareLocalAvatarDataUrl(file: File): Promise<string> {
   })
 }
 
+/** 账号头像统一保存为 PNG（与安卓一致）；输入是已裁切校验过的本地位图。 */
+export async function avatarDataUrlToPng(dataUrl: string): Promise<Blob> {
+  const bitmap = await createImageBitmap(await (await fetch(dataUrl)).blob())
+  const canvas = document.createElement('canvas')
+  canvas.width = bitmap.width
+  canvas.height = bitmap.height
+  canvas.getContext('2d')?.drawImage(bitmap, 0, 0)
+  bitmap.close()
+  return new Promise((resolve, reject) => canvas.toBlob(blob => (blob ? resolve(blob) : reject(new Error('头像转换失败'))), 'image/png'))
+}
+
 function pickAvatarFromRecord(record?: JsonObject): string | undefined {
   if (!record) return undefined
   for (const key of ['everytalk_avatar_url', 'avatar_url', 'picture']) {

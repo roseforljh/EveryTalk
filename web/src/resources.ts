@@ -1,6 +1,6 @@
 import { digest, type AccountCrypto } from './crypto'
 import { isObject } from './sync-core'
-import type { SyncClient } from './sync'
+import { SyncHttpError, type SyncClient } from './sync'
 import { syncKey, type AuthSession, type JsonObject, type StoredRecord } from './types'
 
 const MAX_RESOURCE = 64 * 1024 * 1024
@@ -62,29 +62,58 @@ export async function readHistory(client: SyncClient, crypto: AccountCrypto, ses
   return history
 }
 
-export async function uploadResource(client: SyncClient, session: AuthSession, file: File, sessionId: string, messageId: string, refreshSession?: () => Promise<AuthSession>): Promise<StoredRecord[]> {
-  if (file.size < 1 || file.size > MAX_RESOURCE) throw new Error('请选择 1 字节到 64 MiB 的文件')
+/** 单个分块的上传上限，由账号配额决定。 */
+export async function uploadChunkSize(client: SyncClient, session: AuthSession, refreshSession?: () => Promise<AuthSession>): Promise<number> {
   const quota = await client.cloudJson(session, '/files/quota', undefined, undefined, refreshSession)
   if (!isObject(quota) || !Number.isSafeInteger(quota.max_file_bytes) || Number(quota.max_file_bytes) < 1) throw new Error('无法读取文件配额')
-  const chunkSize = Math.min(Number(quota.max_file_bytes), 4 * 1024 * 1024)
+  return Math.min(Number(quota.max_file_bytes), 4 * 1024 * 1024)
+}
+
+/** 上传限额（429）与同内容正在上传（409）都是暂时状态，按服务器给的时间重试；其他错误立即上抛。 */
+export async function uploadBytes(client: SyncClient, session: AuthSession, bytes: Uint8Array<ArrayBuffer>, mime: string, refreshSession?: () => Promise<AuthSession>, signal?: AbortSignal): ReturnType<typeof uploadOnce> {
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
+    try {
+      return await uploadOnce(client, session, bytes, mime, refreshSession)
+    } catch (error) {
+      if (!(error instanceof SyncHttpError) || ![409, 429].includes(error.status) || attempt >= 4) throw error
+      const wait = error.retryAt ? error.retryAt - Date.now() : 1000 * 2 ** attempt
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, Math.min(Math.max(wait, 500), 61_000))
+        signal?.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+      })
+    }
+  }
+}
+
+/** 预约并上传一个分块；服务器已有相同内容时直接复用。 */
+async function uploadOnce(client: SyncClient, session: AuthSession, bytes: Uint8Array<ArrayBuffer>, mime: string, refreshSession?: () => Promise<AuthSession>): Promise<{ fileId: string; size: number; sha256: string }> {
+  const sha256 = await digest(bytes)
+  const reservation = await client.cloudJson(session, '/files/uploads', { size: bytes.length, sha256, mime }, { 'Idempotency-Key': crypto.randomUUID() }, refreshSession)
+  if (!isObject(reservation) || typeof reservation.file_id !== 'string' || !/^[0-9a-f-]{36}$/i.test(reservation.file_id)) throw new Error('文件预约响应无效')
+  if (reservation.status !== 'ready') {
+    if (reservation.status !== 'upload_required' || typeof reservation.upload_id !== 'string' || !/^[0-9a-f-]{36}$/i.test(reservation.upload_id)) throw new Error('上传预约无效')
+    const response = await client.fileRequest(session, `/files/uploads/${reservation.upload_id}`, { method: 'PUT', body: bytes, headers: { 'Content-Type': 'application/octet-stream' } }, refreshSession)
+    const receipt: unknown = await response.json()
+    if (!isObject(receipt) || receipt.file_id !== reservation.file_id || receipt.sha256 !== sha256 || receipt.size !== bytes.length) throw new Error('上传回执校验失败')
+  }
+  return { fileId: reservation.file_id, size: bytes.length, sha256 }
+}
+
+export async function uploadResource(client: SyncClient, session: AuthSession, file: File, sessionId: string, messageId: string, refreshSession?: () => Promise<AuthSession>, signal?: AbortSignal): Promise<StoredRecord[]> {
+  if (file.size < 1 || file.size > MAX_RESOURCE) throw new Error('请选择 1 字节到 64 MiB 的文件')
+  const chunkSize = await uploadChunkSize(client, session, refreshSession)
   const original = new Uint8Array(await file.arrayBuffer()), originalDigest = await digest(original)
   const count = Math.ceil(original.length / chunkSize), mediaId = crypto.randomUUID()
   const mime = /^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(file.type) ? file.type : 'application/octet-stream'
   const records: StoredRecord[] = []
   for (let index = 0; index < count; index++) {
-    const bytes = original.slice(index * chunkSize, (index + 1) * chunkSize), sha256 = await digest(bytes)
-    const reservation = await client.cloudJson(session, '/files/uploads', { size: bytes.length, sha256, mime }, { 'Idempotency-Key': crypto.randomUUID() }, refreshSession)
-    if (!isObject(reservation) || typeof reservation.file_id !== 'string' || !/^[0-9a-f-]{36}$/i.test(reservation.file_id)) throw new Error('文件预约响应无效')
-    if (reservation.status !== 'ready') {
-      if (reservation.status !== 'upload_required' || typeof reservation.upload_id !== 'string' || !/^[0-9a-f-]{36}$/i.test(reservation.upload_id)) throw new Error('上传预约无效')
-      const response = await client.fileRequest(session, `/files/uploads/${reservation.upload_id}`, { method: 'PUT', body: bytes, headers: { 'Content-Type': 'application/octet-stream' } }, refreshSession)
-      const receipt: unknown = await response.json()
-      if (!isObject(receipt) || receipt.file_id !== reservation.file_id || receipt.sha256 !== sha256 || receipt.size !== bytes.length) throw new Error('上传回执校验失败')
-    }
+    const bytes = original.slice(index * chunkSize, (index + 1) * chunkSize)
+    const { fileId, sha256 } = await uploadBytes(client, session, bytes, mime, refreshSession, signal)
     const id = crypto.randomUUID()
     records.push({ key: syncKey('attachments', id), id, entity: 'attachments', deleted: false, payload: {
       clientModifiedAt: Date.now(), sessionId, messageId, name: file.name.replace(/[\\/\x00-\x1f]/g, '_').slice(0, 200) || 'file', mime,
-      size: bytes.length, sha256, fileId: reservation.file_id, kind: mime.startsWith('image/') ? 'image' : mime.startsWith('audio/') ? 'audio' : 'file', position: index,
+      size: bytes.length, sha256, fileId, kind: mime.startsWith('image/') ? 'image' : mime.startsWith('audio/') ? 'audio' : 'file', position: index,
       role: 'media', mediaId, resourceVersion: `${originalDigest}:${chunkSize}`, chunkIndex: index, chunkCount: count, originalSize: file.size, originalDigest,
     } })
   }

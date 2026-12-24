@@ -130,10 +130,23 @@ export async function createCloudAgent(auth: LiveAuth, accountId: string, input:
   throw new Error('未能确认云端任务是否已启动，请先刷新查看任务状态，不要重复提交')
 }
 
-class AgentStartRejected extends Error {
+export class AgentStartRejected extends Error {
   constructor(status: number) {
     super(status === 404 ? '当前后端没有启用云端任务' : status === 409 ? '云端任务或账号同步状态已变化，请刷新后重试' : `云端任务创建失败（HTTP ${status}）`)
   }
+}
+
+/** 按 ID 查询任务最终状态；不存在返回 undefined，网络或服务异常抛错由调用方稍后重试。 */
+export async function fetchCloudAgent(auth: LiveAuth, accountId: string, id: string): Promise<CloudAgentRun | undefined> {
+  const response = await agentFetch(auth, accountId, `/${id}`, { signal: AbortSignal.timeout(10_000) })
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined)
+    if (response.status === 404) return undefined
+    throw new Error(`云端任务查询失败（HTTP ${response.status}）`)
+  }
+  const run = parseCloudAgentRun(await response.json())
+  if (!run || run.id !== id) throw new Error('云端任务回执无效')
+  return run
 }
 
 /** 请求经过已认证的后端发现工具；不打开第三方网页，也不在浏览器直接连接 MCP。 */

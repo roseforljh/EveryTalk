@@ -53,6 +53,7 @@ import {
   type McpKeyProviderSpec,
 } from './mcp-presets'
 import { isBuiltinModel } from './builtin-models'
+import { composeSkillMarkdown, listGithubSkills, readSkillUpload, downloadGithubSkill, type GithubSkill, type SkillFile, type SkillSource } from './skill-package'
 import { ModelIcon } from './ModelIcon'
 import { AccountAvatar } from './AccountAvatar'
 import { ModelParametersFields } from './ModelParametersFields'
@@ -182,12 +183,9 @@ async function loadModelCatalog(force = false): Promise<CatalogModel[]> {
 
 const str = (value: unknown, fallback = ''): string => (typeof value === 'string' ? value : fallback)
 const valueOf = (record?: StoredRecord): JsonObject => (record && isObject(record.payload.value) ? record.payload.value : {})
-const secretMark = (value: JsonObject): string =>
-  typeof value.apiKey === 'string' && value.apiKey
-    ? '已保存 API Key'
-    : isObject(value.__everytalk_secret)
-      ? '已加密保存 API Key'
-      : '未填写 API Key'
+/** 本地明文或同步后的加密信封都算已配置。 */
+const hasSecret = (value: unknown): boolean => (typeof value === 'string' ? value.trim() !== '' : isObject(value) && '$enc' in value)
+const secretMark = (value: JsonObject): string => (hasSecret(value.apiKey) ? '已保存 API Key' : '未填写 API Key')
 
 /**
  * 与安卓端 SettingsScreenContent.kt 中 ExternalWebSearchProviderCards 完全一致的四大联网搜索服务商元数据。
@@ -241,7 +239,7 @@ const MCP_BUILTIN_CONNECTORS: Array<{
   tools: Array<{ name: string; description: string }>
 }> = [
   {
-    key: 'builtin-gmail',
+    key: 'mcp-gmail',
     name: 'Gmail',
     description: '通过 Google OAuth 授权接入邮件检索、摘要与草稿生成工具',
     accentColor: '#EA4335',
@@ -253,7 +251,7 @@ const MCP_BUILTIN_CONNECTORS: Array<{
     ],
   },
   {
-    key: 'builtin-microsoft',
+    key: 'mcp-microsoft',
     name: 'Microsoft 365',
     description: '接入 Outlook 邮件、日历日程与 OneDrive 文档上下文工具',
     accentColor: '#00A4EF',
@@ -265,7 +263,7 @@ const MCP_BUILTIN_CONNECTORS: Array<{
     ],
   },
   {
-    key: 'builtin-qqmail',
+    key: 'mcp-mail-qq',
     name: 'QQ 邮箱 (IMAP)',
     description: '使用 IMAP/SMTP 授权码接入腾讯 QQ 邮箱收发与检索能力',
     accentColor: '#12B7F5',
@@ -274,7 +272,7 @@ const MCP_BUILTIN_CONNECTORS: Array<{
     tools: [{ name: 'mail_fetch_recent', description: '拉取最近收件箱邮件列表与正文摘要' }],
   },
   {
-    key: 'builtin-netease',
+    key: 'mcp-mail-netease',
     name: '网易邮箱 (163/126)',
     description: '使用客户端授权密码接入网易 163/126 邮箱检索工具',
     accentColor: '#E60012',
@@ -283,85 +281,6 @@ const MCP_BUILTIN_CONNECTORS: Array<{
     tools: [{ name: 'mail_fetch_recent', description: '拉取网易邮箱最近邮件与附件列表' }],
   },
 ]
-
-/**
- * 与安卓端 SkillDownloadScreen.kt 对齐的在线技能商店远程目录。
- */
-const REMOTE_SKILL_CATALOG: Array<{
-  packageId: string
-  name: string
-  sourceRepository: string
-  collection: 'POPULAR' | 'LATEST'
-  versionHash: string
-  description: string
-  children: Array<{ skillId: string; name: string; description: string }>
-  markdown: string
-}> = [
-  {
-    packageId: 'vercel-labs-nextjs-react',
-    name: 'vercel-labs/nextjs-react-skills',
-    sourceRepository: 'https://github.com/vercel-labs/nextjs-react-skills',
-    collection: 'POPULAR',
-    versionHash: 'a8f4c291e0',
-    description: 'React 19、Next.js App Router、流式 SSR 与 Tailwind 设计系统工程规范',
-    children: [
-      { skillId: 'react-19-patterns', name: 'react-19-patterns', description: 'React 19 Actions 与服务端组件数据流最佳实践' },
-      { skillId: 'tailwind-design-system', name: 'tailwind-design-system', description: '高对比度暗黑模式与响应式微交互动效规范' },
-    ],
-    markdown: '# React 19 & Next.js 生产规范\n1. 优先使用函数式组件与原生 Hooks。\n2. 所有折叠区域使用 CSS Grid 0fr -> 1fr 过渡。',
-  },
-  {
-    packageId: 'anthropics-claude-code-skills',
-    name: 'anthropics/claude-code-skills',
-    sourceRepository: 'https://github.com/anthropics/claude-code-skills',
-    collection: 'POPULAR',
-    versionHash: 'b7190e4a12',
-    description: 'Anthropic 官方工程化 Agent 编码规范、自动化测试生成与 Git 工作流技能包',
-    children: [
-      { skillId: 'clean-refactor', name: 'clean-refactor', description: '零副作用渐进式代码重构与死代码清理规范' },
-      { skillId: 'root-cause-debug', name: 'root-cause-debug', description: '全链路追踪调用方并从根因修复缺陷的标准流程' },
-    ],
-    markdown: '# Claude Code 工程技能\n1. 修改函数前先检索全部调用方，从公共入口一次性解决根因。\n2. 非平凡逻辑必须留下可运行的最小断言验证。',
-  },
-  {
-    packageId: 'supabase-postgres-drizzle',
-    name: 'supabase/postgres-drizzle-skills',
-    sourceRepository: 'https://github.com/supabase/postgres-drizzle-skills',
-    collection: 'POPULAR',
-    versionHash: 'd4028f91c3',
-    description: 'PostgreSQL 高性能 Schema 设计、RLS 行级安全策略与 Drizzle ORM 类型推导指南',
-    children: [
-      { skillId: 'drizzle-schema-design', name: 'drizzle-schema-design', description: '零冗余索引设计与事务一致性保障' },
-      { skillId: 'pg-rls-security', name: 'pg-rls-security', description: '多租户行级安全策略与慢查询分析' },
-    ],
-    markdown: '# PostgreSQL & Drizzle 规范\n1. 所有外键查询列必须建立复合索引。\n2. 严禁在循环内执行 N+1 数据库查询。',
-  },
-  {
-    packageId: 'cloudflare-workers-edge',
-    name: 'cloudflare/workers-edge-skills',
-    sourceRepository: 'https://github.com/cloudflare/workers-edge-skills',
-    collection: 'LATEST',
-    versionHash: 'e9310ab772',
-    description: 'Cloudflare Workers、Durable Objects、D1 与边缘流式 AI 网关开发规范',
-    children: [
-      { skillId: 'workers-sse-gateway', name: 'workers-sse-gateway', description: '边缘节点低延迟 SSE 流式转发与限流器实现' },
-    ],
-    markdown: '# Cloudflare Edge 开发规范\n1. 使用 Web Fetch / Streams 标准 API，避免依赖 Node.js 专有模块。',
-  },
-  {
-    packageId: 'playwright-web-e2e',
-    name: 'microsoft/playwright-e2e-skills',
-    sourceRepository: 'https://github.com/microsoft/playwright-e2e-skills',
-    collection: 'LATEST',
-    versionHash: 'c0841a2b55',
-    description: '端到端无障碍选择器定位、视觉回归校验与网络请求录制技能',
-    children: [
-      { skillId: 'a11y-locators', name: 'a11y-locators', description: '优先使用 getByRole 与语义化 ARIA 标签编写稳定测试' },
-    ],
-    markdown: '# Playwright 自动化验证规范\n1. 优先使用语义化 Role 选择器，禁止硬编码脆弱的 CSS 层级路径。',
-  },
-]
-
 
 function resolveMcpAccentColor(name: string): string {
   const lower = name.toLowerCase()
@@ -391,6 +310,12 @@ export function SettingsPanel(props: {
   accountAvatarUrl?: string
   navFilter?: SettingsTab[]
   onBack?: () => void
+  accountName?: string
+  /** 解密一条设置，仅在保存时复用已有密钥，不回显到界面。 */
+  decodeSetting: (record: StoredRecord) => Promise<JsonObject>
+  saveAccountName: (name: string) => Promise<void>
+  installSkill: (files: SkillFile[], source: SkillSource, fallbackName: string, old?: StoredRecord) => Promise<void>
+  readSkill: (record: StoredRecord) => Promise<{ files: Array<{ path: string; size: number }>; markdown: string }>
   onTestMcpServer?: (record: StoredRecord) => Promise<{ ok: boolean; tools: Array<{ name: string; description: string }>; error?: string }>
 }) {
   const {
@@ -407,10 +332,15 @@ export function SettingsPanel(props: {
     navFilter,
     onBack,
     onTestMcpServer,
+    accountName = '',
+    decodeSetting,
+    saveAccountName,
+    installSkill,
+    readSkill,
   } = props
   const [tab, setTab] = useState<ActiveTab>(() => normalizeSettingsTab(initialTab))
   const [editing, setEditing] = useState<{ record?: StoredRecord; key: string; value: JsonObject }>()
-  const [addModelEditor, setAddModelEditor] = useState<{ key: string; value: JsonObject }>()
+  const [addModelEditor, setAddModelEditor] = useState<{ key: string; value: JsonObject; keySource?: StoredRecord }>()
   const [platformEditor, setPlatformEditor] = useState<{
     groupKey: string
     provider: string
@@ -426,15 +356,8 @@ export function SettingsPanel(props: {
   // 各模块展开/收起状态（全部驱动 .et-collapsible-block 平滑高度动画）
   const [expandedPlatformGroups, setExpandedPlatformGroups] = useState<Record<string, boolean>>({})
   const [expandedMcpIds, setExpandedMcpIds] = useState<Record<string, boolean>>({ context7: true })
-  const [expandedSkillIds, setExpandedSkillIds] = useState<Record<string, boolean>>({
-    'vercel-labs-nextjs-react': true,
-  })
-  const [expandedServerIds, setExpandedServerIds] = useState<Record<string, boolean>>({
-    'server-hk-docker': true,
-  })
-  const [expandedWorkspaceIds, setExpandedWorkspaceIds] = useState<Record<string, boolean>>({
-    'ws-core-timeline': true,
-  })
+  const [expandedSkillIds, setExpandedSkillIds] = useState<Record<string, boolean>>({})
+  const [expandedServerIds, setExpandedServerIds] = useState<Record<string, boolean>>({})
 
   // MCP 新增/编辑表单状态（对齐最新安卓 AddMcpServerDialog 与 McpApiKeyDialog）
   const [mcpEditor, setMcpEditor] = useState<{
@@ -462,51 +385,35 @@ export function SettingsPanel(props: {
   const [mcpKeyDialog, setMcpKeyDialog] = useState<{
     provider: McpKeyProviderSpec
     record?: StoredRecord
+    /** 可复用密钥的联网搜索配置。 */
+    sharedFrom?: StoredRecord
     apiKey: string
     showApiKey: boolean
   }>()
 
-  // 技能商店 / 新建技能 / 编辑技能规则状态
-  const [skillSubView, setSkillSubView] = useState<'installed' | 'store' | 'create'>('installed')
-  const [skillStoreCollection, setSkillStoreCollection] = useState<'POPULAR' | 'LATEST'>('POPULAR')
-  const [skillStoreQuery, setSkillStoreQuery] = useState('')
+  // 技能安装 / 新建 / 编辑状态
+  const [skillSubView, setSkillSubView] = useState<'installed' | 'github' | 'create'>('installed')
+  const [githubSource, setGithubSource] = useState('')
+  const [githubSkills, setGithubSkills] = useState<GithubSkill[]>()
   const [newSkillDraft, setNewSkillDraft] = useState({ name: '', description: '', rules: '' })
   const [editingSkillRules, setEditingSkillRules] = useState<{ record: StoredRecord; markdown: string }>()
+  // 展开技能时才下载正文；键含版本哈希，更新后自动重新读取。
+  const [skillDetails, setSkillDetails] = useState<Record<string, { files: Array<{ path: string; size: number }>; markdown: string } | { error: string }>>({})
+  const skillDetailKey = (record: StoredRecord) => `${str(record.payload.key)}:${str(valueOf(record).contentHash)}`
+  const loadSkillDetail = (record: StoredRecord) => {
+    const key = skillDetailKey(record)
+    if (skillDetails[key] && !('error' in skillDetails[key])) return
+    void readSkill(record).then(
+      detail => setSkillDetails(prev => ({ ...prev, [key]: detail })),
+      reason => setSkillDetails(prev => ({ ...prev, [key]: { error: reason instanceof Error ? reason.message : '读取技能失败' } }))
+    )
+  }
 
   // 服务器新增/编辑表单及工作区 Secret / 预览状态
-  const [serverEditor, setServerEditor] = useState<{
-    record?: StoredRecord
-    provider: 'SSH' | 'CLOUDFLARE'
-    name: string
-    host: string
-    port: string
-    username: string
-    authKind: 'PASSWORD' | 'PRIVATE_KEY'
-    secret: string
-    cloudflareAccountName: string
-    cloudflareAccountId: string
-  }>()
-  const [workspaceSecretDraft, setWorkspaceSecretDraft] = useState<{
-    serverRecord: StoredRecord
-    workspaceId: string
-    name: string
-    value: string
-  }>()
-  const [workspacePreviewDraft, setWorkspacePreviewDraft] = useState<{
-    serverRecord: StoredRecord
-    workspaceId: string
-    visibility: 'PRIVATE' | 'PUBLIC'
-    port: string
-    protocol: 'HTTP' | 'HTTPS'
-  }>()
+  const [serverEditor, setServerEditor] = useState<{ record: StoredRecord; name: string }>()
 
   // 账户昵称编辑状态
-  const profileRecord = records.find(
-    r => r.entity === 'user_settings' && !r.deleted && r.payload.kind === 'account_profile' && r.payload.key === 'default'
-  )
-  const [displayNameDraft, setDisplayNameDraft] = useState(() =>
-    str(valueOf(profileRecord).displayName, 'EveryTalk 预览体验')
-  )
+  const [displayNameDraft, setDisplayNameDraft] = useState(accountName)
   const [profileSavedNotice, setProfileSavedNotice] = useState('')
 
   // 语音模型 (STT / LLM / TTS) 配置草稿与试听状态
@@ -558,6 +465,7 @@ export function SettingsPanel(props: {
   const [confirmDelete, setConfirmDelete] = useState<{
     title: string
     subtitle: string
+    confirmLabel?: string
     onConfirm: () => Promise<void>
   }>()
   const [editingSearchProvider, setEditingSearchProvider] = useState<'tavily' | 'exa' | 'bocha' | 'serpapi'>()
@@ -575,14 +483,7 @@ export function SettingsPanel(props: {
     setCatalogLoading(true)
     setCatalogError('')
     void loadModelCatalog(force)
-      .then(models => {
-        setCatalog(models)
-        setEditing(current => {
-          if (!current) return current
-          const match = findCatalogModel(models, str(current.value.model))
-          return match ? { ...current, value: withCatalogModel(current.value, match) } : current
-        })
-      })
+      .then(setCatalog)
       .catch(reason => setCatalogError(reason instanceof Error ? reason.message : '读取 models.dev 失败'))
       .finally(() => setCatalogLoading(false))
   }
@@ -607,8 +508,10 @@ export function SettingsPanel(props: {
     const val = valueOf(item)
     const builtin = isBuiltinModel(val, str(item.payload.key))
     const providerLabel = builtin ? '默认配置 (官方内置)' : str(val.provider, '自定义平台')
-    const addressLabel = builtin ? '内置安全托管通道' : str(val.address, 'https://api.openai.com/v1')
-    const groupKey = builtin ? '__builtin__' : `${providerLabel}|${addressLabel}`
+    // 地址里带密钥时整串是密文，不能回退显示成默认地址，否则一保存就改掉目标主机。
+    const encryptedAddress = isObject(val.address)
+    const addressLabel = builtin ? '内置安全托管通道' : encryptedAddress ? '地址已加密保存' : str(val.address, 'https://api.openai.com/v1')
+    const groupKey = builtin ? '__builtin__' : `${providerLabel}|${encryptedAddress ? item.id : addressLabel}`
     const existing = acc.find(g => g.groupKey === groupKey)
     if (existing) {
       existing.items.push(item)
@@ -684,7 +587,7 @@ export function SettingsPanel(props: {
   /**
    * 打开「添加新平台与模型配置」或「向当前平台添加新模型」独立弹窗（对齐安卓端 AddProviderDialog / AddNewModelDialog）。
    */
-  const startAddModel = (defaultProvider?: { provider: string; channel?: string; address: string }) => {
+  const startAddModel = (defaultProvider?: { provider: string; channel?: string; address: string; keySource?: StoredRecord }) => {
     const base: JsonObject = {
       name: '',
       provider: defaultProvider?.provider ?? 'OpenAI 兼容',
@@ -696,11 +599,13 @@ export function SettingsPanel(props: {
       imageSize: '1024x1024',
       aspectRatio: '1:1',
       imageConfig: false,
+      modality: 'TEXT',
     }
     const match = findCatalogModel(catalog, str(base.model))
     setAddModelEditor({
       key: crypto.randomUUID(),
       value: match ? withCatalogModel(base, match) : base,
+      keySource: defaultProvider?.keySource,
     })
   }
 
@@ -708,14 +613,15 @@ export function SettingsPanel(props: {
    * 打开某个模型的「模型参数与能力配置」独立弹窗（对齐安卓端 ModelParametersDialog）。
    */
   const startModel = (record: StoredRecord) => {
-    const base: JsonObject = { ...valueOf(record), apiKey: '' }
-    const match = findCatalogModel(catalog, str(base.model))
+    // 已有配置按原值打开；目录预设只在用户点「自动获取」时套用，不能悄悄改掉自定义上限。
     setEditing({
       record,
       key: str(record.payload.key, crypto.randomUUID()),
-      value: match ? withCatalogModel(base, match) : base,
+      value: { ...valueOf(record), apiKey: '' },
     })
   }
+
+  const mcpKeyMissing = Boolean(mcpKeyDialog?.provider.keyRequired && !mcpKeyDialog.record && !mcpKeyDialog.sharedFrom && !mcpKeyDialog.apiKey.trim())
 
   const visibleNavItems = navFilter?.length
     ? SETTINGS_NAV_ITEMS.filter(item => navFilter.includes(item.id) || item.id === tab)
@@ -827,7 +733,7 @@ export function SettingsPanel(props: {
                                 groupKey: group.groupKey,
                                 provider: group.providerLabel,
                                 channel: str(firstVal.channel, 'OpenAI兼容'),
-                                address: group.addressLabel,
+                                address: isObject(firstVal.address) ? '' : group.addressLabel,
                                 apiKey: '',
                                 items: group.items,
                               })
@@ -899,8 +805,8 @@ export function SettingsPanel(props: {
                               <button
                                 type="button"
                                 className="et-card-icon-btn"
-                                aria-label="刷新模型列表"
-                                title="刷新模型列表"
+                                aria-label="刷新模型能力目录"
+                                title="刷新模型能力目录"
                                 onClick={() => refreshCatalog(true)}
                               >
                                 <RefreshCw size={14} className={catalogLoading ? 'et-spin' : ''} />
@@ -914,7 +820,8 @@ export function SettingsPanel(props: {
                                   startAddModel({
                                     provider: group.providerLabel,
                                     channel: str(firstVal.channel, 'OpenAI兼容'),
-                                    address: group.addressLabel,
+                                    address: isObject(firstVal.address) ? '' : group.addressLabel,
+                                    keySource: group.items.find(item => hasSecret(valueOf(item).apiKey)),
                                   })
                                 }
                               >
@@ -1039,19 +946,24 @@ export function SettingsPanel(props: {
                         if (trimmed) return trimmed
                         return oldVal[fieldName] ?? ''
                       }
+                      const parsedOld = voiceDraft.record ? parseVoiceConfig(voiceDraft.record) : undefined
+                      // 安卓专有平台（如阿里云）网页会显示成替代项；用户没改动时必须写回原值。
+                      const keepPlatform = (field: 'sttPlatform' | 'chatPlatform' | 'ttsPlatform') =>
+                        parsedOld && voiceDraft[field] === parsedOld[field] && typeof oldVal[field] === 'string' ? oldVal[field] : voiceDraft[field]
                       const payload: JsonObject = {
+                        ...oldVal,
                         name: voiceDraft.name.trim() || '默认语音方案',
-                        provider: '自定义',
+                        provider: str(oldVal.provider, '自定义'),
                         language: voiceDraft.language,
-                        sttPlatform: voiceDraft.sttPlatform,
+                        sttPlatform: keepPlatform('sttPlatform'),
                         sttEndpoint: voiceDraft.sttEndpoint.trim(),
                         sttModel: voiceDraft.sttModel.trim(),
                         sttApiKey: resolveSecretField(voiceDraft.sttApiKey, 'sttApiKey'),
-                        chatPlatform: voiceDraft.chatPlatform,
+                        chatPlatform: keepPlatform('chatPlatform'),
                         chatEndpoint: voiceDraft.chatEndpoint.trim(),
                         chatModel: voiceDraft.chatModel.trim(),
                         chatApiKey: resolveSecretField(voiceDraft.chatApiKey, 'chatApiKey'),
-                        ttsPlatform: voiceDraft.ttsPlatform,
+                        ttsPlatform: keepPlatform('ttsPlatform'),
                         ttsEndpoint: voiceDraft.ttsEndpoint.trim(),
                         ttsModel: voiceDraft.ttsModel.trim(),
                         voiceName: voiceDraft.voiceName.trim() || 'alloy',
@@ -1602,8 +1514,8 @@ export function SettingsPanel(props: {
                             str(valueOf(r).providerId).toLowerCase() === provider.webSearchProviderId
                         )
                       : undefined
-                    const sharedKey = typeof valueOf(sharedSearchRecord).apiKey === 'string' ? str(valueOf(sharedSearchRecord).apiKey) : ''
-                    const hintText = sharedKey
+                    const canShareKey = hasSecret(valueOf(sharedSearchRecord).apiKey)
+                    const hintText = canShareKey
                       ? '将自动复用「联网搜索」中已保存的 API Key'
                       : provider.keyRequired
                         ? '需要 API Key，点击配置即可接入'
@@ -1627,7 +1539,8 @@ export function SettingsPanel(props: {
                             onClick={() =>
                               setMcpKeyDialog({
                                 provider,
-                                apiKey: sharedKey,
+                                sharedFrom: canShareKey ? sharedSearchRecord : undefined,
+                                apiKey: '',
                                 showApiKey: false,
                               })
                             }
@@ -1648,7 +1561,7 @@ export function SettingsPanel(props: {
                               aria-label={`启用 ${provider.displayName}`}
                               className="et-switch"
                               onClick={() => {
-                                if (provider.keyRequired && !sharedKey.trim()) {
+                                if (provider.keyRequired && !canShareKey) {
                                   setMcpKeyDialog({
                                     provider,
                                     apiKey: '',
@@ -1657,6 +1570,7 @@ export function SettingsPanel(props: {
                                   return
                                 }
                                 void run(async () => {
+                                  const sharedKey = canShareKey && sharedSearchRecord ? str((await decodeSetting(sharedSearchRecord)).apiKey) : ''
                                   const nextValue = buildKeyProviderMcpValue(provider, sharedKey)
                                   await saveSetting('mcp_configs', provider.serverId, nextValue)
                                 })
@@ -1676,7 +1590,7 @@ export function SettingsPanel(props: {
                   <div>
                     <strong style={{ fontSize: 15 }}>内置服务与邮箱连接器</strong>
                     <div className="et-muted" style={{ fontSize: 12 }}>
-                      一键接入 Gmail、Microsoft 365、QQ 邮箱与网易邮箱 MCP 工具
+                      在安卓端完成授权并同步后，可在这里启用或停用
                     </div>
                   </div>
                 </div>
@@ -1720,25 +1634,14 @@ export function SettingsPanel(props: {
                             className={`et-switch ${isEnabled ? 'is-checked' : ''}`}
                             onClick={() => {
                               if (!existing) {
-                                reportError(`${connector.name} 需在 Android 客户端完成 OAuth 或邮箱授权码绑定并同步后方可在网页端使用`)
+                                reportError(`请先在安卓端「设置 → MCP」绑定 ${connector.name}，同步后即可在网页使用`)
                                 return
                               }
                               void run(async () => {
                                 await saveSetting(
                                   'mcp_configs',
-                                  connector.key,
-                                  {
-                                    // 保留安卓记录的本地业务 ID，避免编辑后被当成另一台服务器。
-                                    id: str(valueOf(existing).id, connector.key),
-                                    name: connector.name,
-                                    url: str(valueOf(existing).url, connector.url),
-                                    transportType: connector.transportType,
-                                    preset: 'CUSTOM',
-                                    enabled: !isEnabled,
-                                    status: !isEnabled ? 'connected' : 'idle',
-                                    description: connector.description,
-                                    tools: connector.tools,
-                                  },
+                                  str(existing.payload.key),
+                                  { ...valueOf(existing), enabled: !isEnabled },
                                   existing
                                 )
                               })
@@ -1769,10 +1672,7 @@ export function SettingsPanel(props: {
                         str(r.payload.key).toLowerCase() === provider.id ||
                         str(valueOf(r).providerId).toLowerCase() === provider.id
                     )
-                    const val = valueOf(record)
-                    const hasKey = Boolean(
-                      (typeof val.apiKey === 'string' && val.apiKey) || isObject(val.__everytalk_secret)
-                    )
+                    const hasKey = hasSecret(valueOf(record).apiKey)
                     const isSelected =
                       activeSearchProviderId === provider.id ||
                       (!activeSearchProviderId && record && searches[0]?.id === record.id)
@@ -1860,7 +1760,7 @@ export function SettingsPanel(props: {
                 <div className="et-filter-bar">
                   <div className="et-filter-chips">
                     <span className="et-muted" style={{ fontSize: 13 }}>
-                      已安装 {skillPackages.length} 个技能包（点击卡片平滑展开规则与附属文件）
+                      已安装 {skillPackages.length} 个技能
                     </span>
                   </div>
                   <div className="et-filter-chips">
@@ -1875,23 +1775,7 @@ export function SettingsPanel(props: {
                           const file = e.target.files?.[0]
                           if (!file) return
                           void run(async () => {
-                            const content = await file.text().catch(() => `# ${file.name}\n本地导入技能包`)
-                            const pkgId = `local-${crypto.randomUUID().slice(0, 8)}`
-                            const hash = Math.random().toString(16).slice(2, 12)
-                            const cleanName = file.name.replace(/\.(md|zip|txt)$/i, '') || 'imported-skill'
-                            await saveSetting('skill_packages', pkgId, {
-                              packageId: pkgId,
-                              name: cleanName,
-                              sourceType: 'LOCAL_IMPORT',
-                              sourceRepository: file.name,
-                              currentHash: hash,
-                              updateHash: '',
-                              enabled: true,
-                              description: `从本地文件 ${file.name} 导入的技能规范`,
-                              children: [{ skillId: pkgId, name: cleanName, description: `本地导入文件 (${file.size} B)` }],
-                              markdown: content,
-                              files: [{ path: 'SKILL.md', size: file.size || content.length, sha256: hash }],
-                            })
+                            await installSkill(await readSkillUpload(file), { sourceType: 'LOCAL_IMPORT' }, file.name.replace(/\.(md|zip|txt)$/i, '') || 'imported-skill')
                           })
                           e.target.value = ''
                         }}
@@ -1900,10 +1784,10 @@ export function SettingsPanel(props: {
                     <button
                       type="button"
                       className="et-filter-chip"
-                      onClick={() => setSkillSubView('store')}
+                      onClick={() => setSkillSubView('github')}
                     >
                       <Download size={14} />
-                      <span>在线技能商店</span>
+                      <span>从 GitHub 安装</span>
                     </button>
                     <button
                       type="button"
@@ -1929,9 +1813,11 @@ export function SettingsPanel(props: {
                         : sourceType === 'LOCAL_IMPORT'
                           ? '本地导入'
                           : '在线仓库'
-                    const children = Array.isArray(val.children) ? val.children.filter(isObject) : []
-                    const files = Array.isArray(val.files) ? val.files.filter(isObject) : []
-                    const updateHash = str(val.updateHash)
+                    const detail = skillDetails[skillDetailKey(item)]
+                    const toggleSkill = () => {
+                      if (!isExpanded) loadSkillDetail(item)
+                      setExpandedSkillIds(prev => ({ ...prev, [pkgId]: !isExpanded }))
+                    }
                     const isExpanded = expandedSkillIds[pkgId] === true
 
                     return (
@@ -1940,12 +1826,7 @@ export function SettingsPanel(props: {
                           <div
                             className="et-api-card-title"
                             style={{ cursor: 'pointer' }}
-                            onClick={() =>
-                              setExpandedSkillIds(prev => ({
-                                ...prev,
-                                [pkgId]: !isExpanded,
-                              }))
-                            }
+                            onClick={toggleSkill}
                           >
                             <span className="et-model-icon-badge">
                               <Package size={18} />
@@ -1953,14 +1834,10 @@ export function SettingsPanel(props: {
                             <div className="et-api-card-title-text">
                               <div className="et-api-card-title-row">
                                 <strong>{name.split('/').pop() || name}</strong>
-                                <span className="et-model-type-badge">{children.length || 1} 个技能</span>
                                 <span className="et-model-type-badge is-builtin">{sourceLabel}</span>
-                                {updateHash && (
-                                  <span className="et-model-type-badge is-image">可更新 #{updateHash.slice(0, 6)}</span>
-                                )}
                               </div>
                               <div className="et-muted" style={{ fontSize: 12.5, marginTop: 2 }}>
-                                {str(val.description, children.map(c => str(c.name)).join(' · '))}
+                                {str(val.description)}
                               </div>
                             </div>
                           </div>
@@ -1969,12 +1846,7 @@ export function SettingsPanel(props: {
                             <button
                               type="button"
                               className="et-filter-chip"
-                              onClick={() =>
-                                setExpandedSkillIds(prev => ({
-                                  ...prev,
-                                  [pkgId]: !isExpanded,
-                                }))
-                              }
+                              onClick={toggleSkill}
                             >
                               <span>{isExpanded ? '收起详情' : '技能详情'}</span>
                               <ChevronDown
@@ -2006,7 +1878,7 @@ export function SettingsPanel(props: {
                               onClick={() =>
                                 setConfirmDelete({
                                   title: `删除技能包「${name}」？`,
-                                  subtitle: '删除后本地技能文件与规则快照将被移除。',
+                                  subtitle: '删除会同步到所有已登录设备。',
                                   onConfirm: async () => {
                                     await saveSetting('skill_packages', pkgId, val, item, true)
                                   },
@@ -2026,76 +1898,41 @@ export function SettingsPanel(props: {
                                 <span>当前版本：#{str(val.currentHash, 'latest').slice(0, 10)}</span>
                               </div>
 
-                              {children.length > 0 && (
-                                <div className="et-mcp-tool-grid">
-                                  {children.map((child, idx) => (
-                                    <div key={`${str(child.skillId)}:${idx}`} className="et-mcp-tool-chip">
-                                      <strong>{str(child.name)}</strong>
-                                      <span>{str(child.description)}</span>
+                              {!detail && <p className="et-muted">正在读取技能内容…</p>}
+                              {detail && 'error' in detail && (
+                                <p className="et-error" role="alert">
+                                  {detail.error}
+                                </p>
+                              )}
+                              {detail && 'files' in detail && (
+                                <>
+                                  <pre className="et-skill-md-preview">{detail.markdown}</pre>
+                                  <div className="et-skill-files-list">
+                                    {detail.files.map(file => (
+                                      <div key={file.path} className="et-skill-file-chip">
+                                        <FileCode size={13} />
+                                        <span>{file.path}</span>
+                                        <small>{file.size.toLocaleString()} B</small>
+                                      </div>
+                                    ))}
+                                  </div>
+                                  {sourceType !== 'REMOTE' && (
+                                    <div className="et-filter-chips" style={{ marginTop: 4 }}>
+                                      <button type="button" className="et-filter-chip is-active" onClick={() => setEditingSkillRules({ record: item, markdown: detail.markdown })}>
+                                        <Edit3 size={13} />
+                                        <span>编辑 SKILL.md</span>
+                                      </button>
                                     </div>
-                                  ))}
-                                </div>
+                                  )}
+                                </>
                               )}
-
-                              {str(val.markdown) && (
-                                <pre className="et-skill-md-preview">{str(val.markdown)}</pre>
-                              )}
-
-                              {files.length > 0 && (
-                                <div className="et-skill-files-list">
-                                  {files.map((file, idx) => (
-                                    <div key={`${str(file.path)}:${idx}`} className="et-skill-file-chip">
-                                      <FileCode size={13} />
-                                      <span>{str(file.path)}</span>
-                                      <small>
-                                        {Number(file.size ?? 0)} B · {str(file.sha256).slice(0, 8)}
-                                      </small>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-
-                              <div className="et-filter-chips" style={{ marginTop: 4 }}>
-                                <button
-                                  type="button"
-                                  className="et-filter-chip is-active"
-                                  onClick={() =>
-                                    setEditingSkillRules({
-                                      record: item,
-                                      markdown: str(val.markdown, `# ${name}\n`),
-                                    })
-                                  }
-                                >
-                                  <Edit3 size={13} />
-                                  <span>{sourceType === 'REMOTE' ? '复制并编辑规则' : '编辑 SKILL.md 规则'}</span>
-                                </button>
-                                {updateHash && (
-                                  <button
-                                    type="button"
-                                    className="et-filter-chip"
-                                    onClick={() =>
-                                      void run(async () => {
-                                        await saveSetting(
-                                          'skill_packages',
-                                          pkgId,
-                                          { ...val, currentHash: updateHash, updateHash: '' },
-                                          item
-                                        )
-                                      })
-                                    }
-                                  >
-                                    <RefreshCw size={13} />
-                                    <span>同步到最新版本 (#{updateHash.slice(0, 6)})</span>
-                                  </button>
-                                )}
-                              </div>
                             </div>
                           </div>
                         </div>
                       </div>
                     )
                   })}
-                  {!skillPackages.length && <p className="et-empty-list">暂未安装任何技能包，可从在线技能商店一键安装或创建新技能。</p>}
+                  {!skillPackages.length && <p className="et-empty-list">还没有技能。可以导入本地文件、从 GitHub 安装，或自己创建一个。</p>}
                 </div>
               </div>
             )}
@@ -2107,29 +1944,9 @@ export function SettingsPanel(props: {
                     <div>
                       <strong style={{ fontSize: 15 }}>已配置远程服务器 ({computerServers.length})</strong>
                       <div className="et-muted" style={{ fontSize: 12 }}>
-                        点击服务器或工作区卡片可平滑展开环境变量密钥 (Secret)、端口转发预览与权限开关
+                        在安卓端添加并验证服务器后会自动同步到这里，可在网页对话中直接使用
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="et-filter-chip is-active"
-                      onClick={() =>
-                        setServerEditor({
-                          provider: 'SSH',
-                          name: '',
-                          host: '',
-                          port: '22',
-                          username: 'ubuntu',
-                          authKind: 'PRIVATE_KEY',
-                          secret: '',
-                          cloudflareAccountName: '',
-                          cloudflareAccountId: '',
-                        })
-                      }
-                    >
-                      <Plus size={15} />
-                      <span>添加服务器</span>
-                    </button>
                   </div>
 
                   <div className="et-model-card-list">
@@ -2139,9 +1956,8 @@ export function SettingsPanel(props: {
                       const name = str(val.name, serverId)
                       const isCloudflare = str(val.provider) === 'CLOUDFLARE'
                       const isExpanded = expandedServerIds[serverId] === true
-                      const permissionMode = str(val.permissionMode, 'ASK')
+                      const permissionMode = str(val.permissionMode, 'MANUAL')
                       const privateNetworkAllowed = val.privateNetworkAllowed === true
-                      const workspaces = Array.isArray(val.workspaces) ? val.workspaces.filter(isObject) : []
 
                       return (
                         <div key={item.id} className="et-api-card">
@@ -2167,7 +1983,7 @@ export function SettingsPanel(props: {
                               <div className="et-api-card-title-text">
                                 <div className="et-api-card-title-row">
                                   <strong>{name}</strong>
-                                  <span className="et-model-type-badge is-image">已就绪</span>
+                                  <span className={`et-model-type-badge ${val.credentialReady ? 'is-image' : ''}`}>{val.credentialReady ? '可在网页使用' : '凭据未同步'}</span>
                                   <span className="et-model-type-badge">
                                     {isCloudflare ? 'Cloudflare Sandbox' : 'SSH · 主机直连'}
                                   </span>
@@ -2176,8 +1992,6 @@ export function SettingsPanel(props: {
                                   {isCloudflare
                                     ? `${str(val.cloudflareAccountName, 'Cloudflare')} · ${str(val.cloudflareIdentity)}`
                                     : `${str(val.username, 'root')}@${str(val.host)}:${Number(val.port ?? 22)}`}
-                                  {' · '}
-                                  {workspaces.length} 个工作区 · {Number(val.containers ?? 1)} 个运行容器
                                 </div>
                               </div>
                             </div>
@@ -2193,7 +2007,7 @@ export function SettingsPanel(props: {
                                   }))
                                 }
                               >
-                                <span>{isExpanded ? '收起工作区' : `工作区 (${workspaces.length})`}</span>
+                                <span>{isExpanded ? '收起' : '权限'}</span>
                                 <ChevronDown
                                   size={14}
                                   className={`et-chevron-anim ${isExpanded ? 'is-expanded' : ''}`}
@@ -2203,20 +2017,9 @@ export function SettingsPanel(props: {
                               <button
                                 type="button"
                                 className="et-card-icon-btn"
-                                title="编辑连接"
+                                title="重命名"
                                 onClick={() =>
-                                  setServerEditor({
-                                    record: item,
-                                    provider: isCloudflare ? 'CLOUDFLARE' : 'SSH',
-                                    name,
-                                    host: str(val.host),
-                                    port: String(val.port ?? 22),
-                                    username: str(val.username, 'ubuntu'),
-                                    authKind: str(val.authKind) === 'PASSWORD' ? 'PASSWORD' : 'PRIVATE_KEY',
-                                    secret: '',
-                                    cloudflareAccountName: str(val.cloudflareAccountName),
-                                    cloudflareAccountId: str(val.cloudflareAccountId),
-                                  })
+                                  setServerEditor({ record: item, name })
                                 }
                               >
                                 <Edit3 size={14} />
@@ -2250,28 +2053,27 @@ export function SettingsPanel(props: {
                                     <div>
                                       <strong>执行权限模式</strong>
                                       <small>
-                                        {permissionMode === 'AUTO'
-                                          ? '自动批准：AI 可直接执行容器内命令'
-                                          : '询问确认：高风险命令执行前需手动确认'}
+                                        {permissionMode === 'FULL' ? '所有有效操作直接执行，不再弹出批准请求' : permissionMode === 'SMART' ? '由当前 AI 判断这次操作要不要先问你' : '系统修改和公开端口先让你确认'}
                                       </small>
                                     </div>
-                                    <button
-                                      type="button"
-                                      className={`et-filter-chip ${permissionMode === 'AUTO' ? 'is-active' : ''}`}
-                                      onClick={() =>
-                                        void run(async () => {
-                                          await saveSetting(
-                                            'computer_servers',
-                                            serverId,
-                                            { ...val, permissionMode: permissionMode === 'AUTO' ? 'ASK' : 'AUTO' },
-                                            item
-                                          )
-                                        })
-                                      }
-                                    >
-                                      <Shield size={13} />
-                                      <span>{permissionMode === 'AUTO' ? '自动批准' : '询问确认'}</span>
-                                    </button>
+                                    <div className="et-filter-chips" role="radiogroup" aria-label="执行权限模式">
+                                      {([['MANUAL', '手动批准'], ['SMART', '智能批准'], ['FULL', '完全批准']] as const).map(([mode, label]) => (
+                                        <button
+                                          key={mode}
+                                          type="button"
+                                          role="radio"
+                                          aria-checked={permissionMode === mode}
+                                          className={`et-filter-chip ${permissionMode === mode ? 'is-active' : ''}`}
+                                          onClick={() => {
+                                            const apply = () => saveSetting('computer_servers', serverId, { ...val, permissionMode: mode }, item)
+                                            if (mode === 'FULL' && permissionMode !== 'FULL') setConfirmDelete({ title: '开启完全批准？', subtitle: 'Agent 将直接执行服务器操作，不再请求确认。误删文件、停止服务或修改系统造成的后果由你承担。', confirmLabel: '我清楚，继续开启', onConfirm: apply })
+                                            else void run(apply)
+                                          }}
+                                        >
+                                          {label}
+                                        </button>
+                                      ))}
+                                    </div>
                                   </div>
 
                                   {!isCloudflare && (
@@ -2302,191 +2104,13 @@ export function SettingsPanel(props: {
                                   )}
                                 </div>
 
-                                <div className="et-muted" style={{ fontSize: 11.5 }}>
-                                  主机指纹：<code>{str(val.hostKeyFingerprint, 'SHA256:Verified')}</code>
-                                </div>
-
-                                {/* 会话工作区列表（对齐 ComputerWorkspaceCard） */}
-                                <div className="et-workspace-list">
-                                  {workspaces.map(ws => {
-                                    const wsId = str(ws.id)
-                                    const wsExpanded = expandedWorkspaceIds[wsId] === true
-                                    const secrets = Array.isArray(ws.secrets) ? ws.secrets.filter(isObject) : []
-                                    const previews = Array.isArray(ws.previews) ? ws.previews.filter(isObject) : []
-
-                                    return (
-                                      <div key={wsId} className="et-workspace-card">
-                                        <button
-                                          type="button"
-                                          className="et-workspace-card-head"
-                                          onClick={() =>
-                                            setExpandedWorkspaceIds(prev => ({
-                                              ...prev,
-                                              [wsId]: !wsExpanded,
-                                            }))
-                                          }
-                                        >
-                                          <div style={{ textAlign: 'left' }}>
-                                            <strong>{str(ws.name, wsId)}</strong>
-                                            <small>
-                                              已就绪 · 路径 <code>{str(ws.hostPath)}</code> · {secrets.length} 个密钥 · {previews.length} 个端口预览
-                                            </small>
-                                          </div>
-                                          <ChevronDown
-                                            size={15}
-                                            className={`et-chevron-anim ${wsExpanded ? 'is-expanded' : ''}`}
-                                          />
-                                        </button>
-
-                                        <div className={`et-collapsible-block ${wsExpanded ? 'is-open' : ''}`}>
-                                          <div className="et-collapsible-inner">
-                                            <div className="et-workspace-card-body">
-                                              <div className="et-filter-chips">
-                                                <button
-                                                  type="button"
-                                                  className="et-filter-chip"
-                                                  onClick={() =>
-                                                    setWorkspaceSecretDraft({
-                                                      serverRecord: item,
-                                                      workspaceId: wsId,
-                                                      name: '',
-                                                      value: '',
-                                                    })
-                                                  }
-                                                >
-                                                  <Key size={13} />
-                                                  <span>添加环境变量密钥 (Secret)</span>
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  className="et-filter-chip"
-                                                  onClick={() =>
-                                                    setWorkspacePreviewDraft({
-                                                      serverRecord: item,
-                                                      workspaceId: wsId,
-                                                      visibility: 'PRIVATE',
-                                                      port: '3000',
-                                                      protocol: 'HTTP',
-                                                    })
-                                                  }
-                                                >
-                                                  <Lock size={13} />
-                                                  <span>创建私有端口预览</span>
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  className="et-filter-chip"
-                                                  onClick={() =>
-                                                    setWorkspacePreviewDraft({
-                                                      serverRecord: item,
-                                                      workspaceId: wsId,
-                                                      visibility: 'PUBLIC',
-                                                      port: '8080',
-                                                      protocol: 'HTTP',
-                                                    })
-                                                  }
-                                                >
-                                                  <ExternalLink size={13} />
-                                                  <span>创建公开端口预览</span>
-                                                </button>
-                                              </div>
-
-                                              {secrets.length > 0 && (
-                                                <div className="et-ws-sublist">
-                                                  <span className="et-form-label">已注入环境变量密钥 (Secrets)</span>
-                                                  {secrets.map((sec, idx) => (
-                                                    <div key={`${str(sec.name)}:${idx}`} className="et-ws-subrow">
-                                                      <code>{str(sec.name)} = ••••••••</code>
-                                                      <button
-                                                        type="button"
-                                                        className="et-card-icon-btn is-danger"
-                                                        title="删除密钥"
-                                                        onClick={() =>
-                                                          void run(async () => {
-                                                            const nextWorkspaces = workspaces.map(w =>
-                                                              str(w.id) === wsId
-                                                                ? {
-                                                                    ...w,
-                                                                    secrets: secrets.filter(s => str(s.name) !== str(sec.name)),
-                                                                  }
-                                                                : w
-                                                            )
-                                                            await saveSetting(
-                                                              'computer_servers',
-                                                              serverId,
-                                                              { ...val, workspaces: nextWorkspaces },
-                                                              item
-                                                            )
-                                                          })
-                                                        }
-                                                      >
-                                                        <Trash2 size={13} />
-                                                      </button>
-                                                    </div>
-                                                  ))}
-                                                </div>
-                                              )}
-
-                                              {previews.length > 0 && (
-                                                <div className="et-ws-sublist">
-                                                  <span className="et-form-label">活动端口转发预览 (Previews)</span>
-                                                  {previews.map((prevItem, idx) => (
-                                                    <div key={`${str(prevItem.id)}:${idx}`} className="et-ws-subrow">
-                                                      <div>
-                                                        <span className="et-model-type-badge" style={{ marginRight: 8 }}>
-                                                          {str(prevItem.visibility) === 'PUBLIC' ? '公开链接' : '私有隧道'} · :{Number(prevItem.port ?? 3000)}
-                                                        </span>
-                                                        <a
-                                                          href={str(prevItem.url)}
-                                                          target="_blank"
-                                                          rel="noreferrer"
-                                                          style={{ fontSize: 12.5, textDecoration: 'underline' }}
-                                                        >
-                                                          {str(prevItem.url)}
-                                                        </a>
-                                                      </div>
-                                                      <button
-                                                        type="button"
-                                                        className="et-filter-chip"
-                                                        onClick={() =>
-                                                          void run(async () => {
-                                                            const nextWorkspaces = workspaces.map(w =>
-                                                              str(w.id) === wsId
-                                                                ? {
-                                                                    ...w,
-                                                                    previews: previews.filter(p => str(p.id) !== str(prevItem.id)),
-                                                                  }
-                                                                : w
-                                                            )
-                                                            await saveSetting(
-                                                              'computer_servers',
-                                                              serverId,
-                                                              { ...val, workspaces: nextWorkspaces },
-                                                              item
-                                                            )
-                                                          })
-                                                        }
-                                                      >
-                                                        停止预览
-                                                      </button>
-                                                    </div>
-                                                  ))}
-                                                </div>
-                                              )}
-                                            </div>
-                                          </div>
-                                        </div>
-                                      </div>
-                                    )
-                                  })}
-                                </div>
                               </div>
                             </div>
                           </div>
                         </div>
                       )
                     })}
-                    {!computerServers.length && <p className="et-empty-list">暂未添加远程服务器，点击右上角「添加服务器」配置 SSH 或 Cloudflare 沙盒。</p>}
+                    {!computerServers.length && <p className="et-empty-list">还没有服务器。请在安卓端「设置 → 服务器」添加，同步后会显示在这里。</p>}
                   </div>
                 </div>
               )}
@@ -2510,7 +2134,8 @@ export function SettingsPanel(props: {
                           await saveSetting(
                             'memory_switches',
                             'default',
-                            { ...valueOf(memorySwitchRecord), memoryEnabled: !memoryEnabled },
+                            // 服务端要求两个字段同时存在，安卓也总是写同一个值。
+                            { memoryEnabled: !memoryEnabled, autoCaptureEnabled: !memoryEnabled },
                             memorySwitchRecord
                           )
                         })
@@ -2617,12 +2242,7 @@ export function SettingsPanel(props: {
                   onSubmit={e => {
                     e.preventDefault()
                     void run(async () => {
-                      await saveSetting(
-                        'account_profile',
-                        'default',
-                        { displayName: displayNameDraft.trim() },
-                        profileRecord
-                      )
+                      await saveAccountName(displayNameDraft.trim())
                       setProfileSavedNotice('账户昵称已保存')
                       window.setTimeout(() => setProfileSavedNotice(''), 2000)
                     })
@@ -2889,187 +2509,6 @@ export function SettingsPanel(props: {
         </div>
       </section>
 
-      {/* 工作区添加环境变量密钥 (Secret) 弹窗（对齐安卓端 ComputerSecretEditorDialog） */}
-      {workspaceSecretDraft && (
-        <div
-          className="et-modal-backdrop"
-          style={{ zIndex: 62 }}
-          onClick={e => {
-            if (e.target === e.currentTarget && !saving) setWorkspaceSecretDraft(undefined)
-          }}
-        >
-          <section role="dialog" aria-modal="true" aria-label="添加工作区密钥" className="et-dialog">
-            <div className="et-dialog-header">
-              <div>
-                <h3>添加工作区环境变量密钥</h3>
-                <p>密钥将加密注入远程工作区容器运行时环境</p>
-              </div>
-              <button type="button" onClick={() => setWorkspaceSecretDraft(undefined)}>
-                <X size={18} />
-              </button>
-            </div>
-            <form
-              className="et-settings-form"
-              onSubmit={e => {
-                e.preventDefault()
-                void run(async () => {
-                  const srvRecord = workspaceSecretDraft.serverRecord
-                  const srvVal = valueOf(srvRecord)
-                  const workspaces = Array.isArray(srvVal.workspaces) ? srvVal.workspaces.filter(isObject) : []
-                  const nextWorkspaces = workspaces.map(w => {
-                    if (str(w.id) !== workspaceSecretDraft.workspaceId) return w
-                    const oldSecrets = Array.isArray(w.secrets) ? w.secrets.filter(isObject) : []
-                    const filtered = oldSecrets.filter(s => str(s.name) !== workspaceSecretDraft.name.trim())
-                    return {
-                      ...w,
-                      secrets: [...filtered, { name: workspaceSecretDraft.name.trim(), updatedAt: Date.now() }],
-                    }
-                  })
-                  await saveSetting(
-                    'computer_servers',
-                    str(srvRecord.payload.key),
-                    { ...srvVal, workspaces: nextWorkspaces },
-                    srvRecord
-                  )
-                  setWorkspaceSecretDraft(undefined)
-                })
-              }}
-            >
-              <label className="et-form-field">
-                <span className="et-form-label">变量名称 (Name)</span>
-                <input
-                  required
-                  value={workspaceSecretDraft.name}
-                  onChange={e => setWorkspaceSecretDraft({ ...workspaceSecretDraft, name: e.target.value })}
-                  placeholder="例如：OPENAI_API_KEY 或 DATABASE_URL"
-                />
-              </label>
-              <label className="et-form-field">
-                <span className="et-form-label">密钥值 (Secret Value)</span>
-                <input
-                  required
-                  type="password"
-                  value={workspaceSecretDraft.value}
-                  onChange={e => setWorkspaceSecretDraft({ ...workspaceSecretDraft, value: e.target.value })}
-                  placeholder="输入密钥内容"
-                />
-              </label>
-              <div className="et-dialog-actions">
-                <button type="button" className="et-dialog-cancel" onClick={() => setWorkspaceSecretDraft(undefined)}>
-                  取消
-                </button>
-                <button type="submit" className="et-dialog-confirm" disabled={saving}>
-                  保存密钥
-                </button>
-              </div>
-            </form>
-          </section>
-        </div>
-      )}
-
-      {/* 工作区创建端口转发预览弹窗（对齐安卓端 ComputerPreviewCreateDialog） */}
-      {workspacePreviewDraft && (
-        <div
-          className="et-modal-backdrop"
-          style={{ zIndex: 62 }}
-          onClick={e => {
-            if (e.target === e.currentTarget && !saving) setWorkspacePreviewDraft(undefined)
-          }}
-        >
-          <section role="dialog" aria-modal="true" aria-label="创建端口预览" className="et-dialog">
-            <div className="et-dialog-header">
-              <div>
-                <h3>{workspacePreviewDraft.visibility === 'PUBLIC' ? '创建公开端口预览' : '创建私有端口预览'}</h3>
-                <p>将远程容器内监听的 Web 服务端口映射为可直接访问的预览链接</p>
-              </div>
-              <button type="button" onClick={() => setWorkspacePreviewDraft(undefined)}>
-                <X size={18} />
-              </button>
-            </div>
-            <form
-              className="et-settings-form"
-              onSubmit={e => {
-                e.preventDefault()
-                void run(async () => {
-                  const srvRecord = workspacePreviewDraft.serverRecord
-                  const srvVal = valueOf(srvRecord)
-                  const portNum = Number(workspacePreviewDraft.port) || 3000
-                  const previewId = `prev-${portNum}-${Date.now().toString(36)}`
-                  const url =
-                    workspacePreviewDraft.visibility === 'PUBLIC'
-                      ? `https://pub-${portNum}.everytalk.workers.dev`
-                      : `https://preview-${portNum}.everytalk.internal`
-                  const workspaces = Array.isArray(srvVal.workspaces) ? srvVal.workspaces.filter(isObject) : []
-                  const nextWorkspaces = workspaces.map(w => {
-                    if (str(w.id) !== workspacePreviewDraft.workspaceId) return w
-                    const oldPreviews = Array.isArray(w.previews) ? w.previews.filter(isObject) : []
-                    return {
-                      ...w,
-                      previews: [
-                        ...oldPreviews,
-                        {
-                          id: previewId,
-                          port: portNum,
-                          protocol: workspacePreviewDraft.protocol,
-                          visibility: workspacePreviewDraft.visibility,
-                          url,
-                        },
-                      ],
-                    }
-                  })
-                  await saveSetting(
-                    'computer_servers',
-                    str(srvRecord.payload.key),
-                    { ...srvVal, workspaces: nextWorkspaces },
-                    srvRecord
-                  )
-                  setWorkspacePreviewDraft(undefined)
-                })
-              }}
-            >
-              <div className="et-parameter-grid">
-                <label className="et-form-field">
-                  <span className="et-form-label">容器内端口号</span>
-                  <input
-                    required
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={workspacePreviewDraft.port}
-                    onChange={e => setWorkspacePreviewDraft({ ...workspacePreviewDraft, port: e.target.value })}
-                  />
-                </label>
-                <div className="et-form-field">
-                  <span className="et-form-label">转发协议</span>
-                  <AppSelect
-                    ariaLabel="转发协议"
-                    value={workspacePreviewDraft.protocol}
-                    onChange={rawValue =>
-                      setWorkspacePreviewDraft({
-                        ...workspacePreviewDraft,
-                        protocol: rawValue as 'HTTP' | 'HTTPS',
-                      })
-                    }
-                    options={[
-                      { value: 'HTTP', label: 'HTTP' },
-                      { value: 'HTTPS', label: 'HTTPS' },
-                    ]}
-                  />
-                </div>
-              </div>
-              <div className="et-dialog-actions">
-                <button type="button" className="et-dialog-cancel" onClick={() => setWorkspacePreviewDraft(undefined)}>
-                  取消
-                </button>
-                <button type="submit" className="et-dialog-confirm" disabled={saving}>
-                  生成预览链接
-                </button>
-              </div>
-            </form>
-          </section>
-        </div>
-      )}
-
       {/* ==================== 1. 添加模型与平台独立对话框 (AddProviderDialog) ==================== */}
       {addModelEditor && (
         <div
@@ -3096,7 +2535,11 @@ export function SettingsPanel(props: {
                 void run(async () => {
                   const val = { ...addModelEditor.value }
                   if (!str(val.apiKey).trim()) {
-                    delete val.apiKey
+                    // 向已有平台加模型时沿用该平台密钥；密文绑定原记录，必须解密后按新记录重新加密。
+                    const source = addModelEditor.keySource
+                    const inherited = source && str(valueOf(source).address) === str(val.address) ? str((await decodeSetting(source)).apiKey) : ''
+                    if (inherited) val.apiKey = inherited
+                    else delete val.apiKey
                   }
                   await saveSetting('api_configs', addModelEditor.key, val)
                   setAddModelEditor(undefined)
@@ -3189,6 +2632,8 @@ export function SettingsPanel(props: {
                           value: {
                             ...addModelEditor.value,
                             imageConfig,
+                            // 安卓按 modality 决定出现在文本还是图像设置里。
+                            modality: imageConfig ? 'IMAGE' : 'TEXT',
                             ...(imageConfig
                               ? {
                                   imageSize: isGemini ? '2K' : str(addModelEditor.value.imageSize, '1024x1024'),
@@ -3307,8 +2752,9 @@ export function SettingsPanel(props: {
                     const updatedVal: JsonObject = {
                       ...currentVal,
                       provider: platformEditor.provider.trim(),
-                      channel: platformEditor.channel,
-                      address: platformEditor.address.trim(),
+                      // 没改协议就保留各模型原值，同一地址下可以混用不同协议。
+                      ...(platformEditor.channel !== str(valueOf(platformEditor.items[0]).channel, 'OpenAI兼容') ? { channel: platformEditor.channel } : {}),
+                      address: platformEditor.address.trim() || currentVal.address,
                     }
                     if (platformEditor.apiKey.trim()) {
                       updatedVal.apiKey = platformEditor.apiKey.trim()
@@ -3350,10 +2796,10 @@ export function SettingsPanel(props: {
                 <label className="et-form-field">
                   <span className="et-form-label">API 接口服务地址</span>
                   <input
-                    required
+                    required={!isObject(valueOf(platformEditor.items[0]).address)}
                     value={platformEditor.address}
                     onChange={e => setPlatformEditor({ ...platformEditor, address: e.target.value })}
-                    placeholder="https://api.openai.com/v1"
+                    placeholder={isObject(valueOf(platformEditor.items[0]).address) ? '已加密保存，留空保持不变' : 'https://api.openai.com/v1'}
                   />
                 </label>
 
@@ -3412,11 +2858,9 @@ export function SettingsPanel(props: {
                   e.preventDefault()
                   void run(async () => {
                     const next = { ...editing.value }
-                    if (!str(next.apiKey).trim()) {
-                      delete next.apiKey
-                      const oldSecret = valueOf(editing.record).__everytalk_secret
-                      if (isObject(oldSecret)) next.__everytalk_secret = oldSecret
-                    }
+                    // 留空表示保留原密钥（含加密信封）。
+                    if (!str(next.apiKey).trim()) next.apiKey = valueOf(editing.record).apiKey ?? ''
+                    if (!next.address) next.address = valueOf(editing.record).address
                     await saveSetting('api_configs', editing.key, next, editing.record)
                     setEditing(undefined)
                   })
@@ -3495,6 +2939,7 @@ export function SettingsPanel(props: {
                             value: {
                               ...editing.value,
                               imageConfig,
+                              modality: imageConfig ? 'IMAGE' : 'TEXT',
                               ...(imageConfig
                                 ? {
                                     imageSize: isGemini ? '2K' : str(editing.value.imageSize, '1024x1024'),
@@ -3537,7 +2982,7 @@ export function SettingsPanel(props: {
                   <label className="et-form-field">
                     <span className="et-form-label">API 接口地址</span>
                     <input
-                      required
+                      required={!isObject(valueOf(editing.record).address)}
                       disabled={isBuiltinModel(editing.value, editing.key)}
                       value={str(editing.value.address)}
                       onChange={e => setEditing({ ...editing, value: { ...editing.value, address: e.target.value } })}
@@ -3626,9 +3071,7 @@ export function SettingsPanel(props: {
                 str(valueOf(r).providerId).toLowerCase() === provider.id
             )
             const val = valueOf(record)
-            const hasKey = Boolean(
-              (typeof val.apiKey === 'string' && val.apiKey) || isObject(val.__everytalk_secret)
-            )
+            const hasKey = hasSecret(val.apiKey)
 
             return (
               <section role="dialog" aria-modal="true" aria-label={`配置 ${provider.name} 密钥`} className="et-dialog">
@@ -3673,13 +3116,7 @@ export function SettingsPanel(props: {
                         providerId: provider.id,
                         name: provider.name,
                       }
-                      if (searchKeyDraft.trim()) {
-                        next.apiKey = searchKeyDraft.trim()
-                      } else {
-                        delete next.apiKey
-                        const oldSecret = val.__everytalk_secret
-                        if (isObject(oldSecret)) next.__everytalk_secret = oldSecret
-                      }
+                      if (searchKeyDraft.trim()) next.apiKey = searchKeyDraft.trim()
                       await saveSetting('web_search_configs', keyId, next, record)
                       await saveSetting(
                         'selected_models',
@@ -3874,11 +3311,13 @@ export function SettingsPanel(props: {
               className="et-settings-form"
               onSubmit={e => {
                 e.preventDefault()
-                const { provider, record, apiKey } = mcpKeyDialog
-                if (provider.keyRequired && !apiKey.trim()) return
+                const { provider, record, sharedFrom, apiKey } = mcpKeyDialog
+                if (mcpKeyMissing) return
                 const keyId = str(record?.payload.key, provider.serverId)
-                const nextValue = buildKeyProviderMcpValue(provider, apiKey, record ? valueOf(record) : undefined)
                 void run(async () => {
+                  const effectiveKey = apiKey.trim() || (sharedFrom ? str((await decodeSetting(sharedFrom)).apiKey) : '')
+                  // 已有配置留空表示保留原密钥，不能清成匿名连接。
+                  const nextValue = record && !effectiveKey ? { ...valueOf(record), enabled: true } : buildKeyProviderMcpValue(provider, effectiveKey, record ? valueOf(record) : undefined)
                   await saveSetting('mcp_configs', keyId, nextValue, record)
                   setMcpKeyDialog(undefined)
                 })
@@ -3890,10 +3329,10 @@ export function SettingsPanel(props: {
                   <div className="et-secret-input-wrap">
                     <input
                       type={mcpKeyDialog.showApiKey ? 'text' : 'password'}
-                      required={mcpKeyDialog.provider.keyRequired}
+                      required={mcpKeyDialog.provider.keyRequired && !mcpKeyDialog.record && !mcpKeyDialog.sharedFrom}
                       value={mcpKeyDialog.apiKey}
                       onChange={e => setMcpKeyDialog({ ...mcpKeyDialog, apiKey: e.target.value })}
-                      placeholder={mcpKeyDialog.provider.keyRequired ? '输入 API Key' : '留空将使用匿名公开端点'}
+                      placeholder={mcpKeyDialog.record ? '留空保持原密钥' : mcpKeyDialog.sharedFrom ? '留空则使用联网搜索中保存的密钥' : mcpKeyDialog.provider.keyRequired ? '输入 API Key' : '留空将使用匿名公开端点'}
                     />
                     <button
                       type="button"
@@ -3924,7 +3363,7 @@ export function SettingsPanel(props: {
                 <button
                   type="submit"
                   className="et-dialog-confirm"
-                  disabled={saving || (mcpKeyDialog.provider.keyRequired && !mcpKeyDialog.apiKey.trim())}
+                  disabled={saving || mcpKeyMissing}
                 >
                   连接
                 </button>
@@ -3946,7 +3385,7 @@ export function SettingsPanel(props: {
           <section role="dialog" aria-modal="true" aria-label="创建自定义技能" className="et-dialog et-dialog-lg">
             <div className="et-dialog-header">
               <div>
-                <h3>创建自定义技能 (CreateSkillDialog)</h3>
+                <h3>创建技能</h3>
                 <small>编写领域开发规范或代码模板，启用后在对话时自动注入上下文</small>
               </div>
               <button type="button" onClick={() => setSkillSubView('installed')}>
@@ -3958,35 +3397,8 @@ export function SettingsPanel(props: {
               onSubmit={e => {
                 e.preventDefault()
                 void run(async () => {
-                  const packageId = `user-skill-${crypto.randomUUID().slice(0, 8)}`
-                  const hash = Math.random().toString(16).slice(2, 12)
-                  const md = [
-                    '---',
-                    `name: ${newSkillDraft.name.trim()}`,
-                    `description: ${newSkillDraft.description.trim()}`,
-                    '---',
-                    '',
-                    newSkillDraft.rules.trim(),
-                  ].join('\n')
-                  await saveSetting('skill_packages', packageId, {
-                    packageId,
-                    name: newSkillDraft.name.trim(),
-                    sourceType: 'USER_CREATED',
-                    sourceRepository: '本地自建技能',
-                    currentHash: hash,
-                    updateHash: '',
-                    enabled: true,
-                    description: newSkillDraft.description.trim(),
-                    children: [
-                      {
-                        skillId: packageId,
-                        name: newSkillDraft.name.trim(),
-                        description: newSkillDraft.description.trim(),
-                      },
-                    ],
-                    markdown: md,
-                    files: [{ path: 'SKILL.md', size: md.length, sha256: hash }],
-                  })
+                  const markdown = composeSkillMarkdown(newSkillDraft.name, newSkillDraft.description, newSkillDraft.rules)
+                  await installSkill([{ path: 'SKILL.md', bytes: new TextEncoder().encode(markdown) }], { sourceType: 'USER_CREATED' }, newSkillDraft.name.trim())
                   setNewSkillDraft({ name: '', description: '', rules: '' })
                   setSkillSubView('installed')
                 })
@@ -4035,8 +3447,8 @@ export function SettingsPanel(props: {
         </div>
       )}
 
-      {/* ==================== 7. 在线技能商店独立对话框 (SkillDownloadScreen) ==================== */}
-      {skillSubView === 'store' && (
+      {/* ==================== 7. 从 GitHub 仓库安装技能（来源规则与安卓 SkillCatalogClient 一致） ==================== */}
+      {skillSubView === 'github' && (
         <div
           className="et-modal-backdrop"
           style={{ zIndex: 62 }}
@@ -4044,127 +3456,93 @@ export function SettingsPanel(props: {
             if (e.target === e.currentTarget && !saving) setSkillSubView('installed')
           }}
         >
-          <section role="dialog" aria-modal="true" aria-label="在线技能商店" className="et-dialog et-dialog-xl">
+          <section role="dialog" aria-modal="true" aria-label="从 GitHub 安装技能" className="et-dialog et-dialog-lg">
             <div className="et-dialog-header">
               <div>
-                <h3>在线技能商店 (Skill Store)</h3>
-                <small>探索与一键安装社区精选的工程化技能包与领域知识规范</small>
+                <h3>从 GitHub 安装技能</h3>
+                <small>
+                  可在{' '}
+                  <a href="https://skills.sh" target="_blank" rel="noreferrer" style={{ textDecoration: 'underline' }}>
+                    skills.sh
+                  </a>{' '}
+                  浏览热门技能，再把仓库名粘贴到这里
+                </small>
               </div>
-              <button type="button" onClick={() => setSkillSubView('installed')}>
+              <button type="button" aria-label="关闭" onClick={() => setSkillSubView('installed')}>
                 <X size={18} />
               </button>
             </div>
-
-            <div className="et-dialog-body" style={{ overflowY: 'auto', maxHeight: 'calc(88vh - 140px)', padding: '16px 22px' }}>
-              <div className="et-filter-bar" style={{ marginBottom: 14 }}>
-                <div className="et-filter-chips">
-                  {(
-                    [
-                      ['POPULAR', '热门技能 (Popular)'],
-                      ['LATEST', '最新上架 (Latest)'],
-                    ] as const
-                  ).map(([colId, label]) => (
-                    <button
-                      key={colId}
-                      type="button"
-                      className={`et-filter-chip ${skillStoreCollection === colId ? 'is-active' : ''}`}
-                      onClick={() => setSkillStoreCollection(colId)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="et-store-search">
-                  <Search size={14} />
-                  <input
-                    value={skillStoreQuery}
-                    onChange={e => setSkillStoreQuery(e.target.value)}
-                    placeholder="搜索在线技能库…"
-                  />
-                </div>
-              </div>
-
-              <div className="et-model-card-list">
-                {REMOTE_SKILL_CATALOG.filter(item => {
-                  if (skillStoreQuery.trim()) {
-                    const q = skillStoreQuery.toLowerCase()
+            <form
+              className="et-settings-form"
+              onSubmit={e => {
+                e.preventDefault()
+                void run(async () => {
+                  setGithubSkills(undefined)
+                  setGithubSkills(await listGithubSkills(githubSource))
+                })
+              }}
+            >
+              <label className="et-form-field">
+                <span className="et-form-label">仓库</span>
+                <input required autoFocus value={githubSource} onChange={e => setGithubSource(e.target.value)} placeholder="vercel-labs/agent-skills" />
+              </label>
+              {error && (
+                <p className="et-error" role="alert">
+                  {error}
+                </p>
+              )}
+              {githubSkills && (
+                <div className="et-model-card-list" style={{ maxHeight: '46vh', overflowY: 'auto' }}>
+                  {githubSkills.map(skill => {
+                    const repositoryPath = skill.root || '.'
+                    const installed = skillPackages.find(r => str(valueOf(r).packageId) === skill.source && str(valueOf(r).repositoryPath) === repositoryPath)
                     return (
-                      item.name.toLowerCase().includes(q) ||
-                      item.description.toLowerCase().includes(q)
-                    )
-                  }
-                  return item.collection === skillStoreCollection
-                }).map(item => {
-                  // 技能同步 key 是 UUID，安装状态按合同里的 packageId 匹配。
-                  const installedRecord = skillPackages.find(
-                    r => str(r.payload.key) === item.packageId || str(valueOf(r).packageId) === item.packageId
-                  )
-                  return (
-                    <div key={item.packageId} className="et-api-card">
-                      <div className="et-api-card-head">
-                        <div className="et-api-card-title">
-                          <span className="et-model-icon-badge">
-                            <Package size={18} />
-                          </span>
-                          <div className="et-api-card-title-text">
-                            <div className="et-api-card-title-row">
-                              <strong>{item.name}</strong>
-                              <span className="et-model-type-badge">{item.children.length} 个子技能</span>
-                              <span className="et-model-type-badge is-builtin">#{item.versionHash.slice(0, 7)}</span>
-                            </div>
-                            <div className="et-muted" style={{ fontSize: 12.5, marginTop: 2 }}>
-                              {item.description}
+                      <div key={repositoryPath} className="et-api-card">
+                        <div className="et-api-card-head">
+                          <div className="et-api-card-title">
+                            <span className="et-model-icon-badge">
+                              <Package size={18} />
+                            </span>
+                            <div className="et-api-card-title-text">
+                              <strong>{skill.name}</strong>
+                              <div className="et-muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                                {skill.files.length} 个文件
+                              </div>
                             </div>
                           </div>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            className={`et-filter-chip ${installed ? '' : 'is-active'}`}
+                            onClick={() =>
+                              void run(async () =>
+                                installSkill(
+                                  await downloadGithubSkill(skill),
+                                  { sourceType: 'REMOTE', packageId: skill.source, sourceRepository: `https://github.com/${skill.source}`, repositoryPath },
+                                  skill.name,
+                                  installed
+                                )
+                              )
+                            }
+                          >
+                            {installed ? <RefreshCw size={14} /> : <Download size={14} />}
+                            <span>{installed ? '更新' : '安装'}</span>
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          disabled={Boolean(installedRecord) || saving}
-                          className={`et-filter-chip ${installedRecord ? '' : 'is-active'}`}
-                          onClick={() =>
-                            void run(async () => {
-                              await saveSetting('skill_packages', item.packageId, {
-                                packageId: item.packageId,
-                                name: item.name,
-                                sourceType: 'REMOTE',
-                                sourceRepository: item.sourceRepository,
-                                currentHash: item.versionHash,
-                                updateHash: '',
-                                enabled: true,
-                                description: item.description,
-                                children: item.children,
-                                markdown: item.markdown,
-                                files: [
-                                  { path: 'SKILL.md', size: item.markdown.length, sha256: item.versionHash },
-                                ],
-                              })
-                            })
-                          }
-                        >
-                          {installedRecord ? (
-                            <>
-                              <Check size={14} />
-                              <span>已安装</span>
-                            </>
-                          ) : (
-                            <>
-                              <Download size={14} />
-                              <span>一键安装</span>
-                            </>
-                          )}
-                        </button>
                       </div>
-                    </div>
-                  )
-                })}
+                    )
+                  })}
+                </div>
+              )}
+              <div className="et-dialog-actions">
+                <button type="button" className="et-dialog-cancel" onClick={() => setSkillSubView('installed')}>
+                  完成
+                </button>
+                <button type="submit" className="et-dialog-confirm" disabled={saving || !githubSource.trim()}>
+                  {saving ? '请稍候…' : '查找技能'}
+                </button>
               </div>
-            </div>
-
-            <div className="et-dialog-actions" style={{ padding: '14px 22px', borderTop: '1px solid var(--et-group-item-border)' }}>
-              <button type="button" className="et-dialog-confirm" onClick={() => setSkillSubView('installed')}>
-                完成
-              </button>
-            </div>
+            </form>
           </section>
         </div>
       )}
@@ -4182,7 +3560,7 @@ export function SettingsPanel(props: {
             <div className="et-dialog-header">
               <div>
                 <h3>编辑技能规则 (SKILL.md)：{str(valueOf(editingSkillRules.record).name)}</h3>
-                <small>每次保存都会生成新的本地版本快照哈希</small>
+                <small>保存后会同步到所有已登录设备</small>
               </div>
               <button type="button" onClick={() => setEditingSkillRules(undefined)}>
                 <X size={18} />
@@ -4193,18 +3571,8 @@ export function SettingsPanel(props: {
               onSubmit={e => {
                 e.preventDefault()
                 void run(async () => {
-                  const val = valueOf(editingSkillRules.record)
-                  const nextHash = Math.random().toString(16).slice(2, 12)
-                  await saveSetting(
-                    'skill_packages',
-                    str(editingSkillRules.record.payload.key),
-                    {
-                      ...val,
-                      markdown: editingSkillRules.markdown,
-                      currentHash: nextHash,
-                    },
-                    editingSkillRules.record
-                  )
+                  const { record, markdown } = editingSkillRules
+                  await installSkill([{ path: 'SKILL.md', bytes: new TextEncoder().encode(markdown) }], { sourceType: str(valueOf(record).sourceType) === 'USER_CREATED' ? 'USER_CREATED' : 'LOCAL_IMPORT' }, str(valueOf(record).name), record)
                   setEditingSkillRules(undefined)
                 })
               }}
@@ -4230,7 +3598,7 @@ export function SettingsPanel(props: {
                   取消
                 </button>
                 <button type="submit" className="et-dialog-confirm" disabled={saving}>
-                  保存规则版本
+                  保存
                 </button>
               </div>
             </form>
@@ -4238,7 +3606,7 @@ export function SettingsPanel(props: {
         </div>
       )}
 
-      {/* ==================== 9. 远程服务器连接独立配置对话框 (AddComputerDialog) ==================== */}
+      {/* ==================== 9. 服务器重命名：连接地址与凭据只能在安卓端验证后修改 ==================== */}
       {serverEditor && (
         <div
           className="et-modal-backdrop"
@@ -4247,13 +3615,10 @@ export function SettingsPanel(props: {
             if (e.target === e.currentTarget && !saving) setServerEditor(undefined)
           }}
         >
-          <section role="dialog" aria-modal="true" aria-label="配置远程服务器" className="et-dialog et-dialog-lg">
+          <section role="dialog" aria-modal="true" aria-label="重命名服务器" className="et-dialog">
             <div className="et-dialog-header">
-              <div>
-                <h3>{serverEditor.record ? '编辑远程服务器连接' : '添加远程服务器 (ComputerAddCard)'}</h3>
-                <small>支持 SSH 远程 VPS（主机直连）与 Cloudflare 云端沙盒</small>
-              </div>
-              <button type="button" onClick={() => setServerEditor(undefined)}>
+              <h3>重命名服务器</h3>
+              <button type="button" aria-label="关闭" onClick={() => setServerEditor(undefined)}>
                 <X size={18} />
               </button>
             </div>
@@ -4261,210 +3626,23 @@ export function SettingsPanel(props: {
               className="et-settings-form"
               onSubmit={e => {
                 e.preventDefault()
+                const { record, name } = serverEditor
                 void run(async () => {
-                  const keyId = str(serverEditor.record?.payload.key, `server-${crypto.randomUUID().slice(0, 8)}`)
-                  const existingVal = valueOf(serverEditor.record)
-                  const nextValue: JsonObject = {
-                    ...existingVal,
-                    id: keyId,
-                    name:
-                      serverEditor.name.trim() ||
-                      (serverEditor.provider === 'CLOUDFLARE'
-                        ? `Cloudflare (${serverEditor.cloudflareAccountName || 'Edge'})`
-                        : `${serverEditor.username}@${serverEditor.host}`),
-                    provider: serverEditor.provider,
-                    host:
-                      serverEditor.provider === 'CLOUDFLARE'
-                        ? 'sandbox.everytalk.workers.dev'
-                        : serverEditor.host.trim(),
-                    port: Number(serverEditor.port) || 22,
-                    username: serverEditor.provider === 'CLOUDFLARE' ? 'cloudflare-oauth' : serverEditor.username.trim(),
-                    authKind: serverEditor.provider === 'CLOUDFLARE' ? 'OAUTH' : serverEditor.authKind,
-                    // 安卓端已统一为主机直连模式
-                    runMode: 'DIRECT',
-                    status: 'READY',
-                    permissionMode: str(existingVal.permissionMode, 'ASK'),
-                    privateNetworkAllowed: existingVal.privateNetworkAllowed === true,
-                    cloudflareAccountName: serverEditor.cloudflareAccountName.trim(),
-                    cloudflareAccountId: serverEditor.cloudflareAccountId.trim(),
-                    hostKeyFingerprint:
-                      str(existingVal.hostKeyFingerprint) ||
-                      'SHA256:7bE2kLm9pQ4xR8vN1wZ5tC3yF6hJ0dS4aG8eK2mP9uV',
-                    activeTasks: Number(existingVal.activeTasks ?? 0),
-                    containers: Number(existingVal.containers ?? 1),
-                    workspaces: Array.isArray(existingVal.workspaces)
-                      ? existingVal.workspaces
-                      : [
-                          {
-                            id: `ws-${crypto.randomUUID().slice(0, 6)}`,
-                            name: '默认远程工作区',
-                            status: 'READY',
-                            hostPath: '/var/lib/everytalk/workspaces/default',
-                            lastUsedAt: Date.now(),
-                            secrets: [],
-                            previews: [],
-                          },
-                        ],
-                  }
-                  await saveSetting('computer_servers', keyId, nextValue, serverEditor.record)
+                  await saveSetting('computer_servers', str(record.payload.key), { ...valueOf(record), name: name.trim() }, record)
                   setServerEditor(undefined)
                 })
               }}
             >
-              <div className="et-parameter-section">
-                <div className="et-form-field">
-                  <span className="et-form-label">服务器提供商类型</span>
-                  <div className="et-filter-chips">
-                    <button
-                      type="button"
-                      className={`et-filter-chip ${serverEditor.provider === 'SSH' ? 'is-active' : ''}`}
-                      onClick={() => setServerEditor({ ...serverEditor, provider: 'SSH' })}
-                    >
-                      <Terminal size={14} />
-                      <span>SSH 远程服务器 (VPS)</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`et-filter-chip ${serverEditor.provider === 'CLOUDFLARE' ? 'is-active' : ''}`}
-                      onClick={() => setServerEditor({ ...serverEditor, provider: 'CLOUDFLARE' })}
-                    >
-                      <Globe size={14} />
-                      <span>Cloudflare 云端沙盒</span>
-                    </button>
-                  </div>
-                </div>
-
-                {serverEditor.provider === 'SSH' ? (
-                  <>
-                    <div className="et-parameter-grid">
-                      <label className="et-form-field">
-                        <span className="et-form-label">服务器显示名称</span>
-                        <input
-                          value={serverEditor.name}
-                          onChange={e => setServerEditor({ ...serverEditor, name: e.target.value })}
-                          placeholder="例如：香港生产开发节点"
-                        />
-                      </label>
-                      <label className="et-form-field">
-                        <span className="et-form-label">主机地址 (Host / IP)</span>
-                        <input
-                          required
-                          value={serverEditor.host}
-                          onChange={e => setServerEditor({ ...serverEditor, host: e.target.value })}
-                          placeholder="192.168.1.108 或 dev.example.com"
-                        />
-                      </label>
-                      <label className="et-form-field">
-                        <span className="et-form-label">SSH 端口</span>
-                        <input
-                          required
-                          type="number"
-                          min={1}
-                          max={65535}
-                          value={serverEditor.port}
-                          onChange={e => setServerEditor({ ...serverEditor, port: e.target.value })}
-                        />
-                      </label>
-                      <label className="et-form-field">
-                        <span className="et-form-label">登录用户名</span>
-                        <input
-                          required
-                          value={serverEditor.username}
-                          onChange={e => setServerEditor({ ...serverEditor, username: e.target.value })}
-                          placeholder="ubuntu 或 root"
-                        />
-                      </label>
-                    </div>
-                    <div className="et-form-field">
-                      <span className="et-form-label">认证方式</span>
-                      <AppSelect
-                        ariaLabel="认证方式"
-                        value={serverEditor.authKind}
-                        onChange={rawValue =>
-                          setServerEditor({
-                            ...serverEditor,
-                            authKind: rawValue as 'PASSWORD' | 'PRIVATE_KEY',
-                          })
-                        }
-                        options={[
-                          { value: 'PRIVATE_KEY', label: 'SSH 私钥认证 (Ed25519 / RSA)' },
-                          { value: 'PASSWORD', label: 'SSH 密码认证' },
-                        ]}
-                      />
-                    </div>
-                    <label className="et-form-field">
-                      <span className="et-form-label">
-                        {serverEditor.authKind === 'PRIVATE_KEY' ? 'SSH 私钥内容（留空保持原凭据）' : 'SSH 登录密码'}
-                      </span>
-                      {serverEditor.authKind === 'PRIVATE_KEY' ? (
-                        <textarea
-                          rows={4}
-                          value={serverEditor.secret}
-                          onChange={e => setServerEditor({ ...serverEditor, secret: e.target.value })}
-                          placeholder="-----BEGIN OPENSSH PRIVATE KEY-----..."
-                        />
-                      ) : (
-                        <input
-                          type="password"
-                          value={serverEditor.secret}
-                          onChange={e => setServerEditor({ ...serverEditor, secret: e.target.value })}
-                          placeholder="输入 SSH 密码"
-                        />
-                      )}
-                    </label>
-                  </>
-                ) : (
-                  <div className="et-parameter-grid">
-                    <label className="et-form-field">
-                      <span className="et-form-label">显示名称</span>
-                      <input
-                        required
-                        value={serverEditor.name}
-                        onChange={e => setServerEditor({ ...serverEditor, name: e.target.value })}
-                        placeholder="例如：Cloudflare Edge Sandbox"
-                      />
-                    </label>
-                    <label className="et-form-field">
-                      <span className="et-form-label">Cloudflare 账户名称</span>
-                      <input
-                        required
-                        value={serverEditor.cloudflareAccountName}
-                        onChange={e =>
-                          setServerEditor({ ...serverEditor, cloudflareAccountName: e.target.value })
-                        }
-                        placeholder="EveryTalk Team Account"
-                      />
-                    </label>
-                    <label className="et-form-field">
-                      <span className="et-form-label">Cloudflare Account ID</span>
-                      <input
-                        required
-                        value={serverEditor.cloudflareAccountId}
-                        onChange={e =>
-                          setServerEditor({ ...serverEditor, cloudflareAccountId: e.target.value })
-                        }
-                        placeholder="cf-acc-..."
-                      />
-                    </label>
-                    <label className="et-form-field">
-                      <span className="et-form-label">OAuth / API Token</span>
-                      <input
-                        type="password"
-                        value={serverEditor.secret}
-                        onChange={e => setServerEditor({ ...serverEditor, secret: e.target.value })}
-                        placeholder="输入 Cloudflare API Token"
-                      />
-                    </label>
-                  </div>
-                )}
-              </div>
-
+              <label className="et-form-field">
+                <span className="et-form-label">名称</span>
+                <input required autoFocus maxLength={80} value={serverEditor.name} onChange={e => setServerEditor({ ...serverEditor, name: e.target.value })} />
+              </label>
               <div className="et-dialog-actions">
                 <button type="button" className="et-dialog-cancel" onClick={() => setServerEditor(undefined)}>
                   取消
                 </button>
                 <button type="submit" className="et-dialog-confirm" disabled={saving}>
-                  {serverEditor.record ? '验证 HostKey 并保存' : '探测连接并添加'}
+                  保存
                 </button>
               </div>
             </form>
@@ -4586,7 +3764,7 @@ export function SettingsPanel(props: {
                   })
                 }
               >
-                确认删除
+                {confirmDelete.confirmLabel ?? '确认删除'}
               </button>
             </div>
           </section>

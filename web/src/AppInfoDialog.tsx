@@ -12,7 +12,6 @@ import {
   Droplet,
   ExternalLink,
   Info,
-  Languages,
   Lock,
   LogOut,
   Pencil,
@@ -41,24 +40,6 @@ const THEME_LABELS: Record<ThemeMode, string> = {
   system: '跟随系统',
   light: '浅色模式',
   dark: '深色模式',
-}
-
-type AppLanguageOption = 'system' | 'zh-CN' | 'en'
-const LANGUAGE_LABELS: Record<AppLanguageOption, string> = {
-  system: '跟随系统',
-  'zh-CN': '简体中文',
-  en: 'English',
-}
-const LANGUAGE_STORAGE_KEY = 'everytalk-app-language'
-
-function readStoredLanguage(): AppLanguageOption {
-  try {
-    const val = localStorage.getItem(LANGUAGE_STORAGE_KEY)
-    if (val === 'zh-CN' || val === 'en' || val === 'system') return val
-  } catch {
-    /* 忽略受限存储 */
-  }
-  return 'zh-CN'
 }
 
 const SUBSCRIPTION_PLANS = [
@@ -117,7 +98,6 @@ export function AppInfoDialog({
   const [subView, setSubView] = useState<'main' | 'subscription'>('main')
   const [themeMenuOpen, setThemeMenuOpen] = useState(false)
   const [accentMenuOpen, setAccentMenuOpen] = useState(false)
-  const [languageMenuOpen, setLanguageMenuOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
   const [avatarDialogOpen, setAvatarDialogOpen] = useState(false)
   const [avatarBusy, setAvatarBusy] = useState(false)
@@ -130,9 +110,6 @@ export function AppInfoDialog({
   const [accentId, setAccentId] = useState<AccentColorId>(() =>
     typeof window !== 'undefined' ? readStoredAccentColor() : 'black'
   )
-  const [language, setLanguage] = useState<AppLanguageOption>(() =>
-    typeof window !== 'undefined' ? readStoredLanguage() : 'zh-CN'
-  )
 
   if (!open) return null
 
@@ -141,7 +118,6 @@ export function AppInfoDialog({
   const closeAllMenus = () => {
     setThemeMenuOpen(false)
     setAccentMenuOpen(false)
-    setLanguageMenuOpen(false)
   }
 
   return (
@@ -283,7 +259,6 @@ export function AppInfoDialog({
                   aria-expanded={themeMenuOpen}
                   onClick={() => {
                     setAccentMenuOpen(false)
-                    setLanguageMenuOpen(false)
                     setThemeMenuOpen(prev => !prev)
                   }}
                 >
@@ -324,7 +299,6 @@ export function AppInfoDialog({
                   aria-expanded={accentMenuOpen}
                   onClick={() => {
                     setThemeMenuOpen(false)
-                    setLanguageMenuOpen(false)
                     setAccentMenuOpen(prev => !prev)
                   }}
                 >
@@ -361,53 +335,8 @@ export function AppInfoDialog({
               </div>
             </div>
 
-            {/* 卡片组 3：语言、数据管理、记忆管理、隐私政策与关于 */}
+            {/* 卡片组 3：数据管理、记忆管理、隐私政策与关于 */}
             <div className="et-appinfo-group-card">
-              <div className="et-appinfo-row-anchor" onClick={e => e.stopPropagation()}>
-                <button
-                  type="button"
-                  className="et-appinfo-row"
-                  aria-expanded={languageMenuOpen}
-                  onClick={() => {
-                    setThemeMenuOpen(false)
-                    setAccentMenuOpen(false)
-                    setLanguageMenuOpen(prev => !prev)
-                  }}
-                >
-                  <Languages size={20} className="et-appinfo-row-icon" />
-                  <span className="et-appinfo-row-title">语言</span>
-                  <span className="et-appinfo-row-value">{LANGUAGE_LABELS[language]}</span>
-                  <ChevronDown size={17} className={`et-appinfo-row-chevron ${languageMenuOpen ? 'is-open' : ''}`} />
-                </button>
-                {languageMenuOpen && (
-                  <div className="et-floating-card align-right et-appinfo-popup" role="menu" aria-label="选择界面语言">
-                    {(['system', 'zh-CN', 'en'] as AppLanguageOption[]).map(opt => (
-                      <button
-                        key={opt}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={language === opt}
-                        className="et-floating-item"
-                        onClick={() => {
-                          setLanguage(opt)
-                          try {
-                            localStorage.setItem(LANGUAGE_STORAGE_KEY, opt)
-                          } catch {
-                            /* 忽略存储受限 */
-                          }
-                          setLanguageMenuOpen(false)
-                        }}
-                      >
-                        <span className="et-floating-item-label">{LANGUAGE_LABELS[opt]}</span>
-                        {language === opt && <Check size={16} />}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="et-appinfo-divider" />
-
               <button
                 type="button"
                 className="et-appinfo-row"
@@ -439,7 +368,7 @@ export function AppInfoDialog({
 
               <div className="et-appinfo-divider" />
 
-              <Link href="/privacy-policy" target="_blank" rel="noreferrer" className="et-appinfo-row et-appinfo-link-row">
+              <Link href="/privacy-policy" prefetch={false} target="_blank" rel="noreferrer" className="et-appinfo-row et-appinfo-link-row">
                 <ShieldCheck size={20} className="et-appinfo-row-icon" />
                 <span className="et-appinfo-row-title">隐私政策</span>
                 <ExternalLink size={16} className="et-appinfo-row-arrow" />

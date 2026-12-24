@@ -117,7 +117,8 @@ describe('Web 与安卓 UI 对齐核心模块', () => {
     expect(html).toContain('订阅与套餐')
     expect(html).toContain('主题')
     expect(html).toContain('强调色')
-    expect(html).toContain('语言')
+    // 网页还没有英文文案，不展示切换后没有效果的语言选项
+    expect(html).not.toContain('选择界面语言')
     expect(html).toContain('数据管理与自动保存')
     expect(html).toContain('长期记忆管理')
     expect(html).toContain('隐私政策')

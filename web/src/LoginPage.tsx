@@ -64,7 +64,7 @@ export function LoginPage({ onLogin, error: initialError = '' }: { onLogin: (ses
 
   return (
     <main className="et-app et-login">
-      <Link className="et-login-home" href="/">
+      <Link className="et-login-home" href="/" prefetch={false}>
         <ArrowLeft size={16} aria-hidden="true" />
         返回官网
       </Link>
@@ -184,7 +184,7 @@ export function LoginPage({ onLogin, error: initialError = '' }: { onLogin: (ses
           不登录继续使用
         </button>
         <p className="et-login-foot">
-          登录即表示同意 <Link href="/terms-of-service">服务条款</Link> 与 <Link href="/privacy-policy">隐私政策</Link>
+          登录即表示同意 <Link href="/terms-of-service" prefetch={false}>服务条款</Link> 与 <Link href="/privacy-policy" prefetch={false}>隐私政策</Link>
         </p>
       </section>
 

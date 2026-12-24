@@ -41,7 +41,7 @@ function validatePush(body: unknown, batch: PendingChange[]): PushResponse {
   return body as unknown as PushResponse;
 }
 
-class SyncHttpError extends Error {
+export class SyncHttpError extends Error {
   constructor(public readonly status: number, public readonly retryAt: number | undefined, code: string) {
     super(`同步服务返回 HTTP ${status}${code ? `：${code}` : ""}`);
   }
@@ -205,7 +205,11 @@ export class SyncClient {
         refreshed = true;
         continue;
       }
-      if (!response.ok) throw new Error(`文件操作失败（HTTP ${response.status}）`);
+      if (!response.ok) {
+        const retry = Number(response.headers.get("Retry-After"));
+        await response.body?.cancel().catch(() => undefined);
+        throw new SyncHttpError(response.status, retry > 0 ? Date.now() + retry * 1000 : undefined, "FILE_REQUEST_FAILED");
+      }
       return response;
     }
   }

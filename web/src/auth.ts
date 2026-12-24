@@ -154,6 +154,23 @@ export class AuthClient {
     return mapSession(data.session);
   }
 
+  /** 与安卓 AccountManager 写同一份账号资料，任一端修改后其他设备刷新登录即可看到。 */
+  async updateProfile(data: { everytalk_name?: string; everytalk_avatar_url?: string | null }): Promise<AuthSession> {
+    const { error } = await this.client.auth.updateUser({ data });
+    if (error) throw new Error("账号资料保存失败，请检查网络后重试");
+    const session = await this.restore();
+    if (!session) throw new SessionExpiredError();
+    return session;
+  }
+
+  /** 头像固定存放在本账号目录；带时间参数避免浏览器继续显示旧图。 */
+  async uploadAvatar(userId: string, png: Blob): Promise<string> {
+    const bucket = this.client.storage.from("account-avatars"), path = `${userId}/avatar.png`;
+    const { error } = await bucket.upload(path, png, { upsert: true, contentType: "image/png" });
+    if (error) throw new Error("头像上传失败，请稍后重试");
+    return `${bucket.getPublicUrl(path).data.publicUrl}?v=${Date.now()}`;
+  }
+
   async signOut(): Promise<void> {
     // local scope 只退出当前浏览器，安卓登录不受影响。
     const { error } = await this.client.auth.signOut({ scope: "local" });

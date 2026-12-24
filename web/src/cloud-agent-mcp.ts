@@ -66,6 +66,14 @@ function parseMcpHeaders(rawHeaders: unknown, oauthEnabled: boolean): Record<str
   return headers
 }
 
+/** 安卓 McpMailManager 的凭据绑定网关地址；地址不一致时不能把授权码发给另一台网关。 */
+function mailTokenFor(credential: unknown, endpoint: string): string {
+  if (credential == null) return ''
+  const secret: unknown = typeof credential === 'string' ? JSON.parse(credential) : credential
+  if (!isObject(secret) || typeof secret.token !== 'string' || secret.endpoint !== endpoint) throw new Error('邮箱网关地址已变化，请在安卓端重新配置授权码')
+  return secret.token
+}
+
 /** 等待发现结果最多 `ms`，超时后返回 undefined，但仍让同一次发现在后台继续写入缓存。 */
 async function withinDeadline(pending: Promise<Discovered>, ms: number): Promise<Discovered | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -75,7 +83,9 @@ async function withinDeadline(pending: Promise<Discovered>, ms: number): Promise
 
 export const enabledCloudMcpServers = (records: StoredRecord[]): StoredRecord[] => records.filter(row =>
   row.entity === 'user_settings' && !row.deleted && row.payload.kind === 'mcp_servers' &&
-  isObject(row.payload.value) && row.payload.value.enabled !== false && text(row.payload.value.endpoint).trim() !== '')
+  isObject(row.payload.value) && row.payload.value.enabled !== false &&
+  // 地址里带 Key 时整串加密成信封，解密后再校验。
+  (text(row.payload.value.endpoint).trim() !== '' || isObject(row.payload.value.endpoint)))
 
 /** 只冻结已启用且本轮发现成功的 MCP。awaitMs=0 时立即使用缓存、后台刷新，避免阻塞普通对话首字响应。 */
 export async function freezeCloudMcp(auth: LiveAuth, accountId: string, records: StoredRecord[], signal: AbortSignal,
@@ -96,6 +106,11 @@ export async function freezeCloudMcp(auth: LiveAuth, accountId: string, records:
       const url = new URL(text(value.endpoint))
       if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('需要公网 HTTPS 地址')
       const headers = parseMcpHeaders(value.headers, Boolean(oauth))
+      const mailToken = mailTokenFor(value.mailCredential, text(value.endpoint))
+      if (mailToken) {
+        for (const header of Object.keys(headers)) if (header.toLowerCase() === 'authorization') delete headers[header]
+        headers.Authorization = `Bearer ${mailToken}`
+      }
       const binding = { url: url.toString(), transport: value.transport === 'SSE' ? 'sse' : 'streamable_http', headers, ...(oauth ? { oauth } : {}) }
       // 缓存键含账号、主机与请求头摘要：改了端点或密钥会重新发现，不会用到旧声明。
       const cacheKey = `${accountId}\0${localId}\0${binding.url}\0${await headersKey(headers)}\0${oauth ? 'oauth' : ''}`

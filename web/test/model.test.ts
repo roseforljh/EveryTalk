@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { imageProtocol, imageRequest, modelProtocol, modelRequest, resolveModelEndpoint } from '../src/model'
+import { estimateTokens, imageProtocol, imageRequest, modelProtocol, modelRequest, resolveModelEndpoint, trimContext } from '../src/model'
 
 describe('安卓模型端点解析兼容性', () => {
   test('OpenAI 兼容地址保留版本路径和查询参数', () => {
@@ -27,6 +27,34 @@ describe('安卓模型端点解析兼容性', () => {
     expect(anthropic.body.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: '看看这张图' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AQID' } }] }])
     const gemini = modelRequest({ ...config, provider: 'Gemini' }, messages, '', [attachment])
     expect(gemini.body.contents).toEqual([{ role: 'user', parts: [{ text: '看看这张图' }, { inline_data: { mime_type: 'image/png', data: 'AQID' } }] }])
+  })
+
+  const row = (id: string, sender: string, text: string) => ({ id, entity: 'messages' as const, key: 'messages:' + id, deleted: false, payload: { sender, text } })
+  test('历史附件放回所属消息，纯文本模型忽略旧图但拒绝新图', () => {
+    const config = { address: 'https://proxy.example.com/v1', model: 'vision-model', apiKey: 'secret' }
+    const messages = [row('a', 'User', '看图'), row('b', 'AI', '一只猫'), row('c', 'User', '什么颜色？')]
+    const old = { mime: 'image/png', dataUrl: 'data:image/png;base64,AQID', messageId: 'a' }
+    const image = { type: 'image_url', image_url: { url: old.dataUrl } }
+    expect(modelRequest(config, messages, '', [old]).body.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: '看图' }, image] }, { role: 'assistant', content: '一只猫' }, { role: 'user', content: '什么颜色？' }])
+    expect(modelRequest({ ...config, provider: 'Gemini' }, messages, '', [old]).body.contents).toMatchObject([{ parts: [{}, { inline_data: { data: 'AQID' } }] }, {}, { parts: [{ text: '什么颜色？' }] }])
+    const textOnly = { ...config, modelParameters: { inputModalities: ['text'] } }
+    expect(modelRequest(textOnly, messages, '', [old]).body.messages).toEqual([{ role: 'user', content: '看图' }, { role: 'assistant', content: '一只猫' }, { role: 'user', content: '什么颜色？' }])
+    expect(() => modelRequest(textOnly, messages, '', [{ ...old, messageId: undefined }])).toThrow('图片输入')
+    // 所属消息已被裁掉的附件不能挂到别的消息上
+    expect(modelRequest(config, messages.slice(2), '', [old]).body.messages).toEqual([{ role: 'user', content: '什么颜色？' }])
+  })
+
+  test('长对话从最旧一轮开始省略，最后一问始终保留', () => {
+    expect(estimateTokens('abcd 你好!')).toBe(5)
+    const config = { outputLimit: 100, modelParameters: { contextLimit: 1000 } }
+    const rounds = Array.from({ length: 10 }, (_, i) => [row('u' + i, 'User', '问'.repeat(100)), row('a' + i, 'AI', '答'.repeat(100))]).flat()
+    const result = trimContext(config, [...rounds, row('last', 'User', '最后')], '')
+    expect(result.messages[0]!.payload.sender).toBe('User')
+    expect(result.messages.at(-1)!.id).toBe('last')
+    expect(result.omitted + result.messages.length).toBe(21)
+    expect(result.omitted).toBeGreaterThan(10)
+    expect(trimContext(config, [rounds[0]!, rounds[1]!], '').omitted).toBe(0)
+    expect(trimContext(config, [rounds[0]!, rounds[1]!, row('huge', 'User', '长'.repeat(5000))], '').messages.map(m => m.id)).toEqual(['huge'])
   })
 
   test('图片生成请求沿用 Android 的 Gemini 和 OpenAI 地址合同', () => {

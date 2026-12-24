@@ -4,6 +4,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
+  Edit3,
   Camera,
   Check,
   FileText,
@@ -45,6 +46,8 @@ export interface AgentServerOption {
 
 const COMPUTER_ACCENT_PALETTE = ['#009688', '#3B82F6', '#F59E0B', '#A855F7', '#EC4899', '#10B981']
 
+export interface QueuedMessage { id: string; text: string; files: File[] }
+
 /**
  * 底部输入栏组件（严格对齐安卓端最新 ChatInputArea.kt 一体式融合扩展胶囊设计）。
  * - 收起态：居中窄胶囊（52px 高，左右收窄），[ + ] [ 输入框 ] [ 语音/发送 ]；
@@ -52,7 +55,15 @@ const COMPUTER_ACCENT_PALETTE = ['#009688', '#3B82F6', '#F59E0B', '#A855F7', '#E
  * - Web 增强：支持拖拽文件/图片上传、剪贴板粘贴图片、`/` 触发已安装技能补全列表。
  */
 export function ChatComposer({
+  queue,
+  queuePaused,
+  queueable,
+  onQueueSend,
+  onQueueEdit,
+  onQueueRemove,
   ready,
+  editing,
+  onCancelEdit,
   busy,
   listening,
   remoteRunning,
@@ -95,7 +106,17 @@ export function ChatComposer({
   imageInputRef,
   cameraInputRef,
 }: {
+  /** 生成期间继续发送的消息，当前回复结束后依次发出。 */
+  queue: QueuedMessage[]
+  queuePaused: boolean
+  queueable: boolean
+  onQueueSend: (id: string) => void
+  onQueueEdit: (id: string) => void
+  onQueueRemove: (id: string) => void
   ready: boolean
+  /** 正在编辑历史消息：原消息及后续回答只是隐藏，取消即可复原。 */
+  editing: boolean
+  onCancelEdit: () => void
   busy: boolean
   listening: boolean
   remoteRunning: boolean
@@ -265,6 +286,29 @@ export function ChatComposer({
           <div className="et-drop-hint">
             <UploadCloud size={18} />
             <span>松开鼠标即可添加到当前对话附件</span>
+          </div>
+        )}
+
+        {editing && (
+          <div className="et-edit-banner" role="status">
+            <Edit3 size={14} />
+            <span>正在编辑历史消息，发送后将替换它和后面的回答</span>
+            <button type="button" title="复原原消息及后续回答" disabled={busy} onClick={onCancelEdit}>取消</button>
+          </div>
+        )}
+
+        {queue.length > 0 && (
+          <div className="et-queue" role="list" aria-label="排队的消息">
+            {queuePaused && <p className="et-queue-hint">上一条回复没有完成，排队的消息已暂停</p>}
+            {queue.map(item => (
+              <div key={item.id} className="et-queue-item" role="listitem">
+                <span className="et-queue-text">{item.text || item.files.map(file => file.name).join('、')}</span>
+                {item.text && item.files.length > 0 && <span className="et-queue-files">{item.files.length} 个附件</span>}
+                <button type="button" aria-label="立即发送" title={busy ? '停止当前回复并立即发送' : '立即发送'} onClick={() => onQueueSend(item.id)}><ArrowUp size={14} /></button>
+                <button type="button" aria-label="编辑排队消息" title="编辑" onClick={() => onQueueEdit(item.id)}><Edit3 size={14} /></button>
+                <button type="button" aria-label="删除排队消息" title="删除" onClick={() => onQueueRemove(item.id)}><X size={14} /></button>
+              </div>
+            ))}
           </div>
         )}
 
@@ -603,6 +647,11 @@ export function ChatComposer({
                     return
                   }
                 }
+                if (e.key === 'Escape' && editing && !busy) {
+                  e.preventDefault()
+                  onCancelEdit()
+                  return
+                }
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault()
                   onSend()
@@ -619,7 +668,7 @@ export function ChatComposer({
               data-menu-trigger="true"
               aria-label={fnPanelOpen ? '收起功能面板' : '打开更多功能'}
               title="更多功能"
-              disabled={!ready || busy}
+              disabled={!ready || (busy && !queueable)}
               onClick={onToggleFnPanel}
             >
               <Plus size={22} className={`et-plus-icon ${fnPanelOpen ? 'is-open' : ''}`} />
@@ -711,9 +760,16 @@ export function ChatComposer({
           {/* 右侧发送/停止/语音圆钮（收起态居中于右侧；展开态平滑移入底部行右下角） */}
           <div className="et-unified-send-slot">
             {busy ? (
-              <button type="button" className="et-send" aria-label="停止生成" onClick={onAbort}>
-                <Square size={14} fill="currentColor" />
-              </button>
+              <>
+                <button type="button" className="et-send" aria-label="停止生成" title="停止生成" onClick={onAbort}>
+                  <Square size={14} fill="currentColor" />
+                </button>
+                {queueable && hasDraftContent && (
+                  <button type="button" className="et-send" aria-label="加入队列" title="当前回复结束后发送" onClick={onSend}>
+                    <ArrowUp size={18} strokeWidth={2.5} />
+                  </button>
+                )}
+              </>
             ) : remoteRunning && !hasDraftContent ? (
               <button
                 type="button"

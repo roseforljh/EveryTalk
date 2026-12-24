@@ -1,7 +1,8 @@
 /* eslint-disable @next/next/no-img-element */
 'use client'
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import {
   ArrowDown,
@@ -44,14 +45,14 @@ import {
   X,
 } from 'lucide-react'
 import { builtinModels, isBuiltinModel, withBuiltinModels } from './builtin-models'
-import { SettingsPanel, type SettingsTab } from './SettingsPanel'
+import type { SettingsTab } from './SettingsPanel'
 import {
   applyThemeAndAccent,
   readStoredAccentColor,
   readStoredThemeMode,
   resolveIsLightTheme,
 } from './theme-config'
-import { cleanConversationTitle, filterNonEmptySessions, resolveTopBarModelDisplayInfo } from './conversation-title'
+import { CONVERSATION_TITLE_PROMPT, cleanConversationTitle, filterNonEmptySessions, normalizeGeneratedTitle, resolveTopBarModelDisplayInfo } from './conversation-title'
 import { computeTopAnchorScrollPlan } from './top-anchor'
 import {
   buildCodePreviewSrcDoc,
@@ -61,16 +62,16 @@ import {
 } from './CodeBlockCard'
 import { tokenizeCodeLine } from './syntax-highlight'
 import { MarkdownContent } from './MarkdownContent'
-import { ChatComposer, type AgentServerOption, type InstalledSkillOption } from './ChatComposer'
-import { CommandPalette } from './CommandPalette'
+import { modelCapabilities } from './model-capabilities'
+import { ChatComposer, type QueuedMessage, type AgentServerOption, type InstalledSkillOption } from './ChatComposer'
 import { ConversationSearchPane } from './ConversationSearchPane'
-import { AppInfoDialog } from './AppInfoDialog'
-import { AccountAvatar, resolveUserAvatarUrl } from './AccountAvatar'
+import { AccountAvatar, avatarDataUrlToPng, resolveUserAvatarUrl } from './AccountAvatar'
 import {
   canonicalSettingKey,
   contractKindOf,
   isCanonicalUuid,
   isLegacySettingKind,
+  mergeSettingContract,
   settingViewToContract,
   settingsViewRecords,
   writeSettingExtras,
@@ -418,15 +419,18 @@ import { attachmentDownloadKey, safeDownloadName } from './file-downloads'
 import {
   generate,
   generateImage,
+  imageProtocol,
   imageRequest,
   modelRequest,
   nativeWebSearch,
   withNativeWebSearch,
   type ExecutionStepItem,
+  trimContext,
   type ModelAttachment,
   type ModelResult,
 } from './model'
 import { downloadPart, downloadResource, readHistory, uploadResource } from './resources'
+import { describeSkill, readSkillVersion, uploadSkillVersion, type SkillFile, type SkillSource } from './skill-package'
 import { archiveDisplay, bodySegments, type ArchiveDisplay } from './message-segments'
 import {
   buildAiMessageExecution,
@@ -461,11 +465,87 @@ import { combineTools } from './model-tools'
 import { blockedInputMessage, stableSystemPrompt } from './system-prompt'
 import { reportCategories } from './report'
 import { connectLive, livePublisher, requestLiveStop, type LiveRemote } from './live'
-import { commandCloudAgent, createCloudAgent, watchCloudAgents, type CloudAgentAction, type CloudAgentRun } from './cloud-agent'
+import { AgentStartRejected, commandCloudAgent, createCloudAgent, fetchCloudAgent, watchCloudAgents, type CloudAgentAction, type CloudAgentRun } from './cloud-agent'
 import { cloudAgentInput, cloudChatMode, skillAgentTools, sshAgentTools } from './cloud-agent-input'
 import { cloudflareAgentTools, cloudflareWorkspace } from './cloud-agent-cloudflare'
 import { freezeAgentSkills } from './cloud-agent-skills'
 import { enabledCloudMcpServers, freezeCloudMcp, getMcpDiscoveryStatus } from './cloud-agent-mcp'
+
+// 弹窗代码不进入首屏；工作区就绪且浏览器空闲后再预取，首次点开不用等网络。
+const loadSettingsPanel = () => import('./SettingsPanel').then(module => module.SettingsPanel)
+const loadAppInfoDialog = () => import('./AppInfoDialog').then(module => module.AppInfoDialog)
+const loadCommandPalette = () => import('./CommandPalette').then(module => module.CommandPalette)
+const SettingsPanel = dynamic(loadSettingsPanel, { ssr: false })
+const AppInfoDialog = dynamic(loadAppInfoDialog, { ssr: false })
+const CommandPalette = dynamic(loadCommandPalette, { ssr: false })
+
+/** 弹窗代码下载失败（断网或已发新版）时只关掉弹窗，不能让整个工作区连同草稿一起崩溃。 */
+class DialogBoundary extends Component<{ onClose: () => void; children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  render() {
+    if (!this.state.failed) return this.props.children
+    return (
+      <div className="et-modal-backdrop">
+        <section role="alertdialog" aria-modal="true" aria-label="打开失败" className="et-dialog">
+          <div className="et-dialog-header is-centered">
+            <div>
+              <h3>打开失败</h3>
+              <p>网络中断或网页已更新。请先保存输入框里的内容，再刷新页面。</p>
+            </div>
+          </div>
+          <div className="et-dialog-actions">
+            <button type="button" className="et-dialog-cancel" onClick={this.props.onClose}>关闭</button>
+            <button type="button" className="et-dialog-confirm" onClick={() => window.location.reload()}>刷新页面</button>
+          </div>
+        </section>
+      </div>
+    )
+  }
+}
+
+// 没有附件的消息共用固定引用，MarkdownContent 的 memo 才能命中。
+const NO_ATTACHMENTS: StoredRecord[] = []
+const NO_FILE = (): React.ReactNode => null
+
+// 与安卓 AppDrawerContent 的分区键、最近条数和每页条数一致。
+const RECENT_SECTION = '__section_recent__'
+const GROUPS_SECTION = '__section_groups__'
+const PINNED_SECTION = 'pinned'
+const DRAWER_RECENT_LIMIT = 5
+const DRAWER_PAGE_SIZE = 10
+
+/**
+ * 界面上暂时隐藏的消息。编辑会隐藏目标及其后全部消息，重答只隐藏该问题的旧回答。
+ * 新内容保存成功时才在同一事务里删除它们；取消、失败或关闭页面都不会丢失原对话。
+ */
+interface MessageRewind {
+  kind: 'edit' | 'regenerate'
+  sessionId: string
+  anchorId: string
+  hiddenIds: ReadonlySet<string>
+  /** 编辑时保留的引用和技能标签，发送时写回新消息。 */
+  segments?: JsonObject[]
+  /** 云端任务的新回答 ID：任务成功归档后才删除旧回答；此状态保存在本机，刷新页面也不丢。 */
+  replyId?: string
+  runId?: string
+  startedAt?: number
+}
+
+function readStoredRewinds(key: string): Record<string, MessageRewind> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(key) ?? '{}')
+    if (!isObject(saved)) return {}
+    return Object.fromEntries(Object.entries(saved).flatMap(([sessionId, value]) =>
+      isObject(value) && Array.isArray(value.hiddenIds) && typeof value.replyId === 'string' && typeof value.runId === 'string'
+        ? [[sessionId, { kind: 'regenerate' as const, sessionId, anchorId: str(value.anchorId), hiddenIds: new Set(value.hiddenIds.filter((id): id is string => typeof id === 'string')), replyId: value.replyId, runId: value.runId, startedAt: Number(value.startedAt) || 0 }]]
+        : []))
+  } catch {
+    return {}
+  }
+}
 
 const str = (value: unknown, fallback = ''): string => (typeof value === 'string' ? value : fallback)
 const valueOf = (record?: StoredRecord): JsonObject => (record && isObject(record.payload.value) ? record.payload.value : {})
@@ -1163,6 +1243,23 @@ function checkModelAttachmentBudget(bytes: number, imageOnly: boolean): void {
   }
 }
 
+/** 本机正在生成的回复。 */
+type LocalReply = ModelResult & { sessionId: string; startedAt: number; messageId?: string; processFinishedAt?: number }
+/** 生成期间继续发送的消息；paused 表示上一条被停止或失败，等用户决定是否继续。 */
+interface MessageQueue { items: QueuedMessage[]; paused: boolean }
+
+/** 一条消息的可见附件；每个分块资源只保留第一条记录。 */
+function originalAttachments(rows: StoredRecord[], message: StoredRecord): StoredRecord[] {
+  const resources = new Map<string, StoredRecord>()
+  for (const row of rows) {
+    const { payload } = row
+    if (row.deleted || row.entity !== 'attachments' || payload.sessionId !== message.payload.sessionId || payload.messageId !== message.id || !isUserVisibleAttachment(row)) continue
+    const key = payload.chunkCount ? JSON.stringify([payload.resourceVersion, payload.mediaId, payload.role, payload.resultPath]) : row.id
+    if (!resources.has(key)) resources.set(key, row)
+  }
+  return [...resources.values()]
+}
+
 /** 原文件继续用于同步，Base64 只进入模型请求。 */
 async function modelAttachments(files: File[], imageOnly = false): Promise<ModelAttachment[]> {
   if (imageOnly && files.some(file => !/^image\//i.test(file.type))) throw new Error('图像生成仅支持图片作为参考文件')
@@ -1189,6 +1286,7 @@ const LiveReplySection = memo(function LiveReplySection({
   expandedOverride,
   onExpandedChange,
   onOpenFullscreen,
+  timelineOpen,
   onOpenTimeline,
   renderFormattedMessageText,
   activeCloudRun,
@@ -1207,6 +1305,8 @@ const LiveReplySection = memo(function LiveReplySection({
   expandedOverride?: boolean
   onExpandedChange: (expanded: boolean) => void
   onOpenFullscreen: (req: FullscreenCodeRequest) => void
+  /** 时间线弹窗正在显示这条回复，需要跟随输出更新。 */
+  timelineOpen: boolean
   onOpenTimeline: (payload: {
     key: string
     reasoning: string
@@ -1271,6 +1371,23 @@ const LiveReplySection = memo(function LiveReplySection({
     lastTraceIsContent &&
     Boolean(liveView.activeStatus?.trim())
 
+  const openTimeline = () =>
+    onOpenTimeline({
+      key: `live:${liveId}`,
+      reasoning: liveExecution.reasoningText || liveView.reasoning,
+      steps: liveExecution.steps,
+      trace: liveExecution.processEvents,
+      searchResults: [],
+      durationMs: liveProcessDurationMs,
+      isStreaming: isLiveStreaming,
+      activeStatus: liveView.activeStatus,
+    })
+  useEffect(() => {
+    if (timelineOpen) openTimeline()
+    // 只随输出内容和秒表刷新；openTimeline 每次渲染都是新函数，不能作为依赖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timelineOpen, liveView, elapsedSeconds])
+
   return (
     <article
       key={`live-${liveId}`}
@@ -1299,22 +1416,13 @@ const LiveReplySection = memo(function LiveReplySection({
             onExpandedChange={onExpandedChange}
             onOpenFullscreen={onOpenFullscreen}
             onOpenTimeline={() =>
-              onOpenTimeline({
-                key: `live:${liveId}:${elapsedSeconds}`,
-                reasoning: liveExecution.reasoningText || liveView.reasoning,
-                steps: liveExecution.steps,
-                trace: liveExecution.processEvents,
-                searchResults: [],
-                durationMs: liveProcessDurationMs,
-                isStreaming: isLiveStreaming,
-                activeStatus: liveView.activeStatus,
-              })
+              openTimeline()
             }
           />
         ) : null}
         {liveContentText && (
           <div className="et-message-text">
-            {renderFormattedMessageText(liveContentText, [], () => null, true)}
+            {renderFormattedMessageText(liveContentText, NO_ATTACHMENTS, NO_FILE, true)}
           </div>
         )}
         {showBottomStageWait && (
@@ -1368,6 +1476,24 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const [draftOptions, setDraftOptions] = useState<JsonObject>({})
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState<File[]>([])
+  // 每个会话各留一份未发送内容，切换会话不会把草稿带进别的对话。
+  const draftsBySession = useRef(new Map<string, { draft: string; files: File[] }>())
+  // 按会话保存；ref 供上传等异步流程读取最新值，不能只看发起时的闭包。
+  const rewindsKey = `everytalk-web-rewinds:${session.user.id}`
+  const [rewinds, setRewinds] = useState<Record<string, MessageRewind>>(() => readStoredRewinds(rewindsKey))
+  const rewindsRef = useRef(rewinds)
+  const updateRewind = useCallback((sessionId: string, next?: MessageRewind) => {
+    const map = { ...rewindsRef.current }
+    if (next) map[sessionId] = next
+    else delete map[sessionId]
+    rewindsRef.current = map
+    setRewinds(map)
+    try {
+      localStorage.setItem(rewindsKey, JSON.stringify(Object.fromEntries(Object.entries(map).filter(([, item]) => item.replyId).map(([id, item]) => [id, { ...item, hiddenIds: [...item.hiddenIds] }]))))
+    } catch {
+      /* 忽略存储受限 */
+    }
+  }, [rewindsKey])
   const [query, setQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [mobile, setMobile] = useState(false)
@@ -1496,9 +1622,29 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const [expandedUserMessages, setExpandedUserMessages] = useState<Record<string, boolean>>({})
 
   // 分组折叠与本地空分组列表
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({ '工作与调研': true })
-  const [groupSectionExpanded, setGroupSectionExpanded] = useState(true)
-  const [pinnedExpanded, setPinnedExpanded] = useState(true)
+  const expandedKey = `everytalk-web-expanded:${session.user.id}`
+  // 工作区只在浏览器里挂载，可以直接读取上次的展开状态。
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(() => {
+    const defaults = { [GROUPS_SECTION]: true, [PINNED_SECTION]: true }
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem(expandedKey) ?? '{}')
+      return isObject(saved) ? { ...defaults, ...(saved as Record<string, boolean>) } : defaults
+    } catch {
+      return defaults
+    }
+  })
+  useEffect(() => {
+    try {
+      localStorage.setItem(expandedKey, JSON.stringify(expandedGroups))
+    } catch {
+      /* 忽略存储受限 */
+    }
+  }, [expandedKey, expandedGroups])
+  const toggleExpanded = (key: string) => setExpandedGroups(prev => ({ ...prev, [key]: prev[key] !== true }))
+  const groupSectionExpanded = expandedGroups[GROUPS_SECTION] === true
+  const recentExpanded = expandedGroups[RECENT_SECTION] === true
+  const pinnedExpanded = expandedGroups[PINNED_SECTION] === true
+  const [ungroupedPageLimit, setUngroupedPageLimit] = useState(DRAWER_PAGE_SIZE)
   const customGroupsKey = `everytalk-web-groups:${session.user.id}`
   const [customGroups, setCustomGroups] = useState<string[]>([])
   useEffect(() => {
@@ -1531,7 +1677,6 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const [systemPromptOpen, setSystemPromptOpen] = useState(false)
   const [systemPromptDraft, setSystemPromptDraft] = useState('')
   const [ratioDialogOpen, setRatioDialogOpen] = useState(false)
-  const [aboutOpen, setAboutOpen] = useState(false)
   const [voiceChatEnabled, setVoiceChatEnabled] = useState(false)
   const [voiceTranscribing, setVoiceTranscribing] = useState(false)
   const [sourcesDialog, setSourcesDialog] = useState<SearchResult[]>()
@@ -1559,11 +1704,38 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     activeStatus?: string
   }>()
 
-  const [busy, setBusy] = useState(false)
-  const busyRef = useRef(false)
-  const [streaming, setStreaming] = useState<
-    ModelResult & { sessionId: string; startedAt: number; messageId?: string; processFinishedAt?: number }
-  >()
+  // 生成状态按会话保存，多个会话可以同时生成；还没落盘的新对话用空字符串作 key。
+  const [runningIds, setRunningIds] = useState<ReadonlySet<string>>(new Set())
+  const runningRef = useRef(new Set<string>())
+  const setRunning = (id: string, on: boolean): void => {
+    if (on) runningRef.current.add(id)
+    else runningRef.current.delete(id)
+    setRunningIds(new Set(runningRef.current))
+  }
+  const [streamings, setStreamings] = useState<Record<string, LocalReply>>({})
+  const showStreaming = (value: LocalReply): void => setStreamings(all => ({ ...all, [value.sessionId]: value }))
+  const clearStreaming = (id: string): void => setStreamings(all => {
+    if (!all[id]) return all
+    const next = { ...all }
+    delete next[id]
+    return next
+  })
+  // ponytail: 队列只在内存里，刷新页面会丢；需要跨刷新保留时再存 IndexedDB。
+  const [queues, setQueues] = useState<Record<string, MessageQueue>>({})
+  const queuesRef = useRef(queues)
+  const updateQueue = (id: string, change: (queue: MessageQueue) => MessageQueue): void => {
+    const next = { ...queuesRef.current, [id]: change(queuesRef.current[id] ?? { items: [], paused: false }) }
+    if (!next[id].items.length) delete next[id]
+    queuesRef.current = next
+    setQueues(next)
+  }
+  // 点「立即发送」会先停掉当前回复，这次停止不应暂停队列。
+  const sendNowRef = useRef(new Set<string>())
+  const pauseQueue = (id: string): void => {
+    if (sendNowRef.current.has(id)) return
+    if (queuesRef.current[id]) updateQueue(id, queue => ({ ...queue, paused: true }))
+  }
+  const [omittedCounts, setOmittedCounts] = useState<Record<string, number>>({})
   const [expandedExecByMessage, setExpandedExecByMessage] = useState<Record<string, boolean>>({})
   // 同账号其他设备正在生成的回复，key 是会话 ID。
   const [deviceRuns, setRemoteRuns] = useState<Record<string, LiveRemote>>({})
@@ -1578,7 +1750,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const [listening, setListening] = useState(false)
   const [speakingMessage, setSpeakingMessage] = useState('')
   const [showScrollBottom, setShowScrollBottom] = useState(false)
-  const controller = useRef<AbortController | undefined>(undefined)
+  const controllers = useRef(new Map<string, AbortController>())
   const recognition = useRef<BrowserSpeechRecognition | undefined>(undefined)
   const mediaRecorderRef = useRef<MediaRecorder | undefined>(undefined)
   const mediaStreamRef = useRef<MediaStream | undefined>(undefined)
@@ -1651,13 +1823,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     [records]
   )
   const activeStreamingIds = useMemo(() => {
-    const ids = new Set<string>()
-    if (streaming?.sessionId) ids.add(streaming.sessionId)
+    const ids = new Set(runningIds)
     for (const [id, runState] of Object.entries(remoteRuns)) {
       if (runState?.running) ids.add(id)
     }
     return ids
-  }, [streaming?.sessionId, remoteRuns])
+  }, [runningIds, remoteRuns])
   // 侧边栏与当前选择仅展示含实际内容（或正在输出）的会话，过滤无内容空会话。
   const sessions = useMemo(
     () => filterNonEmptySessions(allSessions, sessionIdsWithContent, activeStreamingIds),
@@ -1667,14 +1838,29 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     () => [...sessions].sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id))),
     [sessions, pinned]
   )
-  const activeId = draftMode ? undefined : selected && sessions.some(s => s.id === selected) ? selected : sessions[0]?.id
+  // 选中的会话在别处被删除时回到新对话，不能自动换成另一个会话，否则输入框内容会被发到那里。
+  const activeId = draftMode ? undefined : selected ? sessions.find(s => s.id === selected)?.id : sessions[0]?.id
+  const activeIdRef = useRef(activeId)
+  activeIdRef.current = activeId
+  // 首次打开显示最近会话后立即固定，其他设备更新别的会话时当前会话不会跳走。
+  useEffect(() => {
+    if (!draftMode && !selected && activeId) setSelected(activeId)
+  }, [draftMode, selected, activeId])
   const active = sessions.find(s => s.id === activeId)
-  const messages = useMemo(
+  const busy = runningIds.has(activeId ?? '')
+  const streaming = activeId ? streamings[activeId] : undefined
+  const allMessages = useMemo(
     () =>
       records
         .filter(r => r.entity === 'messages' && !r.deleted && r.payload.sessionId === activeId)
         .sort((a, b) => Number(a.payload.timestamp) - Number(b.payload.timestamp)),
     [records, activeId]
+  )
+  const activeRewind = activeId ? rewinds[activeId] : undefined
+  const editing = activeRewind?.kind === 'edit' ? activeRewind : undefined
+  const messages = useMemo(
+    () => (activeRewind ? allMessages.filter(message => !activeRewind.hiddenIds.has(message.id)) : allMessages),
+    [allMessages, activeRewind]
   )
   // 预先按消息 ID 分组可见附件，避免流式输出期间每帧 O(M * R) 遍历全量同步记录。
   const attachmentsByMessageId = useMemo(() => {
@@ -1768,7 +1954,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const voiceSetting = voiceConfigs.find(record => str(record.payload.key) === selectedVoiceKey) ?? voiceConfigs[0]
   const activeVoiceConfig = parseVoiceConfig(voiceSetting)
   const voiceLanguage = normalizeVoiceLanguage(activeVoiceConfig.language)
-  const accountProfile = valueOf(setting('account_profile', 'default'))
+  // 正式账号的昵称和头像以账号资料为准，与安卓共用；本机记录只供免登录预览使用。
+  const accountProfile = session.user.id === LOCAL_PREVIEW_SESSION.user.id ? valueOf(setting('account_profile', 'default')) : {}
   const name = str(
     accountProfile.displayName,
     str(
@@ -1790,19 +1977,25 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
   const agentInterventionOpen = agentDialog !== undefined && agentDialog === agentWaitingKey
   // Agent 的等待点来自自己的 SSE；普通聊天广播不能覆盖其审批和停止控件。
   const remoteRun = activeCloudRun?.running ? activeCloudRun : (activeId ? remoteRuns[activeId] : undefined) ?? activeCloudRun
-  const remoteShown = remoteRun && !messages.some(message => message.id === remoteRun.messageUuid) ? remoteRun : undefined
-  const remoteRunning = Boolean(remoteShown?.running) && !(streaming && streaming.sessionId === activeId)
-  const liveView = streaming && streaming.sessionId === activeId
-    ? streaming
-    : remoteShown
-      ? { ...remoteShown.result, ...(remoteShown.running ? {} : { activeStatus: undefined }), sessionId: activeId!, startedAt: remoteShown.startedAt }
-      : undefined
+  // 已删除的消息也算落盘：重答或编辑删掉的云端回答不能再被旧任务快照显示出来。
+  const remoteShown = remoteRun && !records.some(r => r.entity === 'messages' && r.id === remoteRun.messageUuid) ? remoteRun : undefined
+  const remoteRunning = Boolean(remoteShown?.running) && !streaming
+  // 引用必须稳定：实时时间线的更新依赖它，每次渲染都新建会造成无限循环。
+  const liveView = useMemo(
+    () =>
+      streaming
+        ? streaming
+        : remoteShown && activeId
+          ? { ...remoteShown.result, ...(remoteShown.running ? {} : { activeStatus: undefined }), sessionId: activeId, startedAt: remoteShown.startedAt }
+          : undefined,
+    [streaming, remoteShown, activeId]
+  )
 
   const streamingStartedAt = remoteRunning ? remoteShown?.startedAt : streaming?.startedAt
 
   useEffect(
     () => () => {
-      controller.current?.abort()
+      controllers.current.forEach(item => item.abort())
       recognition.current?.stop()
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.stop()
@@ -1814,6 +2007,17 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     []
   )
   useEffect(() => {
+    if (!ready) return
+    const preload = () => void Promise.all([loadSettingsPanel(), loadAppInfoDialog(), loadCommandPalette()]).catch(() => undefined)
+    // Safari 没有 requestIdleCallback。
+    if (typeof window.requestIdleCallback === 'function') {
+      const handle = window.requestIdleCallback(preload, { timeout: 5_000 })
+      return () => window.cancelIdleCallback(handle)
+    }
+    const timer = window.setTimeout(preload, 2_000)
+    return () => window.clearTimeout(timer)
+  }, [ready])
+  useEffect(() => {
     setFileSharing(typeof navigator.share === 'function' && typeof navigator.canShare === 'function')
   }, [])
 
@@ -1823,6 +2027,22 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     const parsed = listEl ? Number.parseFloat(window.getComputedStyle(listEl).paddingTop) : Number.NaN
     if (Number.isFinite(parsed) && parsed > 0) return parsed
     return window.innerWidth <= 760 ? 74 : 84
+  }
+
+  /**
+   * offsetTop 不受入场动画位移影响。内容高度按末尾标记实测：不满一屏时 scrollHeight 恒等于视口高度，
+   * 用它减去预留会越算越大，造成无限更新。
+   */
+  const measureTopAnchor = (scrollEl: HTMLElement, targetEl: HTMLElement) => {
+    const end = messagesEnd.current
+    const paddingBottom = end?.parentElement ? Number.parseFloat(window.getComputedStyle(end.parentElement).paddingBottom) || 0 : 0
+    return computeTopAnchorScrollPlan({
+      viewportHeight: scrollEl.clientHeight,
+      baseScrollHeight: end ? end.offsetTop + paddingBottom - topAnchorReservePx : scrollEl.scrollHeight - topAnchorReservePx,
+      anchorTopInContent: targetEl.offsetTop,
+      anchorHeight: targetEl.offsetHeight,
+      targetTopPx: resolveTopAnchorTargetY(scrollEl),
+    })
   }
 
   const queueUserTopAnchor = (messageId: string, sessionId: string) => {
@@ -1842,15 +2062,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     if (pending && pending.sessionId === activeId) {
       const targetEl = scrollEl.querySelector<HTMLElement>(`[data-message-id="${pending.messageId}"]`)
       if (!targetEl) return
-      const scrollRect = scrollEl.getBoundingClientRect()
-      const targetRect = targetEl.getBoundingClientRect()
-      const plan = computeTopAnchorScrollPlan({
-        viewportHeight: scrollEl.clientHeight,
-        baseScrollHeight: Math.max(0, scrollEl.scrollHeight - topAnchorReservePx),
-        anchorTopInContent: targetRect.top - scrollRect.top + scrollEl.scrollTop,
-        anchorHeight: targetEl.offsetHeight,
-        targetTopPx: resolveTopAnchorTargetY(scrollEl),
-      })
+      const plan = measureTopAnchor(scrollEl, targetEl)
 
       // 先落盘新的预留空间并等待同步重排后再滚动，防止旧 scrollHeight 钳制滚动位置把气泡压进顶栏。
       if (Math.abs(plan.reservePx - topAnchorReservePx) > 1) {
@@ -1888,15 +2100,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       return
     }
 
-    const scrollRect = scrollEl.getBoundingClientRect()
-    const targetRect = targetEl.getBoundingClientRect()
-    const plan = computeTopAnchorScrollPlan({
-      viewportHeight: scrollEl.clientHeight,
-      baseScrollHeight: Math.max(0, scrollEl.scrollHeight - topAnchorReservePx),
-      anchorTopInContent: targetRect.top - scrollRect.top + scrollEl.scrollTop,
-      anchorHeight: targetEl.offsetHeight,
-      targetTopPx: resolveTopAnchorTargetY(scrollEl),
-    })
+    const plan = measureTopAnchor(scrollEl, targetEl)
 
     if (plan.reservePx < topAnchorReservePx) {
       setTopAnchorReservePx(plan.reservePx)
@@ -1905,6 +2109,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         topAnchorLockRef.current = false
       }
     }
+    // measureTopAnchor 只读取布局与已列出的预留值。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages.length, activeId, topAnchorReservePx, streaming, remoteRunning])
 
   // 仅在用户位于底部跟随态且未被置顶锚点锁定时自动滚到底部，手动上翻阅读或短回复保留置顶时不强行拽回。
@@ -1988,8 +2194,6 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           setClearAllOpen(false)
         } else if (settings) {
           setSettings(undefined)
-        } else if (aboutOpen) {
-          setAboutOpen(false)
         } else if (appInfoOpen) {
           setAppInfoOpen(false)
         } else {
@@ -2018,7 +2222,6 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     deleteDialog,
     clearAllOpen,
     settings,
-    aboutOpen,
     appInfoOpen,
     toggleDesktopDrawer,
     closeAllMenus,
@@ -2106,11 +2309,19 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     closeAllMenus,
   ])
 
-  const run = async (work: () => Promise<void>): Promise<void> => {
+  /** 后台会话出错时带上会话标题，避免误以为是当前会话的问题。 */
+  const reportError = (value: unknown, sessionId: string | undefined, fallback: string): void => {
+    // 用户主动停止不是错误。
+    if (!runtime.current?.alive || (value instanceof DOMException && value.name === 'AbortError')) return
+    const message = value instanceof Error ? value.message : fallback
+    const title = sessionId && sessionId !== activeIdRef.current ? str(liveRecords.current.find(r => r.entity === 'sessions' && r.id === sessionId)?.payload.title) : ''
+    setError(title ? `「${title}」${message}` : message)
+  }
+  const run = async (work: () => Promise<void>, sessionId?: string): Promise<void> => {
     try {
       await work()
     } catch (value) {
-      if (runtime.current?.alive) setError(value instanceof Error ? value.message : '操作失败')
+      reportError(value, sessionId, '操作失败')
     }
   }
   const currentRuntime = () => {
@@ -2277,6 +2488,51 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, records, ready, refreshSession, archiveViews])
 
+  // 云端重答收尾：只有明确查到任务成功且新回答已同步，才删除旧回答；失败或停止则恢复旧回答并移除半段内容。
+  // 状态以服务器为准：刷新页面或在手机上停止后，本机内存里没有任务状态，也不能把半段回答当成功。
+  const settlingRef = useRef(new Set<string>())
+  useEffect(() => {
+    const items = Object.values(rewinds).filter(item => item.replyId && item.runId)
+    if (!ready || !items.length) return
+    const settle = async (item: MessageRewind): Promise<void> => {
+      const { sessionId, replyId, runId } = item
+      const known = cloudRuns[sessionId]
+      if (!replyId || !runId || settlingRef.current.has(runId) || (known?.id === runId && known.running)) return
+      settlingRef.current.add(runId)
+      try {
+        const current = currentRuntime()
+        const run = known?.id === runId ? known : await fetchCloudAgent({ session: () => sessionRef.current, refresh: refreshSession }, session.user.id, runId)
+        // 刚提交时服务器可能还查不到，超过一分钟仍不存在才算没有启动。
+        if (run?.running || (!run && Date.now() - (item.startedAt ?? 0) < 60_000)) return
+        const rows = (await current.client.snapshot()).records
+        if (!current.alive || rewindsRef.current[sessionId]?.runId !== runId) return
+        const answer = rows.find(r => r.entity === 'messages' && r.id === replyId)
+        const succeeded = run?.status === 'COMPLETED' && answer?.payload.isError !== true
+        // 任务已结束但归档还没同步到本机，先拉取，下一次再处理。
+        if (run && !answer) {
+          void refresh()
+          return
+        }
+        const doomed = succeeded && !answer?.deleted ? item.hiddenIds : new Set([replyId])
+        const removed = rows.filter(r => r.entity === 'messages' && !r.deleted && doomed.has(r.id)).map(r => recordOf('messages', r.id, r.payload, true))
+        if (removed.length) await current.client.saveRecords(removed)
+        updateRewind(sessionId)
+        await changed()
+        if (!succeeded && run?.status !== 'CANCELLED') setError('重新回答没有完成，已保留原来的回答')
+      } catch {
+        // 网络或写入失败时保持隐藏状态，稍后重试。
+      } finally {
+        settlingRef.current.delete(runId)
+      }
+    }
+    const settleAll = () => items.forEach(item => void settle(item))
+    settleAll()
+    const timer = window.setInterval(settleAll, 15_000)
+    return () => window.clearInterval(timer)
+    // currentRuntime 只读取 ref。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, rewinds, records, cloudRuns, changed, refresh, updateRewind, refreshSession, session.user.id])
+
   /** 解密当前启用的 voice_configs 密钥，用于对话内 STT / LLM / TTS 调用。 */
   const decodeVoicePipelineConfig = async (): Promise<VoicePipelineConfig> => {
     if (!voiceSetting) return activeVoiceConfig
@@ -2429,6 +2685,14 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     }
   }
 
+  /** 已同步记录的 key 就是合同身份（如 cloudflare_<UUID>），原样沿用；只有旧网页 kind 的记录才需要换算。 */
+  const contractKey = async (record: StoredRecord): Promise<string> => {
+    const key = str(record.payload.key)
+    const raw = liveRecords.current.find(r => r.id === record.id && r.entity === 'user_settings')
+    if (isCanonicalUuid(key)) return key.toLowerCase()
+    return raw && !isLegacySettingKind(str(raw.payload.kind)) ? key : canonicalSettingKey(contractKindOf(str(record.payload.kind) as Parameters<typeof contractKindOf>[0]), key)
+  }
+
   const saveSetting = async (kind: string, key: string, value: JsonObject, old?: StoredRecord, deleted = false): Promise<void> => {
     if (!key) throw new Error('配置标识不能为空')
     const existing = old ?? liveRecords.current.find(r => r.entity === 'user_settings' && r.payload.kind === kind && r.payload.key === key)
@@ -2438,15 +2702,17 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     const targetKind = webKind ? contractKindOf(webKind) : kind
     const targetKey = webKind
       ? existing
-        ? isCanonicalUuid(str(existing.payload.key))
-          ? str(existing.payload.key).toLowerCase()
-          : await canonicalSettingKey(targetKind, str(existing.payload.key, key))
-        : crypto.randomUUID()
+        ? await contractKey(existing)
+        : webKind === 'mcp_configs'
+          ? await canonicalSettingKey(targetKind, str(value.id, key)) // 与安卓同一算法，避免同一服务生成两条记录
+          : crypto.randomUUID()
       : key
     let extras: JsonObject | undefined
     if (webKind && !deleted) {
       const mapped = settingViewToContract(webKind, targetKey, value)
-      value = mapped.value
+      // 面板传来的 old 是网页形状，必须从同步原始记录取底稿。
+      const original = valueOf(liveRecords.current.find(r => r.entity === 'user_settings' && !r.deleted && r.payload.kind === targetKind && r.payload.key === targetKey))
+      value = mergeSettingContract(webKind, original, mapped.value)
       extras = mapped.extras
     } else if (webKind) {
       // 删除只发墓碑；网页视图里的本地字段（apiKey/workspaces 等）不能进入服务端扫描。
@@ -2463,6 +2729,70 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     await current.client.saveLocal('user_settings', existing?.id ?? crypto.randomUUID(), { clientModifiedAt: updated(existing), kind: targetKind, key: targetKey, value }, deleted)
     if (webKind) writeSettingExtras(sessionRef.current.user.id, targetKind, targetKey, deleted ? undefined : extras)
     await changed()
+  }
+
+  /** 生成不含密钥的合同设置记录，供多条设置与消息放进同一次写入；沿用已有记录身份。 */
+  const plainSettingRecord = (kind: string, key: string, value: JsonObject, deleted = false): StoredRecord => {
+    const existing = liveRecords.current.find(r => r.entity === 'user_settings' && r.payload.kind === kind && r.payload.key === key)
+    return recordOf('user_settings', existing?.id ?? crypto.randomUUID(), { clientModifiedAt: updated(existing), kind, key, value }, deleted)
+  }
+  const groupMemberRecord = (groupName: string, conversationId: string): StoredRecord =>
+    plainSettingRecord('group_members', `${encodeGroupKey(groupName)}.${conversationId}`, { groupName: groupName.trim(), conversationId })
+  const removedMemberships = (items: StoredRecord[]): StoredRecord[] =>
+    items.map(item => recordOf('user_settings', item.id, { ...item.payload, clientModifiedAt: updated(item) }, true))
+
+  /** 设置面板拿到的是网页形状；解密必须回到同步原始记录，按其 kind/key 验证密文。 */
+  const decodeSetting = async (record: StoredRecord): Promise<JsonObject> => {
+    const raw = liveRecords.current.find(r => r.id === record.id && r.entity === 'user_settings' && !r.deleted)
+    if (!raw) throw new Error('配置已被删除，请刷新后重试')
+    const current = currentRuntime()
+    await current.crypto.unlock(current.client, sessionRef.current, snapshot.secretsEpoch ?? 0, refreshSession)
+    const value = await current.crypto.decodeSettings(valueOf(raw), str(raw.payload.kind), str(raw.payload.key))
+    if (!isObject(value)) throw new Error('配置内容无效')
+    return value
+  }
+
+  const isPreview = session.user.id === LOCAL_PREVIEW_SESSION.user.id
+  const readSkill = async (record: StoredRecord) => {
+    const current = currentRuntime()
+    const settings = valueOf(liveRecords.current.find(r => r.id === record.id))
+    const { entries, markdown } = await readSkillVersion(settings, str(settings.name), part => downloadPart(current.client, sessionRef.current, part, refreshSession))
+    return { entries, files: entries.map(({ path, size }) => ({ path, size })), markdown }
+  }
+  /** 真正上传技能文件并写入同步记录；编辑时只替换传入的文件，其余文件沿用原引用。 */
+  const installSkill = async (files: SkillFile[], source: SkillSource, fallbackName: string, old?: StoredRecord): Promise<void> => {
+    if (isPreview) throw new Error('请先登录账号，再添加技能')
+    const current = currentRuntime()
+    const described = await describeSkill(files, fallbackName)
+    const replaced = new Set(files.map(file => file.path))
+    const kept = old && source.sourceType !== 'REMOTE' ? (await readSkill(old)).entries.filter(entry => !replaced.has(entry.path)) : []
+    const version = await uploadSkillVersion(current.client, sessionRef.current, files, kept, refreshSession)
+    if (!current.alive || runtime.current !== current) return
+    const key = old ? str(old.payload.key) : crypto.randomUUID()
+    await saveSetting('skill_packages', key, {
+      ...(old ? valueOf(old) : { installedAt: Date.now(), enabled: true, packageId: source.packageId ?? key, packageName: described.name }),
+      ...source,
+      name: described.name,
+      description: described.description,
+      invocationMode: described.invocationMode,
+      fileManifest: undefined,
+      ...version,
+    }, old)
+  }
+
+  const saveAccountName = async (value: string): Promise<void> => {
+    const displayName = value.trim()
+    if (!displayName || displayName.length > 50 || /[\u0000-\u001f\u007f]/.test(displayName)) throw new Error('名称需为 1 至 50 个字符，不能包含换行')
+    if (isPreview) await saveSetting('account_profile', 'default', { ...accountProfile, displayName })
+    else sessionRef.current = await authClient.updateProfile({ everytalk_name: displayName })
+  }
+  /** 空字符串表示恢复第三方登录自带的头像。 */
+  const saveAccountAvatar = async (dataUrl: string): Promise<void> => {
+    if (isPreview) await saveSetting('account_profile', 'default', { ...accountProfile, avatarUrl: dataUrl })
+    else {
+      const url = dataUrl ? await authClient.uploadAvatar(session.user.id, await avatarDataUrlToPng(dataUrl)) : null
+      sessionRef.current = await authClient.updateProfile({ everytalk_avatar_url: url })
+    }
   }
 
   const saveMemory = async (content: string, old?: StoredRecord, deleted = false): Promise<void> => {
@@ -2490,6 +2820,10 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
    * 切换到空白新对话草稿态：不向本地存储和云端同步创建空会话，直到真正发送有效内容为止。
    */
   const startDraftSession = (targetGroup?: string): void => {
+    // 从已有会话返回新对话时恢复之前没发出去的内容；已在新对话里再点一次则清空。
+    const pendingNew = activeId ? draftsBySession.current.get('') : undefined
+    if (activeId) draftsBySession.current.set(activeId, { draft, files })
+    draftsBySession.current.delete('')
     setSearchOpen(false)
     setQuery('')
     setDraftMode(true)
@@ -2497,9 +2831,27 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     setDraftOptions({})
     setSelected(undefined)
     setMobile(false)
-    setDraft('')
-    setFiles([])
+    setDraft(pendingNew?.draft ?? '')
+    setFiles(pendingNew?.files ?? [])
     closeAllMenus()
+  }
+
+  /** 打开已有会话的唯一入口（侧栏、搜索、命令面板共用）：先存下当前草稿，再恢复目标会话的草稿。 */
+  const openSession = (sessionId: string, messageId?: string): void => {
+    setSearchOpen(false)
+    setQuery('')
+    setMobile(false)
+    closeAllMenus()
+    if (messageId) setHighlightedMessageId(messageId)
+    if (sessionId === activeId) return
+    draftsBySession.current.set(activeId ?? '', { draft, files })
+    const saved = draftsBySession.current.get(sessionId)
+    setDraft(saved?.draft ?? '')
+    setFiles(saved?.files ?? [])
+    setDraftMode(false)
+    setDraftGroup(undefined)
+    setDraftOptions({})
+    setSelected(sessionId)
   }
 
   /**
@@ -2590,48 +2942,77 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
 
   const moveSessionToGroup = async (targetSession: StoredRecord, targetGroup: string | null): Promise<void> => {
     const currentMemberships = memberships.filter(r => str(valueOf(r).conversationId) === targetSession.id)
-    for (const m of currentMemberships) {
-      await saveSetting('group_members', str(m.payload.key), valueOf(m), m, true)
-    }
-    if (targetGroup && targetGroup.trim()) {
-      const encoded = encodeGroupKey(targetGroup)
-      await saveSetting('group_members', `${encoded}.${targetSession.id}`, { groupName: targetGroup.trim(), conversationId: targetSession.id })
-    }
+    const added = targetGroup?.trim() ? [groupMemberRecord(targetGroup, targetSession.id)] : []
+    await currentRuntime().client.saveRecords([
+      ...removedMemberships(currentMemberships.filter(m => m.id !== added[0]?.id)),
+      ...added,
+    ])
+    await changed()
   }
 
   const renameGroup = async (oldName: string, nextName: string): Promise<void> => {
     const trimmed = nextName.trim()
     if (!trimmed || trimmed === oldName) return
     const matched = memberships.filter(r => str(valueOf(r).groupName) === oldName)
-    for (const m of matched) {
-      const convId = str(valueOf(m).conversationId)
-      await saveSetting('group_members', str(m.payload.key), valueOf(m), m, true)
-      if (convId) {
-        const encoded = encodeGroupKey(trimmed)
-        await saveSetting('group_members', `${encoded}.${convId}`, { groupName: trimmed, conversationId: convId })
-      }
-    }
+    await currentRuntime().client.saveRecords([
+      ...removedMemberships(matched),
+      ...matched.flatMap(m => (str(valueOf(m).conversationId) ? [groupMemberRecord(trimmed, str(valueOf(m).conversationId))] : [])),
+    ])
+    await changed()
+    setExpandedGroups(prev => ({ ...prev, [trimmed]: prev[oldName] === true }))
     saveCustomGroups(customGroups.map(g => (g === oldName ? trimmed : g)))
   }
 
   const deleteGroup = async (groupName: string): Promise<void> => {
     const matched = memberships.filter(r => str(valueOf(r).groupName) === groupName)
-    for (const m of matched) {
-      await saveSetting('group_members', str(m.payload.key), valueOf(m), m, true)
-    }
+    await currentRuntime().client.saveRecords(removedMemberships(matched))
+    await changed()
     saveCustomGroups(customGroups.filter(g => g !== groupName))
   }
 
   const clearAllSessions = async (): Promise<void> => {
-    const current = currentRuntime()
-    for (const item of allSessions) {
-      await current.client.saveLocal('sessions', item.id, { ...item.payload, clientModifiedAt: updated(item) }, true)
-    }
+    // 一次事务删完；逐个删除会让每个会话都重扫整张表。
+    await currentRuntime().client.saveRecords(
+      allSessions.map(item => recordOf('sessions', item.id, { ...item.payload, clientModifiedAt: updated(item) }, true))
+    )
     await changed()
+    draftsBySession.current.clear()
+    queuesRef.current = {}
+    setQueues({})
+    Object.keys(rewindsRef.current).forEach(id => updateRewind(id))
     setDraftMode(true)
     setDraftGroup(undefined)
     setDraftOptions({})
     setSelected(undefined)
+  }
+
+  /** 新会话首条消息后用当前模型概括标题；失败或用户已改名时保留原标题，不影响回复。 */
+  const generateTitle = async (chat: StoredRecord, question: string, config: JsonObject): Promise<(() => Promise<void>) | undefined> => {
+    try {
+      const current = currentRuntime()
+      const prompt = recordOf('messages', crypto.randomUUID(), { sender: 'User', text: `<request>\n${question.slice(0, 4000)}\n</request>` })
+      const result = await generate(sessionRef.current, modelRequest(config, [prompt], CONVERSATION_TITLE_PROMPT), AbortSignal.timeout(60_000), () => undefined, refreshSession)
+      const title = normalizeGeneratedTitle(result.text)
+      if (!title || !current.alive || runtime.current !== current) return
+      const apply = async () => {
+        const stored = (await current.client.snapshot()).records.find(r => r.entity === 'sessions' && r.id === chat.id)
+        if (!current.alive || !stored || stored.deleted || stored.payload.title !== chat.payload.title) return
+        await current.client.saveRecords([{ ...stored, payload: { ...stored.payload, title, clientModifiedAt: updated(stored) } }])
+        await changed()
+      }
+      await apply()
+      return apply
+    } catch {
+      // 标题只是辅助信息，保留首条消息截取的标题即可。
+    }
+  }
+
+  /** 上次请求用到的历史附件，连续追问时不重复下载。 */
+  const historyFiles = useRef(new Map<string, ModelAttachment>())
+  /** 重答和编辑读取同步原件，不读取可能被用户改过的本机下载文件。 */
+  const downloadOriginal = async (rows: StoredRecord[], file: StoredRecord): Promise<File> => {
+    const bytes = await downloadResource(currentRuntime().client, sessionRef.current, rows, file, refreshSession)
+    return new File([bytes], safeDownloadName(file.payload.name), { type: str(file.payload.mime, 'application/octet-stream') })
   }
 
   const reply = async (
@@ -2640,15 +3021,24 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     filesForModel?: File[],
     newChatOptions?: JsonObject,
     fastState?: { records: StoredRecord[]; cursor: number; epoch?: number; pausedEpoch?: number; secretsEpoch?: number },
+    /** 重答要替换掉的旧回答；inPlace 表示后面还有别的问答，新回答留在原位置。 */
+    replace?: { branch: StoredRecord[]; inPlace: boolean; model?: StoredRecord },
   ): Promise<void> => {
+    // 与新回答同一事务写入；已在别处删除的跳过，否则整批保存会被拒绝。
+    const replacedTombstones = (rows: StoredRecord[]): StoredRecord[] => {
+      if (!replace?.branch.length) return []
+      const alive = new Set(rows.filter(r => r.entity === 'messages' && !r.deleted).map(r => r.id))
+      return replace.branch.filter(message => alive.has(message.id)).map(message => recordOf('messages', message.id, message.payload, true))
+    }
     const current = currentRuntime()
-    const chosen = selectedModel
+    // 切换模型重答时，新选择要到下一次渲染才生效，必须直接传入。
+    const chosen = replace?.model ?? selectedModel
     if (!chosen) {
       setSettingsFromAppInfo(false)
       setSettings('models')
-      throw new Error('消息已保存。请添加或同步模型后，点击「继续生成」')
+      throw new Error('消息已保存。请添加或同步模型后，点击消息下方的「重新回答」')
     }
-    if (!navigator.onLine) throw new Error('消息已离线保存，联网后可继续生成回复')
+    if (!navigator.onLine) throw new Error('消息已离线保存，联网后点击消息下方的「重新回答」')
     const state = fastState ?? (await current.client.snapshot())
     if (!isBuiltinModel(valueOf(chosen), str(chosen.payload.key))) await current.crypto.unlock(current.client, sessionRef.current, state.secretsEpoch ?? 0, refreshSession)
     let config = isBuiltinModel(valueOf(chosen), str(chosen.payload.key))
@@ -2679,10 +3069,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     const options = newChatOptions ?? valueOf(chatSetting)
     const lastUser = context.findLast(message => !message.deleted && !message.payload.isError && message.payload.sender === 'User')
     const lastUserText = str(lastUser?.payload.text)
+    const replyTimestamp = (now: number): number => (replace?.inPlace && lastUser ? Number(lastUser.payload.timestamp) + 1 : now)
     const imageOnly = valueOf(chosen).imageConfig === true
     const preview = session.user.id === 'local-preview-user'
     // 安卓固定前缀 + 会话自定义指令，记忆资料追加在后。
     let system = stableSystemPrompt(lastUserText, options.promptEnabled === true ? str(options.systemPrompt) : '')
+    const titleTask = newChatOptions && !imageOnly && !preview && lastUserText.trim() ? generateTitle(chat, lastUserText, config) : undefined
     const memory = conversationMemory(
       state.records,
       chat.id,
@@ -2693,13 +3085,15 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       lastUserText
     )
     if (memory) system += `\n\n${memory.prompt}`
-    controller.current = new AbortController()
-    const abort = controller.current
+    // 发送阶段（上传、保存）点过停止时不再请求模型。
+    controllers.current.get(chat.id)?.signal.throwIfAborted()
+    const abort = new AbortController()
+    controllers.current.set(chat.id, abort)
     const startedAt = Date.now()
     // 回复 ID 先定下来：实时快照和定稿消息用同一个 ID，其他设备才能无缝换成正式消息。
     const replyId = crypto.randomUUID()
     let live: ReturnType<typeof livePublisher> | undefined
-    setStreaming({
+    showStreaming({
       text: '',
       reasoning: '',
       activeStatus: imageOnly ? '正在生成图片' : '等待首个响应',
@@ -2727,7 +3121,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       }
       abort.signal.throwIfAborted()
       if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return
-      const cloudMode = cloudChatMode(imageOnly, options, state.records, lastUserText, mcp.tools.length > 0)
+      let cloudMode = cloudChatMode(imageOnly, options, state.records, lastUserText, mcp.tools.length > 0)
+      if (replace?.inPlace && cloudMode !== 'model') {
+        // 云端归档只能写到对话末尾；中间轮次改用普通对话，需要服务器时明确拒绝，避免打乱顺序。
+        if (cloudMode === 'computer') throw new Error('使用远程代理时只能重新回答最后一轮')
+        cloudMode = 'model'
+      }
       const useCloudAgent = cloudMode !== 'model'
       if (useCloudAgent && preview) throw new Error('请登录账号并完成同步后使用云端工具')
       if (!useCloudAgent && !preview) {
@@ -2753,7 +3152,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         for (const line of reasoningLines) {
           if (!current.alive || abort.signal.aborted) return
           accReasoning = accReasoning ? `${accReasoning}\n${line}` : line
-          setStreaming({
+          showStreaming({
             text: '',
             reasoning: accReasoning,
             executionSteps: [demoStep],
@@ -2774,7 +3173,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         for (const chunk of demoReplyChunks) {
           if (!current.alive || abort.signal.aborted) return
           accText += chunk
-          setStreaming({
+          showStreaming({
             text: accText,
             reasoning: accReasoning,
             executionSteps: [finishedStep],
@@ -2792,7 +3191,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
             sessionId: chat.id,
             text: accText,
             sender: 'AI',
-            timestamp: now,
+            timestamp: replyTimestamp(now),
             isError: false,
             outputType: 'general',
             modelName: str(config.model),
@@ -2803,36 +3202,60 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
             executionFinishedAt: now,
             executionDurationMs: Math.max(1000, now - startedAt),
           }),
+          ...replacedTombstones(fresh.records),
           recordOf('sessions', chat.id, { ...(storedChat ?? chat).payload, clientModifiedAt: now, lastModifiedTimestamp: now }),
         ])
         await changed()
-        if (voiceChatEnabled && accText.trim()) void readAloud(id, accText)
+        if (voiceChatEnabled && activeIdRef.current === chat.id && accText.trim()) void readAloud(id, accText)
         return
       }
       const originalFiles = filesForModel ?? []
       if (filesForModel === undefined && lastUser && session.user.id !== 'local-preview-user') {
-        // 重答读取同步原件，不读取可能被用户改过的本机下载文件。每个分块资源只装入一次。
-        const resources = new Map<string, StoredRecord>()
-        for (const row of state.records) {
-          const { payload } = row
-          if (row.deleted || row.entity !== 'attachments' || payload.sessionId !== chat.id || payload.messageId !== lastUser.id || !isUserVisibleAttachment(row)) continue
-          const key = payload.chunkCount ? JSON.stringify([payload.resourceVersion, payload.mediaId, payload.role, payload.resultPath]) : row.id
-          if (!resources.has(key)) resources.set(key, row)
-        }
-        checkModelAttachmentBudget([...resources.values()].reduce((total, file) => total + Number(file.payload.originalSize ?? file.payload.size), 0), imageOnly)
-        for (const file of resources.values()) {
+        const resources = originalAttachments(state.records, lastUser)
+        checkModelAttachmentBudget(resources.reduce((total, file) => total + Number(file.payload.originalSize ?? file.payload.size), 0), imageOnly)
+        for (const file of resources) {
           abort.signal.throwIfAborted()
-          const bytes = await downloadResource(current.client, sessionRef.current, state.records, file, refreshSession)
-          originalFiles.push(new File([bytes], safeDownloadName(file.payload.name), { type: str(file.payload.mime, 'application/octet-stream') }))
+          originalFiles.push(await downloadOriginal(state.records, file))
         }
       }
       abort.signal.throwIfAborted()
       const attachments = await modelAttachments(originalFiles, imageOnly)
+      // 云端任务由后端自己压缩历史；普通对话在这里按模型窗口省略最早的内容。
+      const trimmed = useCloudAgent ? { messages: context, omitted: 0 } : trimContext(config, context, system)
+      setOmittedCounts(all => (all[chat.id] ?? 0) === trimmed.omitted ? all : { ...all, [chat.id]: trimmed.omitted })
+      const history: ModelAttachment[] = []
+      if (!imageOnly && !preview) {
+        // 从近到远带上历史附件，追问之前的图片或文件时模型才看得到；装不下或已不可用的跳过，不影响本次提问。
+        let room = MAX_CHAT_ATTACHMENT_BYTES - originalFiles.reduce((total, item) => total + item.size, 0)
+        const kept = new Map<string, ModelAttachment>()
+        const inputs = modelCapabilities(config).input
+        // 只带得到过回答的那些轮次：没有回答的附件可能正是上次失败的原因。
+        const answered = trimmed.messages.filter((m, index, all) => m.payload.sender === 'User' && all[index + 1]?.payload.sender === 'AI')
+        for (const message of answered.reverse()) {
+          for (const item of originalAttachments(state.records, message)) {
+            // 云端任务失败后不能在这里自动重试，只带模型明确支持的类型。
+            if (useCloudAgent && !inputs.includes(str(item.payload.mime).split('/')[0])) continue
+            const size = Number(item.payload.originalSize ?? item.payload.size)
+            if (!(size <= room) || attachments.length + kept.size >= 50) continue
+            abort.signal.throwIfAborted()
+            const ready = historyFiles.current.get(item.id) ?? await downloadOriginal(state.records, item).then(async original => ({ ...(await modelAttachments([original]))[0]!, messageId: message.id })).catch(() => undefined)
+            if (!ready) continue
+            room -= size
+            kept.set(item.id, ready)
+          }
+        }
+        // 只留这次用到的，内存占用不超过一次请求的附件预算。
+        historyFiles.current = kept
+        history.push(...kept.values())
+      }
+      abort.signal.throwIfAborted()
       if (imageOnly) {
         const prompt = lastUserText.trim()
         if (!prompt) throw new Error('图片提示词不能为空')
         const effectiveRatio = str(options.imageAspectRatio)
-        const effectiveQuality = str(options.imageQualitySize) === '4K' ? '4K' : '2K'
+        // 2K/4K 只有 Seedream 和 Gemini 认识；其他模型写入会覆盖用户配置的像素尺寸并导致请求失败。
+        const sizedByQuality = imageProtocol(config) === 'gemini' || /doubao|seedream|volces/i.test(`${str(config.model)} ${str(config.provider)} ${str(config.address)}`)
+        const effectiveQuality = sizedByQuality && ['2K', '4K'].includes(str(options.imageQualitySize)) ? str(options.imageQualitySize) : ''
         const imageConfigOverride: JsonObject = {
           ...config,
           ...(effectiveRatio
@@ -2861,7 +3284,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
             sessionId: chat.id,
             text,
             sender: 'AI',
-            timestamp: now,
+            timestamp: replyTimestamp(now),
             isError: false,
             outputType: 'image',
             modelName: str(config.model),
@@ -2872,6 +3295,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           }),
           recordOf('sessions', chat.id, { ...(storedChat ?? chat).payload, clientModifiedAt: now, lastModifiedTimestamp: now }),
           ...resources,
+          ...replacedTombstones(fresh.records),
         ])
         await changed()
         return
@@ -2916,23 +3340,32 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         })
         const input = cloudAgentInput({ id: crypto.randomUUID(), session: chat, lastUser, assistantId: replyId, state,
           resources: state.records.filter(row => row.entity === 'attachments' && !row.deleted && row.payload.sessionId === chat.id && row.payload.messageId === lastUser.id && isUserVisibleAttachment(row)),
-          config, history: context, system: [system, skills.guide, mcp.guide].filter(Boolean).join('\n\n'), attachments,
+          config, history: context, system: [system, skills.guide, mcp.guide].filter(Boolean).join('\n\n'), attachments: [...history, ...attachments],
           tools: [...sshTools, ...cloudflareTools, ...skillAgentTools(skills.versions), ...mcp.tools], workspaces, definitions: tools.definitions,
           ...(search ? { search: { provider: search.provider, apiKey: search.apiKey } } : {}), memory: Boolean(memory), nativeSearch,
           taskTargets: computers.map(({ id, value }) => ({ computerId: id, displayName: str(value.displayName) || id })),
         })
         abort.signal.throwIfAborted()
         if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return
-        const latest = await createCloudAgent(auth, session.user.id, input)
+        // 提交前就记下任务 ID：响应丢失或中途刷新时，仍能按 ID 查到结果并正确处理旧回答。
+        const pending = rewindsRef.current[chat.id]
+        if (replace?.branch.length && pending) updateRewind(chat.id, { ...pending, replyId, runId: str(input.id), startedAt: Date.now() })
+        const latest = await createCloudAgent(auth, session.user.id, input).catch(error => {
+          if (error instanceof AgentStartRejected && rewindsRef.current[chat.id]?.replyId === replyId) updateRewind(chat.id)
+          throw error
+        })
         if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return
         if (cloudWatcher.current) cloudWatcher.current.track(latest)
         else showCloudRun(latest)
         if (abort.signal.aborted && latest.running) await controlCloudRun(latest, { type: 'stop' })
         return
       }
-      const request = modelRequest(config, context, system, attachments)
+      const request = modelRequest(config, trimmed.messages, system, [...history, ...attachments])
       let pendingPartial: ModelResult | undefined
       let rafHandle = 0
+      // 只有步骤数或状态文字真正变化才立即刷新；用过工具后的普通增量仍按帧合并。
+      let lastStepCount = 0
+      let lastStatus: string | undefined
       let processFinishedAt: number | undefined
       const flushDelta = () => {
         rafHandle = 0
@@ -2950,7 +3383,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         } else if (!execView.contentText.trim() && nextPartial.executionSteps?.some(step => !step.completed)) {
           processFinishedAt = undefined
         }
-        setStreaming({
+        showStreaming({
           ...nextPartial,
           sessionId: chat.id,
           startedAt,
@@ -2958,41 +3391,59 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           ...(processFinishedAt !== undefined ? { processFinishedAt } : {}),
         })
       }
-      const result = await (async () => {
-        try {
-          return await generate(
-            sessionRef.current,
-            nativeSearch ? withNativeWebSearch(request, config) : request,
-            abort.signal,
-            partial => {
-              live?.update(partial)
-              if (!current.alive) return
-              const prevSteps = pendingPartial?.executionSteps?.length ?? 0
-              const nextSteps = partial.executionSteps?.length ?? 0
-              const isImmediate = !pendingPartial && !partial.text && !partial.reasoning
-              pendingPartial = partial
-              if (isImmediate || partial.activeStatus || nextSteps !== prevSteps) {
-                if (rafHandle) {
-                  window.cancelAnimationFrame(rafHandle)
-                  rafHandle = 0
-                }
-                flushDelta()
-              } else if (!rafHandle) {
-                rafHandle = window.requestAnimationFrame(flushDelta)
+      let latestPartial: ModelResult | undefined
+      let result: ModelResult
+      let failure: unknown
+      try {
+        const ask = (body: typeof request) => generate(
+          sessionRef.current,
+          nativeSearch ? withNativeWebSearch(body, config) : body,
+          abort.signal,
+          partial => {
+            live?.update(partial)
+            if (!current.alive) return
+            const stepCount = partial.executionSteps?.length ?? 0
+            const isImmediate = stepCount !== lastStepCount || partial.activeStatus !== lastStatus
+            lastStepCount = stepCount
+            lastStatus = partial.activeStatus
+            pendingPartial = partial
+            latestPartial = partial
+            if (isImmediate) {
+              if (rafHandle) {
+                window.cancelAnimationFrame(rafHandle)
+                rafHandle = 0
               }
-            },
-            refreshSession,
-            tools
-          )
-        } finally {
-          if (rafHandle) {
-            window.cancelAnimationFrame(rafHandle)
-            rafHandle = 0
-          }
-          flushDelta()
+              flushDelta()
+            } else if (!rafHandle) {
+              rafHandle = window.requestAnimationFrame(flushDelta)
+            }
+          },
+          refreshSession,
+          tools
+        )
+        result = await ask(request).catch(error => {
+          // 还没有任何输出就失败，且带了旧附件：可能是模型不收这些文件，去掉后重试一次，不让整个会话卡住。
+          if (!history.length || abort.signal.aborted || latestPartial?.text || latestPartial?.reasoning || latestPartial?.executionSteps?.length) throw error
+          return ask(modelRequest(config, trimmed.messages, system, attachments))
+        })
+      } catch (error) {
+        // 停止或断线时保留已经生成的正文并标记未完成（对齐安卓 ApiHandler）；一个字都没有才算彻底失败。
+        // 重答时不用半段内容替换完整的旧回答，停止或出错都恢复原样。
+        if (!current.alive || !latestPartial?.text.trim() || replace?.branch.length) throw error
+        failure = error
+        result = {
+          ...latestPartial,
+          incomplete: true,
+          ...(latestPartial.executionSteps ? { executionSteps: latestPartial.executionSteps.map(step => ({ ...step, completed: true })) } : {}),
         }
-      })()
-      if (!current.alive || abort.signal.aborted) return
+      } finally {
+        if (rafHandle) {
+          window.cancelAnimationFrame(rafHandle)
+          rafHandle = 0
+        }
+        flushDelta()
+      }
+      if (!current.alive) return
       const fresh = await current.client.snapshot()
       const storedChat = fresh.records.find(r => r.entity === 'sessions' && r.id === chat.id)
       if (storedChat?.deleted || context.some(m => fresh.records.some(r => r.id === m.id && r.entity === 'messages' && r.deleted))) throw new Error('这段对话已在另一端删除，回复未保存')
@@ -3005,11 +3456,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           sessionId: chat.id,
           text: result.text,
           sender: 'AI',
-          timestamp: now,
+          timestamp: replyTimestamp(now),
           isError: false,
           outputType: 'general',
           modelName: str(config.model),
           providerName: str(config.provider),
+          ...(result.incomplete ? { isIncomplete: true } : {}),
           ...(result.reasoning ? { reasoning: result.reasoning } : {}),
           ...(result.executionSteps?.length ? { executionSteps: result.executionSteps as unknown as JsonObject[] } : {}),
           ...(displaySegments?.length ? { displaySegments } : {}),
@@ -3019,27 +3471,58 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           executionFinishedAt: now,
           executionDurationMs: Math.max(0, (processFinishedAt ?? now) - startedAt),
         }),
+        ...replacedTombstones(fresh.records),
         recordOf('sessions', chat.id, { ...(storedChat ?? chat).payload, clientModifiedAt: now, lastModifiedTimestamp: now }),
       ])
       await changed()
-      if (voiceChatEnabled && result.text.trim()) void readAloud(id, result.text)
+      if (failure) throw failure
+      if (voiceChatEnabled && activeIdRef.current === chat.id && result.text.trim()) void readAloud(id, result.text)
+    } catch (error) {
+      pauseQueue(chat.id)
+      throw error
     } finally {
+      // 有些路径停止后是正常返回，不经过上面的 catch。
+      if (abort.signal.aborted) pauseQueue(chat.id)
       live?.finish()
-      if (controller.current === abort) controller.current = undefined
-      if (current.alive) setStreaming(undefined)
+      if (controllers.current.get(chat.id) === abort) controllers.current.delete(chat.id)
+      if (current.alive) clearStreaming(chat.id)
+      // 回复保存会话时可能带着稍早读到的旧标题；结束后再确认一次，标题已正确或用户改过名则不写。
+      void titleTask?.then(apply => apply?.()).catch(() => undefined)
     }
   }
 
-  const send = async (overrideText?: string): Promise<void> => {
-    const rawDraft = typeof overrideText === 'string' ? overrideText : draft
-    if (busyRef.current || (!rawDraft.trim() && !files.length)) return
+  /** queued 表示这条来自队列：不碰输入框里的新草稿，没发出去时放回队首。 */
+  const send = async (overrideText?: string, queued?: QueuedMessage): Promise<void> => {
+    const rawDraft = queued ? queued.text : typeof overrideText === 'string' ? overrideText : draft
+    const outgoing = queued ? queued.files : files
+    const originId = active?.id ?? ''
+    if (!rawDraft.trim() && !outgoing.length) return
+    const putBack = (): void => {
+      if (!queued) return
+      // 用户点了另一条的「立即发送」：那条已在队首，这条排到它后面，队列继续。
+      updateQueue(originId, ({ items }) => sendNowRef.current.has(originId)
+        ? { items: [...items.slice(0, 1), queued, ...items.slice(1)], paused: false }
+        : { items: [queued, ...items], paused: true })
+    }
+    if (runningRef.current.has(originId)) {
+      // 上一条还在上传或保存时不排队，否则同一份草稿会发两次。
+      if (queued || overrideText !== undefined || !originId || !streaming || editing) { putBack(); return }
+      const blocked = blockedInputMessage(rawDraft.trim(), imageMode)
+      if (blocked) { setError(blocked); return }
+      updateQueue(originId, queue => ({ ...queue, items: [...queue.items, { id: crypto.randomUUID(), text: rawDraft.trim(), files: outgoing }] }))
+      setDraft('')
+      setFiles([])
+      return
+    }
     if (activeCloudRun?.running) {
       // 追加内容由运行器排队和归档；等待审批或凭据时不接受普通消息。
       if (activeCloudRun.status === 'WAITING_USER' && activeCloudRun.waitingKind === 'question') {
-        if (!rawDraft.trim() || files.length) { setError('请用纯文字回答云端任务的提问'); return }
-        if (await controlCloudRun(activeCloudRun, { type: 'answer', text: rawDraft.trim() })) setDraft(value => value === rawDraft ? '' : value)
+        if (!rawDraft.trim() || outgoing.length) { putBack(); setError('请用纯文字回答云端任务的提问'); return }
+        if (!await controlCloudRun(activeCloudRun, { type: 'answer', text: rawDraft.trim() })) putBack()
+        else if (!queued) setDraft(value => value === rawDraft ? '' : value)
       } else if (['QUEUED', 'RUNNING', 'PAUSED'].includes(activeCloudRun.status)) {
-        const pendingFiles = files
+        const pendingFiles = outgoing
+        let accepted = false
         await run(async () => {
           const blocked = blockedInputMessage(rawDraft.trim(), false)
           if (blocked) throw new Error(blocked)
@@ -3050,36 +3533,50 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           const images = (await modelAttachments(pendingFiles)).map(file => ({ type: 'image' as const, mimeType: file.mime, data: file.dataUrl.split(',')[1] }))
           if (!current.alive || runtime.current !== current || sessionRef.current.user.id !== session.user.id) return
           if (await controlCloudRun(activeCloudRun, { type: 'steer', text: rawDraft.trim(), messageUuid: crypto.randomUUID(), ...(images.length ? { images } : {}) })) {
+            accepted = true
+            if (queued) return
             setDraft(value => value === rawDraft ? '' : value)
             setFiles(value => value.filter(file => !pendingFiles.includes(file)))
           }
         })
-      } else setError(activeCloudRun.waitingKind === 'secret' ? '请用任务里的「提交凭据」，不要发为普通消息' : '请先处理云端任务的等待事项，再追加消息')
+        if (!accepted) putBack()
+      } else {
+        putBack()
+        setError(activeCloudRun.waitingKind === 'secret' ? '请用任务里的「提交凭据」，不要发为普通消息' : '请先处理云端任务的等待事项，再追加消息')
+      }
       return
     }
     // 安卓 AiContentSafetyPolicy：命中拦截规则时不保存、不发送，输入保留在编辑框。
     const blocked = blockedInputMessage(rawDraft.trim(), imageMode)
     if (blocked) {
+      putBack()
       setError(blocked)
       return
     }
-    busyRef.current = true
-    setBusy(true)
+    setRunning(originId, true)
     setError('')
     const content = rawDraft.trim(),
-      pendingFiles = files
+      pendingFiles = outgoing
+    const sending = new AbortController()
+    controllers.current.set(originId, sending)
+    let sentId: string | undefined
     try {
       const current = currentRuntime()
       const targetChatId = active?.id ?? crypto.randomUUID(),
         id = crypto.randomUUID()
       const resources: StoredRecord[] = []
-      for (const file of pendingFiles) resources.push(...(await uploadResource(current.client, sessionRef.current, file, targetChatId, id, refreshSession)))
+      for (const file of pendingFiles) resources.push(...(await uploadResource(current.client, sessionRef.current, file, targetChatId, id, refreshSession, sending.signal)))
       if (!current.alive) return
+      sending.signal.throwIfAborted()
 
+      const editState = active ? rewindsRef.current[active.id] : undefined
+      const edited = editState?.kind === 'edit' ? editState : undefined
       const now = updated(active)
       const fallbackTitle = (content || pendingFiles[0]?.name || '新对话').slice(0, 40)
       let chat = active
       let newChatOptions: JsonObject | undefined
+      // 会话设置、分组与首条消息同一事务落盘，避免逐条写入反复全表读取。
+      const chatSettings: StoredRecord[] = []
       if (!chat) {
         // 仅在消息校验与资源上传成功后，才连同首条用户消息一起写入会话记录，避免产生空会话。
         newChatOptions = {
@@ -3087,12 +3584,9 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           ...draftOptions,
         }
         if (Object.keys(newChatOptions).length > 0) {
-          await saveSetting('conversation_settings', targetChatId, newChatOptions)
+          chatSettings.push(plainSettingRecord('conversation_settings', targetChatId, newChatOptions))
         }
-        if (draftGroup?.trim()) {
-          const encoded = encodeGroupKey(draftGroup)
-          await saveSetting('group_members', `${encoded}.${targetChatId}`, { groupName: draftGroup.trim(), conversationId: targetChatId })
-        }
+        if (draftGroup?.trim()) chatSettings.push(groupMemberRecord(draftGroup, targetChatId))
         chat = recordOf('sessions', targetChatId, {
           clientModifiedAt: now,
           title: fallbackTitle,
@@ -3111,25 +3605,47 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       const user = recordOf('messages', id, {
         sessionId: chat.id,
         text: content || pendingFiles.map(f => f.name).join('\n'),
+        ...(edited?.segments?.length ? { bodySegments: [...edited.segments, { type: 'text', text: content }] } : {}),
         sender: 'User',
         timestamp: now,
         isError: false,
         outputType: 'general',
       })
-      await current.client.saveRecords([user, chat, ...resources])
+      // 发送编辑后的内容才真正删除原消息及其后续；在此之前随时可以取消。
+      const removed = edited
+        ? liveRecords.current.filter(r => r.entity === 'messages' && !r.deleted && edited.hiddenIds.has(r.id)).map(r => recordOf('messages', r.id, r.payload, true))
+        : []
+      if (edited && rewindsRef.current[chat.id] !== edited) throw new Error('编辑已取消，消息没有发送')
+      const written = [user, chat, ...chatSettings, ...resources, ...removed]
+      await current.client.saveRecords(written)
       // 先把会话和用户消息合进界面，再切换选中会话；否则新会话尚未出现在列表里，会短暂显示最近的另一个会话。
-      applyLocal([user, chat, ...resources])
-      queueUserTopAnchor(id, chat.id)
+      applyLocal(written)
+      sentId = chat.id
       if (!active) {
+        // 新对话有了正式 ID，运行状态和停止按钮一起移交。
+        setRunning('', false)
+        setRunning(chat.id, true)
+        controllers.current.delete('')
+        controllers.current.set(chat.id, sending)
+      }
+      if (edited) updateRewind(chat.id)
+      if (!queued) draftsBySession.current.delete(originId)
+      // 上传期间用户可能已打开别的会话，不强行拉回。
+      const stillHere = activeIdRef.current === active?.id
+      if (stillHere) queueUserTopAnchor(id, chat.id)
+      if (!active && stillHere) {
         setDraftMode(false)
         setDraftGroup(undefined)
         setDraftOptions({})
         setSelected(chat.id)
       }
-      setDraft('')
-      setFiles([])
+      // 上传附件期间可能已切到别的会话，只清掉这次发送的内容。
+      if (!queued) {
+        setDraft(value => (value.trim() === content ? '' : value))
+        setFiles(value => (value === pendingFiles ? [] : value))
+      }
       // 用户消息落盘后立即展示等待态指示器，并后台触发变更同步，不让快照等待拖慢首字发出。
-      setStreaming({
+      showStreaming({
         text: '',
         reasoning: '',
         activeStatus: imageMode ? '正在生成图片' : '等待首个响应',
@@ -3137,12 +3653,10 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         startedAt: Date.now(),
       })
       void changed()
-      const mergedRecords = [
-        ...liveRecords.current.filter(r => r.id !== user.id && r.id !== chat.id && !resources.some(res => res.id === r.id)),
-        user,
-        chat,
-        ...resources,
-      ]
+      const writtenKeys = new Set(written.map(r => r.key))
+      // 排队消息紧跟着上一条回答发出，界面数据可能还没刷新，直接读本地库保证上下文里有刚才的回答。
+      const latestRecords = queued ? (await current.client.snapshot()).records : liveRecords.current
+      const mergedRecords = [...latestRecords.filter(r => !writtenKeys.has(r.key)), ...written]
       const context = mergedRecords
         .filter(r => r.entity === 'messages' && !r.deleted && r.payload.sessionId === chat.id && r.id !== id)
         .sort((a, b) => Number(a.payload.timestamp) - Number(b.payload.timestamp))
@@ -3154,58 +3668,125 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         secretsEpoch: snapshot.secretsEpoch,
       })
     } catch (value) {
-      setStreaming(undefined)
-      if (runtime.current?.alive && !(value instanceof DOMException && value.name === 'AbortError')) {
-        setError(value instanceof Error ? value.message : '发送失败，未保存的输入仍在编辑框中')
-      }
+      if (sentId) {
+        clearStreaming(sentId)
+        pauseQueue(sentId)
+      } else putBack()
+      reportError(value, sentId ?? active?.id, '发送失败，未保存的输入仍在编辑框中')
     } finally {
-      busyRef.current = false
+      const endedId = sentId ?? originId
+      if (controllers.current.get(endedId) === sending) controllers.current.delete(endedId)
       if (runtime.current?.alive) {
-        setBusy(false)
-        input.current?.focus()
-      }
+        setRunning(endedId, false)
+        if (activeIdRef.current === endedId) input.current?.focus()
+      } else runningRef.current.delete(endedId)
     }
   }
 
-  const continueReply = async () => {
-    if (!active || busyRef.current) return
-    if (cloudRuns[active.id]?.running) { setError('当前会话正在执行云端任务'); return }
-    busyRef.current = true
-    setBusy(true)
-    try {
-      await run(() => reply(active, messages))
-    } finally {
-      busyRef.current = false
-      if (runtime.current?.alive) setBusy(false)
+  /** 从队列取出一条发送；正在生成时先停掉当前回复，结束后由下面的 effect 接着发。 */
+  const sendQueued = (id: string, itemId: string): void => {
+    const item = queuesRef.current[id]?.items.find(entry => entry.id === itemId)
+    if (!item || id !== activeId) return
+    // 编辑历史消息时发送会替换原消息，排队的消息不能被当成编辑结果。
+    if (rewindsRef.current[id] && !runningRef.current.has(id)) { setError('请先发送或取消正在编辑的消息，再发送排队的消息'); return }
+    const rest = (queuesRef.current[id]?.items ?? []).filter(entry => entry.id !== itemId)
+    if (runningRef.current.has(id)) {
+      updateQueue(id, () => ({ items: [item, ...rest], paused: false }))
+      sendNowRef.current.add(id)
+      controllers.current.get(id)?.abort()
+      return
     }
+    sendNowRef.current.delete(id)
+    updateQueue(id, () => ({ items: rest, paused: false }))
+    void send(undefined, item)
   }
+  const editQueued = (id: string, itemId: string): void => {
+    const item = queuesRef.current[id]?.items.find(entry => entry.id === itemId)
+    if (!item) return
+    if (draft.trim() || files.length) { setError('请先处理输入框里的草稿，再编辑排队的消息'); return }
+    updateQueue(id, queue => ({ ...queue, items: queue.items.filter(entry => entry.id !== itemId) }))
+    setDraft(item.text)
+    setFiles(item.files)
+    input.current?.focus()
+  }
+  const activeQueue = activeId ? queues[activeId] : undefined
+  const nextQueued = activeQueue && !activeQueue.paused && ready && !busy && !liveView && !activeRewind && !activeCloudRun?.running ? activeQueue.items[0]?.id : undefined
+  const sendQueuedRef = useRef(sendQueued)
+  sendQueuedRef.current = sendQueued
+  // 当前会话空闲后依次发出排队消息；切到别的会话时先等着，回来再继续。
+  useEffect(() => {
+    if (!activeId || !nextQueued) return
+    sendQueuedRef.current(activeId, nextQueued)
+  }, [activeId, nextQueued])
 
   /**
-   * 针对指定消息重新生成回复，或切换模型后重答（对齐安卓端 AiMessagePopupMenu & ConfirmModelRegenerateDialog）。
+   * 重新回答指定问题，或切换模型后重答（对齐安卓端 RegenerateController）。
+   * 只替换该问题后面的连续 AI 回答，后续问答保留；新回答保存成功前旧回答仅隐藏，失败或停止会自动恢复。
    */
   const regenerateFromMessage = async (targetMessage: StoredRecord, overrideModelKey?: string) => {
-    if (!active || busyRef.current) return
-    busyRef.current = true
-    setBusy(true)
+    if (!active || runningRef.current.has(active.id)) return
+    if (remoteRunning || activeCloudRun?.running) { setError('请先停止当前回复，再重新回答'); return }
+    if (editing) { setError('请先发送或取消正在编辑的消息'); return }
+    if (activeRewind?.replyId) { setError('上一次重新回答还在保存，请稍候'); return }
+    const targetIndex = messages.findIndex(m => m.id === targetMessage.id)
+    const userIndex = messages.findLastIndex((m, index) => index <= targetIndex && m.payload.sender === 'User')
+    if (userIndex < 0) { setError('无法找到对应的用户消息来重新生成回答'); return }
+    const question = messages[userIndex]
+    const nextUserIndex = messages.findIndex((m, index) => index > userIndex && m.payload.sender === 'User')
+    const branch = messages.slice(userIndex + 1, nextUserIndex < 0 ? undefined : nextUserIndex)
+    const pendingRewind: MessageRewind = { kind: 'regenerate', sessionId: active.id, anchorId: question.id, hiddenIds: new Set(branch.map(m => m.id)) }
+    setRunning(active.id, true)
+    setError('')
     try {
       await run(async () => {
         if (overrideModelKey) {
           await chooseModel(overrideModelKey)
         }
-        const idx = messages.findIndex(m => m.id === targetMessage.id)
-        const sliceEnd = idx >= 0 ? (targetMessage.payload.sender === 'User' ? idx + 1 : idx) : messages.length
-        const context = messages.slice(0, Math.max(1, sliceEnd))
-        const latestUserId = [...messages].reverse().find(m => m.payload.sender === 'User')?.id
-        const anchorUserId = [...context].reverse().find(m => m.payload.sender === 'User')?.id
-        if (anchorUserId && anchorUserId === latestUserId) {
-          queueUserTopAnchor(anchorUserId, active.id)
+        updateRewind(active.id, pendingRewind)
+        if (nextUserIndex < 0) queueUserTopAnchor(question.id, active.id)
+        else autoFollowRef.current = false
+        await reply(active, messages.slice(0, userIndex + 1), undefined, undefined, undefined, { branch, inPlace: nextUserIndex >= 0, model: overrideModelKey ? models.find(m => str(m.payload.key) === overrideModelKey) : undefined })
+      }, active.id)
+    } finally {
+      if (rewindsRef.current[active.id] === pendingRewind) updateRewind(active.id)
+      setRunning(active.id, false)
+    }
+  }
+
+  /** 对齐安卓 EditMessageController：回退到该消息并回填输入框；这里只隐藏，发送时才删除，取消即可原样恢复。 */
+  const beginEdit = async (message: StoredRecord, text: string): Promise<void> => {
+    if (!active || runningRef.current.has(active.id) || remoteRunning || activeCloudRun?.running || activeRewind) { setError('请先停止当前回复，再编辑历史消息'); return }
+    if (draft.trim() || files.length) { setError('请先处理输入框里的草稿，再编辑历史消息'); return }
+    const index = messages.findIndex(m => m.id === message.id)
+    if (index < 0) return
+    setRunning(active.id, true)
+    setError('')
+    try {
+      await run(async () => {
+        const originals: File[] = []
+        for (const file of originalAttachments(liveRecords.current, message)) originals.push(await downloadOriginal(liveRecords.current, file))
+        // 只发附件时正文是文件名占位，不回填成用户输入。
+        const nextDraft = originals.length && text === originals.map(file => file.name).join('\n') ? '' : text
+        const segments = Array.isArray(message.payload.bodySegments) ? message.payload.bodySegments.filter(isObject).filter(part => part.type !== 'text') : []
+        updateRewind(active.id, { kind: 'edit', sessionId: active.id, anchorId: message.id, hiddenIds: new Set(messages.slice(index).map(m => m.id)), segments })
+        // 附件下载期间切走了：内容存进原会话的草稿，不覆盖当前会话。
+        if (activeIdRef.current !== active.id) {
+          draftsBySession.current.set(active.id, { draft: nextDraft, files: originals })
+          return
         }
-        await reply(active, context)
+        setDraft(nextDraft)
+        setFiles(originals)
+        window.setTimeout(() => input.current?.focus(), 0)
       })
     } finally {
-      busyRef.current = false
-      if (runtime.current?.alive) setBusy(false)
+      setRunning(active.id, false)
     }
+  }
+  const cancelEdit = (): void => {
+    if (!activeId || runningRef.current.has(activeId)) return
+    updateRewind(activeId)
+    setDraft('')
+    setFiles([])
   }
 
   /**
@@ -3313,7 +3894,15 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     if (!sessionToRemove) return
     await currentRuntime().client.saveLocal('sessions', sessionToRemove.id, { ...sessionToRemove.payload, clientModifiedAt: updated(sessionToRemove) }, true)
     await changed()
-    if (sessionToRemove.id === activeId) setSelected(undefined)
+    draftsBySession.current.delete(sessionToRemove.id)
+    updateQueue(sessionToRemove.id, () => ({ items: [], paused: false }))
+    updateRewind(sessionToRemove.id)
+    if (sessionToRemove.id === activeId) {
+      setDraftMode(true)
+      setSelected(undefined)
+      setDraft('')
+      setFiles([])
+    }
     closeAllMenus()
   }
 
@@ -3322,13 +3911,16 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     [memberships]
   )
   const pinnedSessions = useMemo(
-    () => sortedSessions.filter(item => pinned.has(item.id) && !groupedSessionIds.has(item.id)),
-    [sortedSessions, pinned, groupedSessionIds]
+    () => sortedSessions.filter(item => pinned.has(item.id)),
+    [sortedSessions, pinned]
   )
   const ungroupedSessions = useMemo(
     () => sortedSessions.filter(item => !pinned.has(item.id) && !groupedSessionIds.has(item.id)),
     [sortedSessions, pinned, groupedSessionIds]
   )
+  // 与安卓一致：先显示 10 个未分组会话；当前会话更靠后时多显示到它为止。
+  const ungroupedLimit = Math.max(ungroupedPageLimit, ungroupedSessions.findIndex(item => item.id === activeId) + 1)
+  const hiddenUngroupedCount = Math.max(0, ungroupedSessions.length - ungroupedLimit)
 
   /**
    * 渲染含完整 Markdown、语法高亮代码块、数学公式与文件引用的消息正文。
@@ -3343,9 +3935,9 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       <MarkdownContent
         text={text}
         attachments={attachments}
-        renderFile={renderFile}
+        renderFile={attachments.length ? renderFile : NO_FILE}
         isStreaming={isStreamingMessage}
-        onOpenFullscreen={item => setFullscreenCode(item)}
+        onOpenFullscreen={setFullscreenCode}
       />
     ),
     []
@@ -3392,23 +3984,22 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
    */
   const renderSessionRow = (item: StoredRecord) => {
     const isMenuOpen = sessionMenu?.item.id === item.id
-    const isSessionRunning = (streaming?.sessionId === item.id) || remoteRuns[item.id]?.running === true
+    const isSessionRunning = runningIds.has(item.id) || remoteRuns[item.id]?.running === true
     const cleanTitle = cleanConversationTitle(str(item.payload.title, '未命名对话'))
     return (
-      <div key={item.id} className={`et-session-row ${item.id === activeId ? 'active' : ''}`}>
+      <div
+        key={item.id}
+        className={`et-session-row ${item.id === activeId ? 'active' : ''}`}
+        onContextMenu={e => {
+          e.preventDefault()
+          setSessionMenu({ item, anchor: { top: e.clientY, bottom: e.clientY, left: e.clientX, right: e.clientX + 208 } })
+          setGroupMenu(undefined)
+        }}
+      >
         <button
           type="button"
           className="et-session"
-          onClick={() => {
-            setSearchOpen(false)
-            setQuery('')
-            setDraftMode(false)
-            setDraftGroup(undefined)
-            setDraftOptions({})
-            setSelected(item.id)
-            setMobile(false)
-            closeAllMenus()
-          }}
+          onClick={() => openSession(item.id)}
         >
           <span className="et-session-dot" aria-hidden="true" />
           <span className="et-session-title">{cleanTitle}</span>
@@ -3494,6 +4085,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     regenerateFromMessage,
     readAloud,
     exportMessageMarkdown,
+    beginEdit,
   })
   messageActionsRef.current = {
     run,
@@ -3503,13 +4095,14 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     regenerateFromMessage,
     readAloud,
     exportMessageMarkdown,
+    beginEdit,
   }
 
   const renderedMessages = useMemo(
     () =>
       messages.map(message => {
               const isUser = message.payload.sender === 'User'
-              const attachments = attachmentsByMessageId.get(message.id) ?? []
+              const attachments = attachmentsByMessageId.get(message.id) ?? NO_ATTACHMENTS
               const archived = archiveViews[message.id]
               const searchResults = readSearchResults(archived?.rawMessage?.webSearchResults ?? message.payload.webSearchResults)
               const execution = !isUser
@@ -3573,7 +4166,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               }
 
               const isUserExpanded = expandedUserMessages[message.id] === true
-              const hasUserTextContent = Boolean(messageText.trim()) || Boolean(body?.some(part => part.type === 'skill'))
+              const hasUserTextContent = Boolean(messageText.trim()) || Boolean(body?.some(part => part.type !== 'text'))
               const messageModelName = str(message.payload.modelName, modelLabel)
               const rawUsage = isObject(message.payload.tokenUsage) ? (message.payload.tokenUsage as Record<string, unknown>) : undefined
               const rawSnapshot = isObject(message.payload.contextUsageSnapshot)
@@ -3623,6 +4216,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                                   <span key={index} className="et-skill-file-chip">
                                     {part.displayName || part.skillId}
                                   </span>
+                                ) : part.type === 'quote' ? (
+                                  <span key={index} className="et-user-quote" title={part.quotedText}>{part.quotedText}</span>
                                 ) : part.text ? (
                                   <MessageFileText key={index} parts={messageFileParts(part.text, attachments)} renderFile={renderFile} />
                                 ) : null)}
@@ -3652,7 +4247,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           onExpandedChange={next =>
                             setExpandedExecByMessage(prev => ({ ...prev, [message.id]: next }))
                           }
-                          onOpenFullscreen={item => setFullscreenCode(item)}
+                          onOpenFullscreen={setFullscreenCode}
                           onOpenTimeline={() =>
                             setTimelineModal({
                               key: `${message.id}:${steps.length}:${execution?.processEvents.length ?? 0}`,
@@ -3670,7 +4265,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                       )}
 
                       {isIncompleteMessage && (
-                        <div className="et-incomplete-badge">回复未完整结束</div>
+                        <div className="et-incomplete-badge">回复未完成</div>
                       )}
 
                       {/* 网页来源胶囊按钮（对齐安卓端 ChatAiMessageComponents.kt：置于思考过程下方、AI 正文上方） */}
@@ -3725,19 +4320,17 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           type="button"
                           className="et-msg-circle-btn is-user-btn"
                           aria-label="编辑并重发"
-                          title="编辑消息内容"
-                          onClick={() => {
-                            setDraft(messageText)
-                            input.current?.focus()
-                          }}
+                          title="回退到这条消息并重新编辑"
+                          disabled={busy}
+                          onClick={() => void messageActionsRef.current.beginEdit(message, messageText)}
                         >
                           <Edit3 size={16} />
                         </button>
                         <button
                           type="button"
                           className="et-msg-circle-btn is-user-btn"
-                          aria-label="重新生成回复"
-                          title="基于此条消息重新生成回复"
+                          aria-label="重新回答"
+                          title="重新回答这个问题"
                           disabled={busy}
                           onClick={() => void messageActionsRef.current.regenerateFromMessage(message)}
                         >
@@ -3886,7 +4479,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                                     }}
                                   >
                                     <RefreshCw size={16} />
-                                    <span className="et-floating-item-label">重新生成</span>
+                                    <span className="et-floating-item-label">重新回答</span>
                                   </button>
                                   <button
                                     type="button"
@@ -3996,6 +4589,11 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
     ],
   )
 
+  // 最后一条是用户消息却没有回答（失败、离线或关闭过页面）时，直接给出重答入口。
+  const canRetryLast = ready && !busy && !editing && !liveView && !activeCloudRun?.running && messages[messages.length - 1]?.payload.sender === 'User'
+  // 重答中间某一轮时，流式回答显示在原问题下面，而不是整段对话末尾。
+  const liveIndex = activeRewind?.kind === 'regenerate' ? messages.findIndex(m => m.id === activeRewind.anchorId) + 1 : messages.length
+
   return (
     <main
       className="et-app et-workspace"
@@ -4035,7 +4633,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 >
                   <PanelLeftClose size={18} />
                 </button>
-                <Link href="/" className="et-brand">
+                <Link href="/" prefetch={false} className="et-brand">
                   <img src="/favicon.svg" width="28" height="28" alt="" />
                   <span>EveryTalk</span>
                 </Link>
@@ -4071,13 +4669,13 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               <button
                 type="button"
                 className="et-drawer-action-btn"
-                disabled={!ready || busy}
+                disabled={!ready}
                 onClick={() => startDraftSession()}
               >
                 <Plus size={18} />
                 <span>开启新对话</span>
               </button>
-              <button type="button" className="et-drawer-action-btn is-secondary" disabled={!ready || busy || sessions.length === 0} onClick={() => setClearAllOpen(true)}>
+              <button type="button" className="et-drawer-action-btn is-secondary" disabled={!ready || runningIds.size > 0 || sessions.length === 0} onClick={() => setClearAllOpen(true)}>
                 <Trash2 size={18} />
                 <span>清空记录</span>
               </button>
@@ -4092,9 +4690,22 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 }
               }}
             >
+              {/* 最近会话（对齐安卓 AppDrawerContent：包含分组内、已置顶和未分组的最近 5 个，可折叠） */}
+              <button type="button" className="et-drawer-section-head is-clickable" aria-expanded={recentExpanded} onClick={() => toggleExpanded(RECENT_SECTION)}>
+                <span className="et-drawer-section-title">最近</span>
+                <ChevronRight size={16} className={`et-group-chevron et-section-chevron ${recentExpanded ? 'is-expanded' : ''}`} />
+              </button>
+              <div className={`et-collapsible-block ${recentExpanded ? 'is-open' : ''}`} inert={!recentExpanded}>
+                <div className="et-collapsible-inner">
+                  {sessions.length > 0 ? sessions.slice(0, DRAWER_RECENT_LIMIT).map(renderSessionRow) : <p className="et-empty-list">暂无聊天记录</p>}
+                </div>
+              </div>
+
               {/* 分组标题行（对齐安卓 AppDrawerContent：整行点击展开收起，展开时才淡入显示右侧 + 钮） */}
-              <div className="et-drawer-section-head is-clickable" onClick={() => setGroupSectionExpanded(prev => !prev)}>
-                <span className="et-drawer-section-title">分组</span>
+              <div className="et-drawer-section-head">
+                <button type="button" className="et-drawer-section-toggle" aria-expanded={groupSectionExpanded} onClick={() => toggleExpanded(GROUPS_SECTION)}>
+                  <span className="et-drawer-section-title">分组</span>
+                </button>
                 <button
                   type="button"
                   className={`et-drawer-section-add ${groupSectionExpanded ? 'is-visible' : ''}`}
@@ -4111,8 +4722,9 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 </button>
               </div>
 
-              <div className={`et-collapsible-block ${groupSectionExpanded ? 'is-open' : ''}`}>
+              <div className={`et-collapsible-block ${groupSectionExpanded ? 'is-open' : ''}`} inert={!groupSectionExpanded}>
                 <div className="et-collapsible-inner">
+                  {groups.length === 0 && <p className="et-empty-list">暂无分组</p>}
                   {groups.map(groupName => {
                     const expanded = expandedGroups[groupName] === true
                     const groupItems = sortedSessions.filter(s => memberships.some(m => str(valueOf(m).conversationId) === s.id && str(valueOf(m).groupName) === groupName))
@@ -4123,7 +4735,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                           <button
                             type="button"
                             className="et-group-header"
-                            onClick={() => setExpandedGroups(prev => ({ ...prev, [groupName]: !expanded }))}
+                            aria-expanded={expanded}
+                            onClick={() => toggleExpanded(groupName)}
                           >
                             <ChevronRight size={16} className={`et-group-chevron ${expanded ? 'is-expanded' : ''}`} />
                             <span className="et-group-title">{groupName}</span>
@@ -4147,7 +4760,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                             <MoreVertical size={15} />
                           </button>
                         </div>
-                        <div className={`et-group-collapsible ${expanded ? 'is-open' : ''}`}>
+                        <div className={`et-group-collapsible ${expanded ? 'is-open' : ''}`} inert={!expanded}>
                           <div className="et-group-collapsible-inner">
                             <div className="et-group-children">
                               {groupItems.length > 0 ? groupItems.map(renderSessionRow) : <p className="et-empty-list">暂无会话</p>}
@@ -4168,12 +4781,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               {pinnedSessions.length > 0 && (
                 <div className="et-group-block">
                   <div className="et-group-header-row">
-                    <button type="button" className="et-group-header" onClick={() => setPinnedExpanded(prev => !prev)}>
+                    <button type="button" className="et-group-header" aria-expanded={pinnedExpanded} onClick={() => toggleExpanded(PINNED_SECTION)}>
                       <ChevronRight size={16} className={`et-group-chevron ${pinnedExpanded ? 'is-expanded' : ''}`} />
                       <span className="et-group-title">已置顶</span>
                     </button>
                   </div>
-                  <div className={`et-group-collapsible ${pinnedExpanded ? 'is-open' : ''}`}>
+                  <div className={`et-group-collapsible ${pinnedExpanded ? 'is-open' : ''}`} inert={!pinnedExpanded}>
                     <div className="et-group-collapsible-inner">
                       <div className="et-group-children">{pinnedSessions.map(renderSessionRow)}</div>
                     </div>
@@ -4181,7 +4794,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 </div>
               )}
 
-              {ungroupedSessions.map(renderSessionRow)}
+              {ungroupedSessions.slice(0, ungroupedLimit).map(renderSessionRow)}
+              {hiddenUngroupedCount > 0 && (
+                <button type="button" className="et-drawer-load-more" onClick={() => setUngroupedPageLimit(ungroupedLimit + DRAWER_PAGE_SIZE)}>
+                  加载更多会话（{hiddenUngroupedCount} 个）
+                </button>
+              )}
               {!sortedSessions.length && <p className="et-empty-list">{ready ? '创建对话，或等待安卓端同步' : '正在读取对话…'}</p>}
             </nav>
 
@@ -4242,7 +4860,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 className="et-collapsed-icon-btn"
                 aria-label="开启新对话"
                 title="开启新对话"
-                disabled={!ready || busy}
+                disabled={!ready}
                 onClick={() => startDraftSession()}
               >
                 <Plus size={18} />
@@ -4384,7 +5002,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                     type="button"
                     aria-label="开启新对话"
                     title="开启新对话"
-                    disabled={!ready || busy}
+                    disabled={!ready}
                     onClick={() => startDraftSession()}
                   >
                     <Plus size={20} />
@@ -4567,16 +5185,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               setSearchOpen(false)
               setQuery('')
             }}
-            onSelectHit={(sessionId, messageId) => {
-              setSearchOpen(false)
-              setQuery('')
-              setDraftMode(false)
-              setDraftGroup(undefined)
-              setDraftOptions({})
-              setSelected(sessionId)
-              setMobile(false)
-              if (messageId) setHighlightedMessageId(messageId)
-            }}
+            onSelectHit={openSession}
           />
         ) : (
           <>
@@ -4697,11 +5306,14 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
               )
             )}
 
-            {renderedMessages}
+            {activeId && (omittedCounts[activeId] ?? 0) > 0 && (
+              <p className="et-context-note">对话已超出模型的上下文窗口，最早的 {omittedCounts[activeId]} 条消息没有发给模型</p>
+            )}
+            {renderedMessages.slice(0, liveIndex)}
 
             {liveView && (() => {
-              const liveId = streaming?.sessionId === activeId
-                ? streaming?.messageId ?? 'live'
+              const liveId = streaming
+                ? streaming.messageId ?? 'live'
                 : remoteShown?.messageUuid ?? 'live'
               const isLiveStreaming = liveView === streaming || remoteRunning
               return (
@@ -4714,8 +5326,9 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                   imageMode={imageMode}
                   expandedOverride={expandedExecByMessage[liveId]}
                   onExpandedChange={next => setExpandedExecByMessage(prev => ({ ...prev, [liveId]: next }))}
-                  onOpenFullscreen={item => setFullscreenCode(item)}
-                  onOpenTimeline={payload => setTimelineModal(payload)}
+                  onOpenFullscreen={setFullscreenCode}
+                  timelineOpen={timelineModal?.key === `live:${liveId}`}
+                  onOpenTimeline={setTimelineModal}
                   renderFormattedMessageText={renderFormattedMessageText}
                   activeCloudRun={activeCloudRun}
                   remoteShown={remoteShown}
@@ -4726,6 +5339,17 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 />
               )
             })()}
+
+            {renderedMessages.slice(liveIndex)}
+
+            {canRetryLast && (
+              <div className="et-continue">
+                <button type="button" onClick={() => void regenerateFromMessage(messages[messages.length - 1])}>
+                  <RefreshCw size={14} />
+                  <span>重新回答</span>
+                </button>
+              </div>
+            )}
 
             {topAnchorReservePx > 0 && (
               <div className="et-top-anchor-reserve" style={{ minHeight: topAnchorReservePx }} aria-hidden="true" />
@@ -4739,6 +5363,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           <button
             type="button"
             className="et-scroll-bottom-btn"
+            style={{ marginBottom: activeQueue ? Math.min(activeQueue.items.length, 4) * 44 + (activeQueue.paused ? 24 : 0) : 0 }}
             aria-label="回到底部"
             title="回到底部"
             onClick={scrollToBottom}
@@ -4750,13 +5375,18 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
         {/* 底部渐变遮罩与一体式扩展输入栏（对齐安卓端 ChatInputArea.kt） */}
         <ChatComposer
           ready={ready}
+          editing={Boolean(editing)}
+          onCancelEdit={cancelEdit}
           busy={busy}
           listening={listening}
           remoteRunning={remoteRunning}
           draft={draft}
           onDraftChange={setDraft}
           files={files}
-          onFilesAdd={incoming => setFiles(items => [...items, ...incoming].slice(0, 5))}
+          onFilesAdd={incoming => {
+            if (files.length + incoming.length > 5) setError('一次最多添加 5 个附件，多出的没有加入')
+            setFiles(items => [...items, ...incoming].slice(0, 5))
+          }}
           onFileRemove={index => setFiles(items => items.filter((_, i) => i !== index))}
           onClearAll={() => {
             setDraft('')
@@ -4816,9 +5446,16 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
             setSettings(tab)
           }}
           onSend={() => void send()}
-          onAbort={() => controller.current?.abort()}
+          onAbort={() => controllers.current.get(activeId ?? '')?.abort()}
+          queue={activeQueue?.items ?? []}
+          queuePaused={activeQueue?.paused === true}
+          queueable={busy && Boolean(streaming) && !editing}
+          onQueueSend={itemId => activeId && sendQueued(activeId, itemId)}
+          onQueueEdit={itemId => activeId && editQueued(activeId, itemId)}
+          onQueueRemove={itemId => activeId && updateQueue(activeId, queue => ({ ...queue, items: queue.items.filter(entry => entry.id !== itemId) }))}
           onStopRemote={() => {
             if (!activeId) return
+            pauseQueue(activeId)
             const auth = { session: () => sessionRef.current, refresh: refreshSession }
             if (activeCloudRun?.running) void controlCloudRun(activeCloudRun, { type: 'stop' })
             else void requestLiveStop(auth, activeId)
@@ -4839,21 +5476,12 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       </section>
 
       {/* Web 端全局命令与跨会话搜索面板 (Ctrl/Cmd + K) */}
-      <CommandPalette
-        open={commandOpen}
+      {commandOpen && <DialogBoundary onClose={() => setCommandOpen(false)}><CommandPalette
+        open
         onClose={() => setCommandOpen(false)}
         sessions={sortedSessions}
         records={records}
-        onSelectHit={(sessionId, messageId) => {
-          setSearchOpen(false)
-          setQuery('')
-          setDraftMode(false)
-          setDraftGroup(undefined)
-          setDraftOptions({})
-          setSelected(sessionId)
-          setMobile(false)
-          if (messageId) setHighlightedMessageId(messageId)
-        }}
+        onSelectHit={openSession}
         onNewChat={() => startDraftSession()}
         onOpenSettings={tab => {
           setSettingsFromAppInfo(false)
@@ -4864,34 +5492,31 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           setSystemPromptDraft(currentSystemPrompt)
           setSystemPromptOpen(true)
         }}
-      />
+      /></DialogBoundary>}
 
       {/* 个人与账号应用信息页（对齐安卓端 AppInfoScreen.kt，从左下角进入） */}
-      <AppInfoDialog
-        open={appInfoOpen}
+      {appInfoOpen && <DialogBoundary onClose={() => setAppInfoOpen(false)}><AppInfoDialog
+        open
         onClose={() => setAppInfoOpen(false)}
         displayName={name}
         email={session.user.email ?? ''}
         avatarUrl={avatarUrl}
-        hasCustomAvatar={Boolean(accountProfile.avatarUrl)}
+        hasCustomAvatar={Boolean(accountProfile.avatarUrl || session.user.user_metadata?.everytalk_avatar_url)}
         isLocalPreview={session.user.id === LOCAL_PREVIEW_SESSION.user.id}
         enabledMemoryCount={
-          records.filter(r => r.entity === 'memories' && !r.deleted && valueOf(r).enabled !== false).length
+          records.filter(r => r.entity === 'memories' && !r.deleted && r.payload.enabled !== false).length
         }
-        onSaveAvatar={async nextAvatarUrl => {
-          const existing = setting('account_profile', 'default')
-          await saveSetting('account_profile', 'default', { ...valueOf(existing), avatarUrl: nextAvatarUrl }, existing)
-        }}
+        onSaveAvatar={saveAccountAvatar}
         onOpenSection={section => {
           setSettingsFromAppInfo(true)
           setSettings(section)
         }}
         onSignOut={() => void onSignOut()}
-      />
+      /></DialogBoundary>}
 
       {/* 设置面板弹窗（对齐安卓端 SettingsScreen.kt，从主界面右上角进入） */}
       {settings && (
-        <SettingsPanel
+        <DialogBoundary onClose={() => setSettings(undefined)}><SettingsPanel
           records={settingsPanelRecords}
           onClose={() => {
             setSettings(undefined)
@@ -4907,6 +5532,11 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
           accountAvatarUrl={avatarUrl}
           navFilter={settingsFromAppInfo ? ['account', 'data', 'memory'] : ['models', 'voice', 'mcp', 'skills', 'servers', 'data']}
           onTestMcpServer={testMcpServer}
+          accountName={name}
+          decodeSetting={decodeSetting}
+          saveAccountName={saveAccountName}
+          installSkill={installSkill}
+          readSkill={readSkill}
           onBack={
             settingsFromAppInfo
               ? () => {
@@ -4915,7 +5545,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 }
               : undefined
           }
-        />
+        /></DialogBoundary>
       )}
 
       {/* 思考与工具执行完整时间线弹窗（1:1 对齐安卓端 ReasoningBottomSheet & ThinkingExecutionTimeline.kt） */}
@@ -5056,7 +5686,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 <iframe
                   title="全屏渲染预览"
                   className="et-code-preview-frame"
-                  sandbox=""
+                  sandbox="allow-scripts"
                   srcDoc={buildCodePreviewSrcDoc(fullscreenCode.language, fullscreenCode.code, isLightTheme)}
                 />
               ) : (
@@ -5682,8 +6312,8 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 <Sparkles size={21} />
               </span>
               <div>
-                <h3>切换模型重新生成？</h3>
-                <p>将使用「{confirmRegenerate.modelLabel}」重新生成本轮回复。</p>
+                <h3>切换模型重新回答</h3>
+                <p>将使用「{confirmRegenerate.modelLabel}」重新回答这个问题。</p>
               </div>
             </div>
             <div className="et-dialog-actions">
@@ -5700,48 +6330,6 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
                 }}
               >
                 确认重答
-              </button>
-            </div>
-          </section>
-        </div>
-      )}
-
-      {/* 关于 EveryTalk 对话框（对齐安卓端 ChatScreenDialogs.kt AboutDialog） */}
-      {aboutOpen && (
-        <div className="et-modal-backdrop" onClick={e => { if (e.target === e.currentTarget) setAboutOpen(false) }}>
-          <section role="dialog" aria-modal="true" aria-label="关于 EveryTalk" className="et-dialog">
-            <div className="et-dialog-header is-centered">
-              <img src="/favicon.svg" width="48" height="48" alt="" style={{ borderRadius: 14 }} />
-              <div>
-                <h3>EveryTalk</h3>
-                <p>版本 Web 1.7.9 · 与安卓端端到端加密同步</p>
-              </div>
-            </div>
-            <p className="et-muted" style={{ lineHeight: 1.65, textAlign: 'center', fontSize: 13.5 }}>
-              EveryTalk 是一款开源、简洁、全功能的跨平台 AI 助手客户端，支持 OpenAI、Claude、Gemini、DeepSeek、Qwen 等主流多模态文本与生图模型，并提供跨设备端到端加密同步。
-            </p>
-            <div className="et-appinfo-card">
-              <a
-                href="https://github.com/roseforljh/KunTalkwithAi"
-                target="_blank"
-                rel="noreferrer"
-                className="et-appinfo-row"
-              >
-                <div className="et-appinfo-left">
-                  <span className="et-appinfo-icon">
-                    <Globe size={18} />
-                  </span>
-                  <div className="et-appinfo-text">
-                    <strong>GitHub 开源仓库</strong>
-                    <small>github.com/roseforljh/KunTalkwithAi</small>
-                  </div>
-                </div>
-                <ChevronRight size={16} />
-              </a>
-            </div>
-            <div className="et-dialog-actions">
-              <button type="button" className="et-dialog-confirm" onClick={() => setAboutOpen(false)}>
-                完成
               </button>
             </div>
           </section>
@@ -5790,7 +6378,7 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
       {sessionMenu && (
         <div
           className="et-floating-card"
-          style={resolveDrawerMenuPosition(sessionMenu.anchor, 200)}
+          style={resolveDrawerMenuPosition(sessionMenu.anchor, 240)}
           role="menu"
           onClick={e => e.stopPropagation()}
         >
@@ -5830,11 +6418,22 @@ export function Workspace({ session, onSignOut }: { session: AuthSession; onSign
             <Folder size={16} />
             <span className="et-floating-item-label">移动到分组</span>
           </button>
+          <button
+            type="button"
+            className="et-floating-item"
+            onClick={() => {
+              exportSessionMarkdown(sessionMenu.item)
+              setSessionMenu(undefined)
+            }}
+          >
+            <FileDown size={16} />
+            <span className="et-floating-item-label">导出对话 (.md)</span>
+          </button>
           <div className="et-floating-divider" />
           <button
             type="button"
             className="et-floating-item et-danger"
-            disabled={busy}
+            disabled={runningIds.has(sessionMenu.item.id)}
             onClick={() => {
               setDeleteDialog(sessionMenu.item)
               setSessionMenu(undefined)

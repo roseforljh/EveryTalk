@@ -124,7 +124,8 @@ describe('技能 / 电脑配置合同映射', () => {
     })
     expect(value.files).toBeUndefined()
     expect(value.markdown).toBeUndefined()
-    expect(extras).toMatchObject({ markdown: '# 规则', files: [{ path: 'SKILL.md', size: 1, sha256: 'a8f4c291e0' }] })
+    // 正文与文件走加密文件同步，不再留一份只在本机可见的副本
+    expect(extras).toEqual({ children: [{ skillId: 'react-19-patterns' }] })
   })
 
   test('电脑字段在 displayName/allowPrivateNetwork 与网页字段间往返', () => {
@@ -154,7 +155,7 @@ describe('技能 / 电脑配置合同映射', () => {
     })
     expect(value.workspaces).toBeUndefined()
     const view = settingContractToView('computer_servers', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', value, { workspaces: [{ id: 'ws-1' }] })
-    expect(view).toMatchObject({ id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', name: '香港节点', privateNetworkAllowed: true, permissionMode: 'AUTO' })
+    expect(view).toMatchObject({ id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', name: '香港节点', privateNetworkAllowed: true, permissionMode: 'FULL' })
     expect(view.workspaces).toEqual([{ id: 'ws-1' }])
   })
 

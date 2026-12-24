@@ -979,6 +979,13 @@ export function useWorkspaceSync(session: AuthSession, onExpired: () => void) {
   const [status, setStatus] = useState('正在打开')
   const [error, setError] = useState('')
   const [ready, setReady] = useState(false)
+  // 同步成功只清除同步自己报的错；回复失败等提示要留给用户看到并手动关闭。
+  const syncError = useRef('')
+  const clearSyncError = useCallback(() => {
+    const own = syncError.current
+    syncError.current = ''
+    if (own) setError(value => (value === own ? '' : value))
+  }, [])
   const refreshing = useRef<Promise<void> | undefined>(undefined)
   // 本地每次写入完成（删除、编辑、配置保存）后递增。同步结果的快照是读取时刻的状态，
   // 早于某次本地写入开始的同步结束后不能覆盖该写入的界面，否则卡片会先消失又重现。
@@ -994,7 +1001,7 @@ export function useWorkspaceSync(session: AuthSession, onExpired: () => void) {
       if (!current.alive) return
       if (writeSeq.current === startSeq) setSnapshot(local)
       setStatus('本地预览')
-      setError('')
+      clearSyncError()
       return
     }
     if (refreshing.current) return refreshing.current
@@ -1012,7 +1019,7 @@ export function useWorkspaceSync(session: AuthSession, onExpired: () => void) {
         if (writeSeq.current === startSeq) { setSnapshot(result.snapshot) } else { superseded = true }
         const names = { ok: '已同步', disabled: '服务未配置', paused: '同步已暂停', deferred: '等待重试', pending: '仍有待同步内容' }
         setStatus(names[result.status])
-        setError('')
+        clearSyncError()
       } catch (value) {
         if (!current.alive) return
         if (value instanceof SessionExpiredError) {
@@ -1020,7 +1027,11 @@ export function useWorkspaceSync(session: AuthSession, onExpired: () => void) {
           return
         }
         setStatus(navigator.onLine ? '同步失败' : '离线保存')
-        setError(value instanceof Error ? value.message : '同步暂时失败，本地内容已保留')
+        const previous = syncError.current
+        const message = value instanceof Error ? value.message : '同步暂时失败，本地内容已保留'
+        syncError.current = message
+        // 已有别的提示（如回复失败原因）时不覆盖。
+        setError(shown => (!shown || shown === previous ? message : shown))
         try {
           const local = await current.client.snapshot()
           if (!current.alive) return
@@ -1036,7 +1047,7 @@ export function useWorkspaceSync(session: AuthSession, onExpired: () => void) {
     })
     // 本轮被本地写入超越：用一次新同步把远端变化补上，而不是回滚到旧界面。
     if (superseded && current.alive) void refresh()
-  }, [isLocalPreview, setSnapshot])
+  }, [isLocalPreview, setSnapshot, clearSyncError])
 
   /**
    * 已写入 IndexedDB 的记录先直接合进界面快照，不等全表重读。

@@ -128,6 +128,17 @@ function loadExtrasMap(userId: string): JsonObject {
     extrasCacheKey = key
     extrasCacheRaw = raw
     extrasCacheMap = isObject(parsed) ? parsed : {}
+    // 旧版把 MCP 完整地址（可能带 Key）写进说明文字，读到时清理一次。
+    let cleaned = false
+    for (const [name, entry] of Object.entries(extrasCacheMap)) {
+      if (!name.startsWith('mcp_servers:') || !isObject(entry) || typeof entry.description !== 'string' || hostOnly(entry.description) === entry.description) continue
+      extrasCacheMap[name] = { ...entry, description: hostOnly(entry.description) }
+      cleaned = true
+    }
+    if (cleaned) {
+      extrasCacheRaw = JSON.stringify(extrasCacheMap)
+      localStorage.setItem(key, extrasCacheRaw)
+    }
     return extrasCacheMap
   } catch {
     return {}
@@ -156,6 +167,9 @@ export function writeSettingExtras(userId: string, kind: string, key: string, ex
   }
 }
 
+/** 地址里可能带 Key，本机明文只留主机名。 */
+const hostOnly = (value: string): string => { try { return /^https?:/i.test(value) ? new URL(value).host : value } catch { return '' } }
+
 /** 合同值 → 设置面板使用的网页形状。只读不改写，敏感信封原样带回以便再次保存时不丢凭据。 */
 function mcpToView(value: JsonObject, key: string, extras: JsonObject): JsonObject {
   const endpoint = value.endpoint
@@ -170,7 +184,7 @@ function mcpToView(value: JsonObject, key: string, extras: JsonObject): JsonObje
     preset: text(extras.preset, 'CUSTOM'),
     enabled,
     status: enabled ? 'connected' : 'idle',
-    description: text(extras.description, url),
+    description: hostOnly(text(extras.description, url)),
     tools: Array.isArray(extras.tools) ? extras.tools : [],
     ...(isEnvelope(endpoint) ? { endpoint } : {}),
     ...(value.headers !== undefined ? { headers: value.headers } : {}),
@@ -234,7 +248,7 @@ function mcpFromView(view: JsonObject, key: string): { value: JsonObject; extras
     enabled: view.enabled !== false,
   }
   if (headers !== undefined) value.headers = headers
-  return { value, extras: pick(view, ['preset', 'description', 'tools']) }
+  return { value, extras: { ...pick(view, ['preset', 'tools']), description: hostOnly(text(view.description)) } }
 }
 
 function skillToView(value: JsonObject, key: string, extras: JsonObject): JsonObject {
@@ -278,7 +292,7 @@ function skillFromView(view: JsonObject, key: string): { value: JsonObject; extr
   for (const name of ['fileRefs', 'fileManifest', 'manifestRef']) {
     if (view[name] !== undefined) value[name] = view[name]
   }
-  const extras = pick(view, ['children', 'files', 'markdown', 'updateHash'])
+  const extras = pick(view, ['children'])
   if (sourceType !== 'REMOTE' && text(view.sourceRepository)) extras.sourceRepository = text(view.sourceRepository)
   return { value, extras }
 }
@@ -299,10 +313,12 @@ function computerToView(value: JsonObject, key: string, extras: JsonObject): Jso
     authKind: provider === 'CLOUDFLARE' ? 'OAUTH' : text(value.authKind, 'PASSWORD'),
     runMode: text(value.runMode, 'DIRECT'),
     sandboxImage: text(value.sandboxImage),
-    permissionMode: permissionMode === 'FULL' ? 'AUTO' : 'ASK',
+    // 与安卓枚举一致：MANUAL / SMART / FULL，不做有损换算。
+    permissionMode: permissionMode === 'FULL' || permissionMode === 'SMART' ? permissionMode : 'MANUAL',
     privateNetworkAllowed: value.allowPrivateNetwork === true,
     allowPrivateNetwork: value.allowPrivateNetwork === true,
     createdAt: count(value.createdAt),
+    credentialReady: value.sshCredential !== undefined && value.sshTrust !== undefined || value.providerCredential !== undefined,
     status: 'READY',
   }
 }
@@ -321,12 +337,12 @@ function computerFromView(view: JsonObject, _key: string): { value: JsonObject; 
       runMode: text(view.runMode) === 'CONTAINER' ? 'CONTAINER' : 'DIRECT',
       sandboxImage: text(view.sandboxImage),
       allowPrivateNetwork: view.privateNetworkAllowed === true || view.allowPrivateNetwork === true,
-      // 安卓枚举是 MANUAL / SMART / FULL；网页 ASK 对应 MANUAL，AUTO 对应 FULL。
-      permissionMode: text(view.permissionMode) === 'AUTO' ? 'FULL' : 'MANUAL',
+      // 旧版网页写过 ASK / AUTO，分别对应 MANUAL / FULL。
+      permissionMode: ['FULL', 'AUTO'].includes(text(view.permissionMode)) ? 'FULL' : view.permissionMode === 'SMART' ? 'SMART' : 'MANUAL',
       createdAt: count(view.createdAt, Date.now()),
     },
     // 工作区、Secret、预览与主机指纹属于安卓本机数据，网页不自造同步记录。
-    extras: pick(view, ['cloudflareAccountName', 'cloudflareAccountId', 'hostKeyFingerprint', 'activeTasks', 'containers', 'workspaces']),
+    extras: pick(view, ['cloudflareAccountName', 'cloudflareAccountId']),
   }
 }
 
@@ -350,6 +366,28 @@ export function settingViewToContract(kind: WebSettingKind, key: string, view: J
     case 'computer_servers':
       return computerFromView(view, key)
   }
+}
+
+/**
+ * 服务端按整行覆盖设置，网页又不认识安卓写入的凭据等字段，所以保存必须以同步原值为底，只替换网页管理的字段。
+ * 连接目标变了时，旧凭据、授权和主机信任不能跟着发往新地址，交由安卓重新验证后补传。
+ */
+export function mergeSettingContract(kind: WebSettingKind, original: JsonObject, next: JsonObject): JsonObject {
+  const merged = { ...original, ...next }
+  const changed = (names: string[]) => names.some(name => original[name] !== undefined && JSON.stringify(original[name]) !== JSON.stringify(next[name]))
+  const origin = (value: unknown): string => { try { return new URL(text(value)).origin } catch { return '' } }
+  // 只改路径可以沿用密钥；原地址是密文时无法比较，按换了主机处理。
+  const movedHost = changed(['endpoint']) && (!origin(original.endpoint) || origin(original.endpoint) !== origin(next.endpoint))
+  const drop =
+    kind === 'mcp_configs' && movedHost
+      ? ['oauthCredential', 'mailCredential', ...(JSON.stringify(original.headers) === JSON.stringify(next.headers) ? ['headers'] : [])]
+      : kind === 'computer_servers' && changed(['provider', 'host', 'port', 'username', 'authKind'])
+        ? ['sshCredential', 'originalCredential', 'sudoPassword', 'sshTrust', 'providerCredential']
+        : kind === 'skill_packages' && changed(['contentHash'])
+          ? ['fileRefs', 'fileManifest', 'manifestRef'].filter(name => next[name] === undefined)
+          : []
+  for (const name of drop) delete merged[name]
+  return merged
 }
 
 /** 设置面板只消费网页形状；合同 kind 在这里换成旧 kind，面板其余代码不需要改。 */

@@ -1,19 +1,5 @@
 import type { Metadata, Viewport } from 'next'
-import { Noto_Sans_SC, Space_Grotesk } from 'next/font/google'
 import './globals.css'
-import ThemeProvider from '@/components/ui/ThemeProvider'
-import LanguageProvider from '@/components/ui/LanguageProvider'
-
-const notoSans = Noto_Sans_SC({
-  weight: ['400', '500', '600', '700', '800'],
-  preload: false,
-  variable: '--font-noto',
-})
-const spaceGrotesk = Space_Grotesk({
-  subsets: ['latin'],
-  weight: ['500', '600', '700'],
-  variable: '--font-space',
-})
 
 export const metadata: Metadata = {
   metadataBase: new URL('https://www.everytalk.cc'),
@@ -72,18 +58,11 @@ export default function RootLayout({
       lang="zh-CN"
       data-scroll-behavior="smooth"
       suppressHydrationWarning
-      className={`${notoSans.variable} ${spaceGrotesk.variable}`}
     >
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
-      <body>
-        <ThemeProvider>
-          <LanguageProvider>
-            {children}
-          </LanguageProvider>
-        </ThemeProvider>
-      </body>
+      <body>{children}</body>
     </html>
   )
 }

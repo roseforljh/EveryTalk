@@ -38,7 +38,7 @@ export function readSearchResults(value: unknown): SearchResult[] {
   if (!Array.isArray(value)) return []
   return value.flatMap(item => {
     if (!isObject(item)) return []
-    const parsed = result(item.title, item.url, item.snippet)
+    const parsed = result(item.title, item.url ?? item.href, item.snippet) // 安卓归档字段名是 href
     return parsed ? [parsed] : []
   }).slice(0, 5)
 }
